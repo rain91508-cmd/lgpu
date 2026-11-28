@@ -205,9 +205,9 @@ def encode(mn, ops, pc, labels):
     if mn == "csrw":  # pseudo: csrrw x0, csr, rs
         return enc_csr(1, 0, XREG[ops[1]], parse_csr(ops[0]))
     if mn == "fmv.w.x":
-        return enc_r(0x53, 0x70, 0, FREG[ops[0]], XREG[ops[1]], 0)
+        return enc_r(0x53, 0x78, 0, FREG[ops[0]], XREG[ops[1]], 0)
     if mn == "fmv.x.w":
-        return enc_r(0x53, 0x78, 0, XREG[ops[0]], FREG[ops[1]], 0)
+        return enc_r(0x53, 0x70, 0, XREG[ops[0]], FREG[ops[1]], 0)
     if mn == "fence":
         return 0x0FF0000F
     if mn == "fence.i":
