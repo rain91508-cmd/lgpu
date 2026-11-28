@@ -14,9 +14,10 @@
 # otherwise the pinned commit recorded here. Never develop directly on
 # a tracked upstream branch or a moving tip. Applied: mesa dev_branch
 # lgpu-sim (from lgpu-base, the Mesa 26.3.1 release-tree import);
-# riscv-isa-sim dev_branch lgpu-dev (from pin 473e57d8 -- upstream's
-# only release is v1.1.0 from 2021, so the fork's pinned commit, the
-# same one the user's gem5 tree carries, is the stable base).
+# riscv-isa-sim dev_branch lgpu-dev (based on latest upstream
+# riscv-isa-sim master, pinned at 6e188877 (2026-11-25); the LGPU
+# Spike line is independent of the gem5 cosim pin (473e57d8), which
+# it no longer tracks).
 
 deps:
   - name: mesa
@@ -30,9 +31,9 @@ deps:
   - name: riscv-isa-sim
     upstream: https://github.com/riscv-software-src/riscv-isa-sim
     fork: https://github.com/rain91508-cmd/riscv-isa-sim
-    pin: 473e57d8
+    pin: 6e188877
     local: /Local/chenpeng/riscv-isa-sim
-    role: single-shader-thread scalar semantics oracle (Spike; same fork commit the user's gem5 tree carries as a gitlink)
+    role: single-shader-thread scalar semantics oracle (Spike; based on latest upstream master, pinned at 6e188877 (2026-11-25); independent of the gem5 cosim pin (473e57d8), which it no longer tracks)
     status: active
     dev_branch: lgpu-dev
   - name: gem5

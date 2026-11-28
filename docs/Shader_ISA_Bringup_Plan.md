@@ -63,7 +63,7 @@ consumes.
 
 ## 2. Execution path 1 — Spike oracle (workstream B)
 
-- B1. Build Spike from /Local/chenpeng/riscv-isa-sim @ 473e57d8
+- B1. Build Spike from /Local/chenpeng/riscv-isa-sim @ 6e188877
   (host build; record missing deps, e.g. dtc, as they surface).
 - B2. Validate the oracle before trusting it: run the relevant
   RV64 arch-test suites (the machinery the user already operates

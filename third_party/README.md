@@ -13,6 +13,8 @@ from that repo's stable base -- the latest stable release where a usable
 release train exists, otherwise the pinned commit in `PINS.yaml` --
 never directly on a tracked upstream branch or a moving tip (user rule,
 2026-11-28). Current dev branches: Mesa `lgpu-sim` (from `lgpu-base`,
-the 26.3.1 release-tree import); riscv-isa-sim `lgpu-dev` (from the
-pinned commit 473e57d8). gem5 is the user's own repo and follows its
+the 26.3.1 release-tree import); riscv-isa-sim `lgpu-dev` (based on
+latest upstream riscv-isa-sim master, pinned at 6e188877 (2026-11-25);
+the LGPU Spike line is independent of the gem5 cosim pin (473e57d8),
+which it no longer tracks). gem5 is the user's own repo and follows its
 own branch discipline (pycpu).
