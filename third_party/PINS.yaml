@@ -1,0 +1,53 @@
+# LGPU external dependency pins.
+#
+# External projects are never vendored into this repo. Each entry pins a
+# checkout that lives as a sibling under /Local/chenpeng/ (or, for gem5,
+# the user's existing checkout). tools/fetch_deps.py verifies the active
+# checkouts against these pins and clones the missing ones (fork URL
+# preferred, else upstream). Flat structure: one list of flat mappings.
+#
+# Fields: name, upstream, fork, pin, local, role, status.
+
+deps:
+  - name: mesa
+    upstream: https://gitlab.freedesktop.org/mesa/mesa.git
+    fork: https://github.com/rain91508-cmd/mesa
+    pin: mesa-26.3.1 (fec8830e)
+    local: /Local/chenpeng/lavapipe-demo/mesa
+    role: golden reference (Lavapipe) + SW fork base
+    status: active
+  - name: riscv-isa-sim
+    upstream: https://github.com/riscv-software-src/riscv-isa-sim
+    fork: https://github.com/rain91508-cmd/riscv-isa-sim
+    pin: 473e57d8
+    local: /Local/chenpeng/riscv-isa-sim
+    role: single-shader-thread scalar semantics oracle (Spike; same fork commit the user's gem5 tree carries as a gitlink)
+    status: active
+  - name: gem5
+    upstream: none
+    fork: https://github.com/rain91508-cmd/gem5
+    pin: branch pycpu
+    local: ~/gem5
+    role: system-level simulation host (future; existing checkout on whss5, not managed by fetch_deps)
+    status: planned
+  - name: llvm
+    upstream: none
+    fork: none
+    pin: 20.1.8 prebuilt
+    local: /Local/chenpeng/lavapipe-demo/deps/llvm
+    role: RISC-V backend for the compiler retarget (binary distribution, no source checkout)
+    status: active
+  - name: verilator
+    upstream: https://github.com/verilator/verilator
+    fork: none
+    pin: none
+    local: none
+    role: RTL simulation (Stage 3)
+    status: planned
+  - name: yosys
+    upstream: https://github.com/YosysHQ/yosys
+    fork: none
+    pin: none
+    local: none
+    role: synthesis smoke test (Stage 3)
+    status: planned
