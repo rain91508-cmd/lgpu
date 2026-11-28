@@ -10,3 +10,6 @@ hardware/software boundary; the block deep dive carries per-block detail.
 - `LAVA-GPU_SW_Architecture_and_Mapping.md` — the host stack and the 22-block seam.
 - `LAVA-GPU_Block_Deep_Dive.md` — per-block deep dive, data-path taxonomy P0–P4.
 - `LGPU_Implementation_Plan.md` — the staged FL → CL → RTL → Verilog plan.
+- `studies/` — the studies and research reports behind these documents
+  (evidence and provenance; the specs govern). `diagrams/` — the block
+  diagrams (SVG/PNG) and their generator, `make_diagrams.py`.

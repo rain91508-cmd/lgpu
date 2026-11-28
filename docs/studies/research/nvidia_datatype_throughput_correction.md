@@ -1,0 +1,1 @@
+Correction applied in report.md §3: FP16 scalar ratio row simplified to results ratio = FLOP ratio (both count FMA as 2 FLOPs): CC 8.0 = 4, 8.6/8.9 = 1, 9.0 = 2, 10.0/10.3/12.0 = 1.
