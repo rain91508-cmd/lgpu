@@ -314,3 +314,262 @@ def enc_interp(attr, mode, fdst):
     return ((INTERP_FUNCT7 << 25) | (mode << 20) | ((attr & 0x1F) << 15)
             | (((attr >> 5) & 0x7) << 12) | (fdst << 7) | OP_CUSTOM1)
 
+
+
+def _r(opcode, funct7, funct3, rd, rs1, rs2):
+    """Generic R-type word builder used by the pinned encoders below."""
+    return ((funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12)
+            | (rd << 7) | opcode)
+
+
+# tex group (custom-1, send class): texture and image access (spec
+# section 5.3). Pinned at Mesa-sim milestone S3 (2026-11-28); see the
+# erratum E-S3-1 in docs/Shader_ISA_Bringup_Plan.md. The pre-pinning
+# spec sketch named separate fd/fs1/fs2 registers; the pinned form
+# below supersedes it.
+#
+# funct7 = (aux << 5) | 0x03, aux is 2 bits. Decoder rule:
+# (funct7 & 0x1F) == 0x03 identifies the tex group; the low 5 bits
+# cannot alias interp (0x01), gfxio (0x02), or trace (funct7 0x7F,
+# low5 = 0x1F).
+#
+#   [24:20]  rs2 = x-register holding the 64-bit sampler handle
+#                  (for tex.size: the integer LOD register;
+#                  unused / 0 for tex.levels, tex.fetch, tex.load,
+#                  tex.store)
+#   [19:15]  rs1 = x-register holding the 64-bit image handle
+#   [14:12]  funct3 = op (TEX_F3_* below)
+#   [11:7]   rd  = for sample-class ops, the f-register GROUP BASE:
+#                  coordinates are read from f[base..base+3] and the
+#                  result is written back to f[base..base+3]
+#                  (in-place group). tex.sample.lod / tex.sample.bias
+#                  read the scalar lod/bias from f[base+4].
+#                  tex.store reads its data from f[base+4..base+7]
+#                  (coordinates in f[base..base+3] as for the other
+#                  ops; tex.load likewise takes its texel coordinates
+#                  from f[base..base+3] as bit patterns and writes
+#                  f[base..base+3]). For tex.size / tex.levels, rd is
+#                  the x-register destination instead.
+#
+# aux: tex.gather -> component selector 0..3; tex.size/levels ->
+# 0 = size (packed dims), 1 = levels. All other ops: aux = 0.
+TEX_FUNCT5 = 0x03
+
+
+def TEX_FUNCT7(aux):
+    if not 0 <= aux <= 3:
+        raise ValueError("tex aux out of range: %r" % (aux,))
+    return (aux << 5) | TEX_FUNCT5
+
+
+TEX_F3_SAMPLE = 0       # filtered sample, implicit LOD
+TEX_F3_SAMPLE_LOD = 1   # filtered sample, explicit LOD at f[base+4]
+TEX_F3_SAMPLE_BIAS = 2  # filtered sample, LOD bias at f[base+4]
+TEX_F3_GATHER = 3       # gather one component (aux = component 0..3)
+TEX_F3_FETCH = 4        # integer texel fetch, no filtering/sampler
+TEX_F3_LOAD = 5         # storage-image load
+TEX_F3_STORE = 6        # storage-image store, data at f[base+4..base+7]
+TEX_F3_SIZE = 7         # size/levels query (aux selects)
+
+TEX_AUX_SIZE = 0
+TEX_AUX_LEVELS = 1
+
+TEX_MNEMONICS = {
+    TEX_F3_SAMPLE: "tex.sample",
+    TEX_F3_SAMPLE_LOD: "tex.sample.lod",
+    TEX_F3_SAMPLE_BIAS: "tex.sample.bias",
+    TEX_F3_GATHER: "tex.gather",
+    TEX_F3_FETCH: "tex.fetch",
+    TEX_F3_LOAD: "tex.load",
+    TEX_F3_STORE: "tex.store",
+    TEX_F3_SIZE: "tex.size",  # aux == TEX_AUX_LEVELS -> "tex.levels"
+}
+
+
+def enc_tex(funct3, group_base_or_rd, rs1, rs2, aux=0):
+    """Encode one tex-group instruction (see the layout comment above).
+
+    funct3 is a TEX_F3_* op; group_base_or_rd is the f-register group
+    base (sample-class ops) or the x-register destination
+    (tex.size/tex.levels); rs1/rs2 are x-register numbers.
+    """
+    if not 0 <= funct3 <= 7:
+        raise ValueError("tex funct3 out of range: %r" % (funct3,))
+    if funct3 == TEX_F3_GATHER:
+        if not 0 <= aux <= 3:
+            raise ValueError("tex.gather component out of range: %r" % (aux,))
+    elif funct3 == TEX_F3_SIZE:
+        if aux not in (TEX_AUX_SIZE, TEX_AUX_LEVELS):
+            raise ValueError("tex.size/levels aux out of range: %r" % (aux,))
+    elif aux != 0:
+        raise ValueError("tex aux must be 0 for funct3 %d" % funct3)
+    for v in (group_base_or_rd, rs1, rs2):
+        if not 0 <= v <= 31:
+            raise ValueError("tex register field out of range: %r" % (v,))
+    return _r(OP_CUSTOM1, TEX_FUNCT7(aux), funct3, group_base_or_rd,
+              rs1, rs2)
+
+
+def decode(word):
+    """Decode one 32-bit word. Returns a dict of fields for the tex
+    group, or None if the word is not a tex-group instruction.
+
+    Tex-group identification: opcode == custom-1 and
+    (funct7 & 0x1F) == TEX_FUNCT5.
+    """
+    if (word & 0x7F) != OP_CUSTOM1:
+        return None
+    funct7 = (word >> 25) & 0x7F
+    if (funct7 & 0x1F) != TEX_FUNCT5:
+        return None
+    funct3 = (word >> 12) & 0x7
+    aux = (funct7 >> 5) & 0x3
+    mnemonic = TEX_MNEMONICS[funct3]
+    if funct3 == TEX_F3_SIZE and aux == TEX_AUX_LEVELS:
+        mnemonic = "tex.levels"
+    return {
+        "mnemonic": mnemonic,
+        "opcode": OP_CUSTOM1,
+        "funct7": funct7,
+        "funct3": funct3,
+        "aux": aux,
+        "group_base": (word >> 7) & 0x1F,
+        "rd": (word >> 7) & 0x1F,
+        "rs1": (word >> 15) & 0x1F,
+        "rs2": (word >> 20) & 0x1F,
+    }
+
+
+# Decoder table: one entry per pinned custom-1 group identifiable by
+# opcode + a funct7 mask/value pair. Tex is the first entry whose
+# funct7 is not a single fixed value (aux occupies the top 2 bits),
+# hence the mask form.
+DECODERS = [
+    {
+        "name": "tex",
+        "opcode": OP_CUSTOM1,
+        "funct7_mask": 0x1F,
+        "funct7_value": TEX_FUNCT5,
+        "decode": decode,
+    },
+]
+
+# ---------------------------------------------------------------------------
+# Descriptor formats (D-ISA-13; HW doc section 6.2 contents, byte layout
+# pinned at Mesa-sim S3, 2026-11-28)
+#
+# Handles are opaque 64-bit byte offsets into the resident descriptor
+# tables. There is ONE descriptor per mip level: the descriptor for
+# level l of an image lives at handle + l * IMG_DESC_SIZE.
+# ---------------------------------------------------------------------------
+
+IMG_DESC_SIZE = 32
+# (name, byte offset, size in bytes, type)
+IMG_DESC_FIELDS = [
+    ("base_va",    0, 8, "u64"),  # this level's data pointer
+    ("row_stride", 8, 4, "u32"),  # bytes per row (this level)
+    ("img_stride", 12, 4, "u32"),  # bytes per slice/layer (this level)
+    ("width",      16, 4, "u32"),
+    ("height",     20, 4, "u32"),
+    ("depth",      24, 4, "u32"),  # depth, or array layers
+    ("format",     28, 1, "u8"),   # DESC_FMT_*
+    ("target",     29, 1, "u8"),   # DESC_TARGET_*
+    ("tiling",     30, 1, "u8"),   # DESC_TILING_*
+    ("levels",     31, 1, "u8"),   # total mip level count of the image
+]
+assert IMG_DESC_SIZE == IMAGE_DESC_BYTES
+
+SAMP_DESC_SIZE = 16
+# (name, byte offset, size in bytes, type); all 1-byte fields are u8.
+SAMP_DESC_FIELDS = [
+    ("wrap_s",           0, 1, "u8"),   # DESC_WRAP_*
+    ("wrap_t",           1, 1, "u8"),   # DESC_WRAP_*
+    ("wrap_r",           2, 1, "u8"),   # DESC_WRAP_*
+    ("min_filter",       3, 1, "u8"),   # DESC_FILTER_*
+    ("mag_filter",       4, 1, "u8"),   # DESC_FILTER_*
+    ("mip_filter",       5, 1, "u8"),   # DESC_MIPFILTER_*
+    ("compare_func",     6, 1, "u8"),   # 0 = compare off
+    ("max_aniso",        7, 1, "u8"),
+    ("lod_bias",         8, 4, "f32"),
+    ("min_lod_x16",     12, 1, "u8"),   # min_lod * 16, fixed point
+    ("max_lod_x16",     13, 1, "u8"),   # max_lod * 16, fixed point
+    ("border_color_idx", 14, 1, "u8"),
+    ("reserved",        15, 1, "u8"),
+]
+assert SAMP_DESC_SIZE == SAMPLER_DESC_BYTES
+
+# Image formats carried in the descriptor format byte.
+DESC_FMT_NONE = 0
+DESC_FMT_R8G8B8A8_UNORM = 1
+DESC_FMT_R8G8B8A8_SRGB = 2
+DESC_FMT_B8G8R8A8_UNORM = 3
+DESC_FMT_B8G8R8A8_SRGB = 4
+DESC_FMT_R8_UNORM = 5
+DESC_FMT_R8G8_UNORM = 6
+DESC_FMT_R16G16B16A16_FLOAT = 7
+DESC_FMT_R32_FLOAT = 8
+DESC_FMT_R32G32_FLOAT = 9
+DESC_FMT_R32G32B32A32_FLOAT = 10
+DESC_FMT_R8G8B8A8_SNORM = 11
+DESC_FMT_D32_SFLOAT = 12
+
+# Texture targets: the gallium pipe_texture_target values verbatim
+# (src/gallium/include/pipe/p_defines.h, verified 2026-11-28). This
+# gallium has no 2D_MS / 2D_MS_ARRAY targets: the enum ends at
+# CUBE_ARRAY = 8 and PIPE_MAX_TEXTURE_TYPES = 9 (multisample is a
+# separate resource property, not a target).
+DESC_TARGET_BUFFER = 0      # PIPE_BUFFER
+DESC_TARGET_1D = 1          # PIPE_TEXTURE_1D
+DESC_TARGET_2D = 2          # PIPE_TEXTURE_2D
+DESC_TARGET_3D = 3          # PIPE_TEXTURE_3D
+DESC_TARGET_CUBE = 4        # PIPE_TEXTURE_CUBE
+DESC_TARGET_RECT = 5        # PIPE_TEXTURE_RECT
+DESC_TARGET_1D_ARRAY = 6    # PIPE_TEXTURE_1D_ARRAY
+DESC_TARGET_2D_ARRAY = 7    # PIPE_TEXTURE_2D_ARRAY
+DESC_TARGET_CUBE_ARRAY = 8  # PIPE_TEXTURE_CUBE_ARRAY
+
+# Wrap modes: the gallium pipe_tex_wrap values verbatim (verified
+# 2026-11-28; note CLAMP = 1 precedes CLAMP_TO_EDGE = 2 in gallium).
+DESC_WRAP_REPEAT = 0                 # PIPE_TEX_WRAP_REPEAT
+DESC_WRAP_CLAMP = 1                  # PIPE_TEX_WRAP_CLAMP
+DESC_WRAP_CLAMP_TO_EDGE = 2          # PIPE_TEX_WRAP_CLAMP_TO_EDGE
+DESC_WRAP_CLAMP_TO_BORDER = 3        # PIPE_TEX_WRAP_CLAMP_TO_BORDER
+DESC_WRAP_MIRROR_REPEAT = 4          # PIPE_TEX_WRAP_MIRROR_REPEAT
+DESC_WRAP_MIRROR_CLAMP = 5           # PIPE_TEX_WRAP_MIRROR_CLAMP
+DESC_WRAP_MIRROR_CLAMP_TO_EDGE = 6   # PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE
+DESC_WRAP_MIRROR_CLAMP_TO_BORDER = 7  # PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER
+
+# Filters: the gallium pipe_tex_filter values verbatim.
+DESC_FILTER_NEAREST = 0  # PIPE_TEX_FILTER_NEAREST
+DESC_FILTER_LINEAR = 1   # PIPE_TEX_FILTER_LINEAR
+
+# Mip filters: the gallium pipe_tex_mipfilter values verbatim
+# (verified 2026-11-28; gallium orders NEAREST/LINEAR/NONE).
+DESC_MIPFILTER_NEAREST = 0  # PIPE_TEX_MIPFILTER_NEAREST
+DESC_MIPFILTER_LINEAR = 1   # PIPE_TEX_MIPFILTER_LINEAR
+DESC_MIPFILTER_NONE = 2     # PIPE_TEX_MIPFILTER_NONE
+
+DESC_TILING_LINEAR = 0
+
+# ---------------------------------------------------------------------------
+# Param-block handle area (FS; spec section 9: the param block layout
+# is a software contract, pinned here at Mesa-sim S3, 2026-11-28)
+#
+# Qwords 0..3 publish the resident descriptor tables; per sampler
+# index i, qwords 4+2i / 5+2i carry that binding's image and sampler
+# handles (opaque 64-bit byte offsets into the tables above).
+# ---------------------------------------------------------------------------
+
+PARAM_IMG_TABLE_BASE_QW = 0    # u64: image descriptor table base VA
+PARAM_IMG_TABLE_BYTES_QW = 1   # u64: image descriptor table size, bytes
+PARAM_SAMP_TABLE_BASE_QW = 2   # u64: sampler descriptor table base VA
+PARAM_SAMP_TABLE_BYTES_QW = 3  # u64: sampler descriptor table size, bytes
+PARAM_FIRST_HANDLE_QW = 4
+
+
+def param_handle_qwords(index):
+    """(image_handle_qword, sampler_handle_qword) for sampler index."""
+    if index < 0:
+        raise ValueError("sampler index out of range: %r" % (index,))
+    return (PARAM_FIRST_HANDLE_QW + 2 * index,
+            PARAM_FIRST_HANDLE_QW + 2 * index + 1)

@@ -244,15 +244,24 @@ the named base register. These instructions are *sends*: they
 issue to the sampler unit and complete asynchronously under the
 §1.6 interlock.
 
+**Pinned encoding (S3, erratum E-S3-1):** all tex ops are custom-1
+with funct7 = (aux<<5)|0x03 and funct3 selecting the op; the rd
+field names the single f-register group base `B` used in the table
+below (coordinates and results share the group, in place), and the
+handles are x-register operands in rs1/rs2. The descriptor byte
+formats and the param-block handle area are pinned in
+isa/lgpu_isa.py (IMG_DESC_FIELDS / SAMP_DESC_FIELDS,
+PARAM_*_QW).
+
 | Instruction | Operands | Result |
 |---|---|---|
-| `tex.sample fd, rs1(imghandle), rs2(samphandle), fs1(coordbase)` | coords = f[fs1..]: (u, v, w/layer, —) per dimensionality in the descriptor; LOD computed by the sampler from derivatives the hardware derives from the warp's quad values (implicit LOD, FS) or 0 (CS) | f[fd..fd+3] = (r, g, b, a) filtered texels, per lane |
-| `tex.sample.lod … , fs2(lod)` | as `sample`, explicit per-lane LOD in f[fs2] | as above |
-| `tex.sample.bias … , fs2(bias)` | as `sample`, LOD bias added | as above |
-| `tex.fetch fd, rs1(imghandle), fs1(icoordbase)` | integer texel coords, no filtering, no sampler | f[fd..fd+3] raw texel (converted per descriptor format) |
-| `tex.gather fd, rs1, rs2, fs1(coordbase), comp` | as `sample`; `comp` (imm 0–3) selects the component gathered from the 2×2 footprint | f[fd..fd+3] = the four footprint values of `comp` |
-| `tex.load fd, rs1(imghandle), fs1(icoordbase)` | storage-image load (no sampler, no filtering) | f[fd..fd+3] |
-| `tex.store rs1(imghandle), fs1(icoordbase), fs2(datbase)` | storage-image store of f[fs2..fs2+3] | — |
+| `tex.sample fB, rs1(imghandle), rs2(samphandle)` | coords = f[B..B+3]: (u, v, w/layer, —) per dimensionality in the descriptor; LOD computed by the sampler from derivatives the hardware derives from the warp's quad values (implicit LOD, FS) or 0 (CS) | f[B..B+3] = (r, g, b, a) filtered texels, per lane (in place) |
+| `tex.sample.lod … ` | as `sample`, explicit per-lane LOD in f[B+4] | as above |
+| `tex.sample.bias … ` | as `sample`, LOD bias in f[B+4] added | as above |
+| `tex.fetch fB, rs1(imghandle)` | integer texel coords in f[B..B+3] (as bit patterns), no filtering, no sampler | f[B..B+3] raw texel (converted per descriptor format) |
+| `tex.gather fB, rs1, rs2, comp` | as `sample`; `comp` (the aux field, 0–3) selects the component gathered from the 2×2 footprint | f[B..B+3] = the four footprint values of `comp` |
+| `tex.load fB, rs1(imghandle)` | storage-image load (no sampler, no filtering); texel coords in f[B..B+3] as bit patterns | f[B..B+3] |
+| `tex.store fB, rs1(imghandle)` | storage-image store: texel coords in f[B..B+3], data = f[B+4..B+7] | — |
 | `tex.size rd, rs1(imghandle), rs2(lod)` | image dimensions query | `rd` = packed (width, height, depth/layers) fields; `tex.levels rd, rs1` gives mip count |
 
 Image atomics are **not** in v1 (global AMOs cover the compute
@@ -367,9 +376,9 @@ the reservation, bit-level polish is Stage 2 work):
 | custom-0 | f7=0x08 | `redux.*` (f3 = op/type) |
 | custom-0 | f7=0x10–0x12 | `fence.acq/rel/acqrel` (f3 = scope) |
 | custom-0 | f7=0x20–0x26 | `sfu.rcp/rsqrt/sqrt.approx/sin/cos/exp2/log2` (f-reg R-type) |
-| custom-1 | f3=0x0–0x3 | `tex.sample`, `tex.sample.lod`, `tex.sample.bias`, `tex.gather` |
-| custom-1 | f3=0x4–0x6 | `tex.fetch`, `tex.load`, `tex.store` |
-| custom-1 | f3=0x7 | `tex.size`, `tex.levels` (f7 distinguishes) |
+| custom-1 | f7=(aux<<5)+0x03, f3=0x0–0x3 | `tex.sample`, `tex.sample.lod`, `tex.sample.bias`, `tex.gather` (pinned S3, E-S3-1) |
+| custom-1 | f7=(aux<<5)+0x03, f3=0x4–0x6 | `tex.fetch`, `tex.load`, `tex.store` |
+| custom-1 | f7=(aux<<5)+0x03, f3=0x7 | `tex.size`, `tex.levels` (aux distinguishes: 0 = size, 1 = levels) |
 | custom-1 | f7=0x01 | `interp` (mode in imm) |
 | custom-1 | f7=0x02 | `rtwrite`, `zwrite` (f3) |
 | custom-1 | f7=0x7F | **Reserved: `trace`** — ray tracing send (Stage 4, RTU); encoding space held |
@@ -462,11 +471,11 @@ base in `t1` from the VA map, §6):
 **Fragment epilogue** (sample → shade → write):
 
 ```
-        tex.sample  f8, a1, a2, f0    # a1/a2 = image/sampler handles
+        tex.sample  f0, a1, a2    # a1/a2 = image/sampler handles
                                       # addrs from the param block; coords
-                                      # at f0..; colour returns f8..f11
-        # ... shading arithmetic on f8..f11 ...
-        rtwrite     0, f8             # MRT0 ← f8..f11 for this stamp,
+                                      # at f0..; colour returns in place, f0..f3
+        # ... shading arithmetic on f0..f3 ...
+        rtwrite     0, f0             # MRT0 ← f0..f3 for this stamp,
                                       # live lanes only
         endpgm
 ```

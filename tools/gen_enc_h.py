@@ -58,6 +58,25 @@ def main():
     lines.append("#define LGPU_RTWRITE_FUNCT3 %uu" % lgpu_isa.RTWRITE_FUNCT3)
     lines.append("#define LGPU_ZWRITE_FUNCT3 %uu" % lgpu_isa.ZWRITE_FUNCT3)
     lines.append("")
+    lines.append("/* tex group (custom-1, funct7 = (aux<<5)|LGPU_TEX_FUNCT5; funct3 = op). */")
+    lines.append("#define LGPU_TEX_FUNCT5 0x%02Xu" % lgpu_isa.TEX_FUNCT5)
+    for _n in ("SAMPLE", "SAMPLE_LOD", "SAMPLE_BIAS", "GATHER", "FETCH",
+               "LOAD", "STORE", "SIZE"):
+        lines.append("#define LGPU_TEX_F3_%s %uu" % (_n, getattr(lgpu_isa, "TEX_F3_" + _n)))
+    lines.append("#define LGPU_TEX_AUX_SIZE %uu" % lgpu_isa.TEX_AUX_SIZE)
+    lines.append("#define LGPU_TEX_AUX_LEVELS %uu" % lgpu_isa.TEX_AUX_LEVELS)
+    lines.append("")
+    lines.append("/* Descriptor sizes (D-ISA-13; isa/lgpu_isa.py IMG/SAMP_DESC_FIELDS). */")
+    lines.append("#define LGPU_IMG_DESC_SIZE %uu" % lgpu_isa.IMG_DESC_SIZE)
+    lines.append("#define LGPU_SAMP_DESC_SIZE %uu" % lgpu_isa.SAMP_DESC_SIZE)
+    lines.append("")
+    lines.append("/* Param-block handle area qwords (FS; isa/lgpu_isa.py). */")
+    lines.append("#define LGPU_PARAM_IMG_TABLE_BASE_QW %uu" % lgpu_isa.PARAM_IMG_TABLE_BASE_QW)
+    lines.append("#define LGPU_PARAM_IMG_TABLE_BYTES_QW %uu" % lgpu_isa.PARAM_IMG_TABLE_BYTES_QW)
+    lines.append("#define LGPU_PARAM_SAMP_TABLE_BASE_QW %uu" % lgpu_isa.PARAM_SAMP_TABLE_BASE_QW)
+    lines.append("#define LGPU_PARAM_SAMP_TABLE_BYTES_QW %uu" % lgpu_isa.PARAM_SAMP_TABLE_BYTES_QW)
+    lines.append("#define LGPU_PARAM_FIRST_HANDLE_QW %uu" % lgpu_isa.PARAM_FIRST_HANDLE_QW)
+    lines.append("")
     lines.append("/* Xlgpu CSR addresses used by the Mesa shims (spec section 4). */")
     csr_names = {
         0x8C0: "LGPU_CSR_LANEID", 0x8D0: "LGPU_CSR_PIX_X",

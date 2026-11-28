@@ -235,6 +235,35 @@ def encode(mn, ops, pc, labels):
         return lgpu_isa.enc_rtwrite(XREG[ops[0]], FREG[ops[1]])
     if mn == "zwrite":
         return lgpu_isa.enc_zwrite(FREG[ops[0]])
+    # tex group (custom-1; encodings from lgpu_isa.enc_tex). The first
+    # operand names the f-register group base (sample-class ops) whose
+    # f[base..base+3] hold the coordinates and receive the result;
+    # rs1/rs2 are the x-registers holding the image/sampler handles.
+    if mn in ("tex.sample", "tex.sample.lod", "tex.sample.bias",
+              "tex.fetch", "tex.load", "tex.store"):
+        f3 = {"tex.sample": lgpu_isa.TEX_F3_SAMPLE,
+              "tex.sample.lod": lgpu_isa.TEX_F3_SAMPLE_LOD,
+              "tex.sample.bias": lgpu_isa.TEX_F3_SAMPLE_BIAS,
+              "tex.fetch": lgpu_isa.TEX_F3_FETCH,
+              "tex.load": lgpu_isa.TEX_F3_LOAD,
+              "tex.store": lgpu_isa.TEX_F3_STORE}[mn]
+        rs2 = XREG[ops[2]] if len(ops) > 2 else 0
+        return lgpu_isa.enc_tex(f3, FREG[ops[0]], XREG[ops[1]], rs2)
+    if mn == "tex.gather":
+        # tex.gather fB, xI, xS, comp   (comp = aux, 0..3)
+        return lgpu_isa.enc_tex(lgpu_isa.TEX_F3_GATHER, FREG[ops[0]],
+                                XREG[ops[1]], XREG[ops[2]],
+                                aux=parse_int(ops[3]))
+    if mn == "tex.size":
+        # tex.size xD, xI, xL   (xL = integer LOD register)
+        return lgpu_isa.enc_tex(lgpu_isa.TEX_F3_SIZE, XREG[ops[0]],
+                                XREG[ops[1]], XREG[ops[2]],
+                                aux=lgpu_isa.TEX_AUX_SIZE)
+    if mn == "tex.levels":
+        # tex.levels xD, xI
+        return lgpu_isa.enc_tex(lgpu_isa.TEX_F3_SIZE, XREG[ops[0]],
+                                XREG[ops[1]], 0,
+                                aux=lgpu_isa.TEX_AUX_LEVELS)
     if mn == ".word":
         return parse_int(ops[0]) & 0xFFFFFFFF
     raise ValueError("unknown mnemonic: %r" % mn)

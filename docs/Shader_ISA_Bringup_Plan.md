@@ -164,3 +164,17 @@ consumes.
     0x08 at-sample, 0 = perspective-correct default. The perspective
     w plane is launch state, not an interp channel.
 
+  - E-S3-1 (2026-11-28, Mesa-sim S3): tex operand form pinned at
+    encoding time. Spec §5.3's (fd, fs1, fs2, xs1, xs2) sketch is
+    superseded by the pinned group form (isa/lgpu_isa.py enc_tex,
+    custom-1, funct7 = (aux<<5)|0x03): coordinates and results share
+    one consecutive f-register group named by the rd field (in
+    place), the lod/bias scalar sits at group_base+4, tex.store data
+    at group_base+4..+7, and the two handles are x-register operands
+    in rs1/rs2. Descriptor byte formats (§6.2 contents) pinned in
+    isa/lgpu_isa.py (IMG_DESC_FIELDS/SAMP_DESC_FIELDS): image
+    descriptor 32 B with one entry per mip level (level l at
+    handle + l*32), sampler descriptor 16 B; format/target/wrap/
+    filter bytes carry the gallium pipe enum values. Param-block
+    handle area pinned: qwords 0-3 publish the table bases/sizes;
+    per-index image/sampler handles at qwords 4+2i / 5+2i.
