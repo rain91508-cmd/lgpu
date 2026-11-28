@@ -205,3 +205,69 @@ INSTRUCTION_GROUPS = {
 
 # Reserved for the Stage 4 RTU: the `trace` opcode (custom-1 space).
 RESERVED_OPCODES = ["trace"]
+
+# ---------------------------------------------------------------------------
+# Xlgpu instruction encodings (spec section 8)
+#
+# Section 8 reserves the custom-0 / custom-1 funct space; the bit-level
+# assignments below were pinned at Mesa-sim milestone S1 (2026-11-28) for
+# the instructions the FL/interpreter path implements first. All other
+# section-5 mnemonics remain reserved-but-unencoded until their milestone.
+# Encoders here are the single source used by tools/lgpu_asm.py; the C
+# interpreter decodes exactly these layouts.
+# ---------------------------------------------------------------------------
+
+OP_CUSTOM0 = 0x0B  # standard RISC-V custom-0 major opcode
+OP_CUSTOM1 = 0x2B  # standard RISC-V custom-1 major opcode
+
+# setrecon (custom-0): standalone reconvergence marker placed before a
+# potentially divergent branch (D-ISA-7). The 13-bit signed byte offset
+# in bits [24:12] gives the reconvergence point relative to the
+# setrecon's own PC; the branch that follows decides divergence.
+# funct7 = 0x00, funct3 = 0, rd field = 0.
+SETRECON_FUNCT7 = 0x00
+
+# kill / endpgm (custom-0): R-type layout, rs1/rs2/rd = 0.
+# funct7 = 0x03, funct3 selects: 0 = kill, 1 = endpgm.
+MASKCTL_FUNCT7 = 0x03
+KILL_FUNCT3 = 0
+ENDPGM_FUNCT3 = 1
+
+# rtwrite / zwrite (custom-1, send class): funct7 = 0x02, funct3 selects:
+# 0 = rtwrite, 1 = zwrite. For rtwrite, rs1 names the x-register holding
+# the render-target index and the rd-position field [11:7] names the
+# first of four consecutive f-registers (r, g, b, a). For zwrite the
+# rd-position field names the single f-register holding depth; rs1 = 0.
+GFXIO_FUNCT7 = 0x02
+RTWRITE_FUNCT3 = 0
+ZWRITE_FUNCT3 = 1
+
+
+def enc_setrecon(offset):
+    """setrecon offset: offset is a signed byte offset, -4096..4094, even."""
+    if offset % 2 or not -4096 <= offset <= 4094:
+        raise ValueError("setrecon offset out of range: %r" % (offset,))
+    imm13 = offset & 0x1FFF
+    return ((SETRECON_FUNCT7 << 25) | (imm13 << 12) | (0 << 7) | OP_CUSTOM0)
+
+
+def enc_kill():
+    return (MASKCTL_FUNCT7 << 25) | (KILL_FUNCT3 << 12) | OP_CUSTOM0
+
+
+def enc_endpgm():
+    return (MASKCTL_FUNCT7 << 25) | (ENDPGM_FUNCT3 << 12) | OP_CUSTOM0
+
+
+def enc_rtwrite(rs1, fbase):
+    if not 0 <= rs1 <= 31 or not 0 <= fbase <= 31:
+        raise ValueError("rtwrite operands out of range")
+    return ((GFXIO_FUNCT7 << 25) | (rs1 << 15) | (RTWRITE_FUNCT3 << 12)
+            | (fbase << 7) | OP_CUSTOM1)
+
+
+def enc_zwrite(fbase):
+    if not 0 <= fbase <= 31:
+        raise ValueError("zwrite operand out of range")
+    return ((GFXIO_FUNCT7 << 25) | (ZWRITE_FUNCT3 << 12)
+            | (fbase << 7) | OP_CUSTOM1)
