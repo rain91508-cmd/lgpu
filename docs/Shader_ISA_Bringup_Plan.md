@@ -1,0 +1,153 @@
+# LGPU Shader ISA Bring-up Plan — Compilation and Execution First
+
+Status: proposed 2026-11-28. Scope: the shader path only, ahead of
+the Stage 1 driver/pipeline work in LGPU_Implementation_Plan.md.
+Goal: a shader written in C (with Xlgpu builtins) compiles to an
+Xlgpu ELF, and that ELF executes with verified-correct results on
+two executors — Spike (single-thread semantics oracle) and the FL
+warp interpreter (the SIMT semantics definition). This de-risks
+the two hardest unknowns — the compiler retarget and the ISA
+semantics — before any driver, packet, or rasterizer work, and it
+produces the shader binaries and the FL shader core that Stage 1
+consumes.
+
+## 0. Scoping decisions (proposed)
+
+- **Front door for bring-up is C + LLVM IR, not SPIR-V/NIR.**
+  clang targets riscv64 with an Xlgpu builtins header; cases C
+  cannot express are written as hand LLVM IR. The SPIR-V/NIR front
+  end is Stage 1 driver work and lands on the *same* intrinsic
+  interface defined here, so nothing in this plan is throwaway.
+- **No LLVM fork for v0.** Xlgpu instructions are emitted as
+  RISC-V `.insn` directives: intrinsics in IR are lowered by a
+  small pass/script to inline asm carrying the exact encodings
+  from isa/lgpu_isa.py, and the stock assembler produces the ELF.
+  A real TableGen target in a patched LLVM is deferred until the
+  ISA has survived bring-up (it is a milestone-sized job of its
+  own and teaches nothing about the ISA).
+- **Spike's role is single-thread only** (the user's framing):
+  base-ISA semantics + thread-local Xlgpu ops + identity CSRs.
+  Warp collectives are *defined* by the FL interpreter; Spike
+  never models a warp.
+- Everything runs on whss5; new code lives in this repo
+  (sw/compiler/, sw/spike_xlgpu/, model/fl/, tests/shaders/,
+  tools/).
+
+## 1. Compilation path (workstream A)
+
+- A1. Toolchain inventory (day 1 checks): does the prebuilt LLVM
+  20.1.8 on whss5 include the RISC-V backend and llvm-mc/lld?
+  Does the ACT4 environment (/Local/chenpeng/act4-env.sh) already
+  provide a RISC-V gcc/clang usable for Spike test programs?
+  Record findings in this doc's appendix as they land.
+- A2. `sw/compiler/lgpu_builtins.h`: clang builtins/intrinsics for
+  every Xlgpu group (divergence/mask, lane exchange, tex sends,
+  graphics I/O, sync, SFU), typed per the ISA spec §5/§9 ABI.
+- A3. `.insn` lowering: intrinsic → inline-asm `.insn` with
+  encodings generated from isa/lgpu_isa.py (one source of truth;
+  the generator is a build step, not hand-copied tables).
+- A4. Shader binary format v0: a RISC-V ELF (lld, linker script
+  in sw/compiler/) with entry symbol, a header section carrying
+  stage, register usage, SLM bytes, and the §9 entry-register
+  contract; consumed identically by Spike harness, FL, and
+  (later) the driver.
+- A5. `tools/lgpu_dis.py`: Python disassembler for Xlgpu words
+  (base ISA via llvm-objdump; Xlgpu via lgpu_isa.py) — the
+  bring-up debugging lens.
+- A6. Shader ladder (tests/shaders/), one rung per ISA area:
+  (i) SAXPY compute; (ii) divergence + ballot/shfl with
+  hand-computed expectations; (iii) global memory + atomics;
+  (iv) SLM + bar.wg reduction; (v) tex.* against a populated
+  descriptor table; (vi) VS/FS triangle pair against
+  harness-fed stamps.
+
+## 2. Execution path 1 — Spike oracle (workstream B)
+
+- B1. Build Spike from /Local/chenpeng/riscv-isa-sim @ 473e57d8
+  (host build; record missing deps, e.g. dtc, as they surface).
+- B2. Validate the oracle before trusting it: run the relevant
+  RV64 arch-test suites (the machinery the user already operates
+  for the CPU project) against this Spike for the base string
+  rv64imafd_zfh_zba_zbb_zbs_zca. Green = the base is a reference.
+- B3. `sw/spike_xlgpu/`: a Spike extension (extlib) implementing
+  thread-local Xlgpu ops (SFU per the D-ISA-12 contract, CSR
+  identity reads returning the harness-configured thread's IDs)
+  and trapping on warp-collective ops (out of Spike's scope by
+  design, §0).
+- B4. Shader-runner harness: loads a shader ELF + a memory image,
+  sets the §9 entry state (a0 = param block), runs one thread,
+  dumps registers/memory for comparison.
+
+## 3. Execution path 2 — FL warp interpreter (workstream C)
+
+- C1. `model/fl/`: a Python interpreter executing whole warps
+  (32 lanes) exactly per ISA spec §1 — hardware mask/PC stack,
+  setrecon, collectives with explicit member masks, deferred
+  kill, scoreboard interlock modeled functionally. Decode is
+  driven by isa/lgpu_isa.py.
+- C2. Memory via the model-memory abstraction shared with the
+  trace harness (tools/trace/); SLM per workgroup; multi-warp
+  workgroups with bar.wg; AMOs at their D-ISA address scopes.
+- C3. tex.* functional sampler: descriptor fetch through the
+  D-ISA-13 resident tables (handles bounds-checked), point and
+  bilinear filtering per the HW descriptor formats; graphics I/O
+  stubs (interp from harness-supplied plane equations; rtwrite
+  captured as per-stamp records) so the VS/FS ladder rung runs
+  without a rasterizer.
+- C4. SFU: one Python implementation of the D-ISA-12 contract —
+  this is the arithmetic definition every other executor diffs
+  against (plan S0-5).
+
+## 4. Verification (workstream D)
+
+- D1. Scalar differential: every ladder rung that is
+  single-threadable runs on Spike and on FL lane 0; register and
+  memory results must be bit-identical (SFU included — both
+  implement the D-ISA-12 algorithm; any divergence is a bug in
+  one of them, by construction of the contract).
+- D2. Warp differential: collective/divergence rungs check
+  against hand-computed golden vectors in tests/shaders/.
+- D3. Stress rung: the Mandelbulb fragment computation recast as
+  a compute kernel over a pixel grid; compare against the
+  llvmpipe golden PNG with an explicit SFU-tolerance report
+  (S0-5: SFU is the enumerated exception vs llvmpipe only).
+- D4. Every ISA ambiguity or contradiction found is logged as a
+  spec erratum in this doc's appendix and folded back into
+  isa/LGPU_Shader_ISA_Spec.md as a ruling or a fix — bring-up is
+  the ISA's first real review.
+
+## 5. Milestones (each has an exit test)
+
+- M1 Toolchain smoke: SAXPY in C → Xlgpu ELF → lgpu_dis
+  round-trips every Xlgpu word. (A1–A5, ladder i)
+- M2 Spike oracle: arch-test base suites green; shader-runner
+  executes SAXPY single-thread; results match a Python-computed
+  expectation. (B1–B4)
+- M3 FL warp core: scalar + divergence + collectives; ladder
+  i–ii warp-wide; scalar differential vs Spike green. (C1, D1–D2)
+- M4 Memory and sync: ladder iii–iv; multi-warp workgroups;
+  a small set of hand-checked memory-model cases. (C2)
+- M5 Texture and graphics I/O: ladder v–vi; tex results match a
+  Python reference sampler on a known image; interp matches
+  plane-equation math. (C3)
+- M6 Stress + errata: Mandelbulb compute rung with the
+  SFU-tolerance report; errata list folded into the ISA spec.
+  (D3–D4)
+
+## 6. Risks and open questions
+
+- LLVM prebuilt may lack the RISC-V backend → fallback order:
+  ACT4 toolchain, distro packages, source build (largest).
+- Spike's extension API covers instruction decode hooks; if any
+  thread-local op cannot be expressed, it moves to the FL-only
+  set and Spike traps on it (documented in B3's README).
+- `.insn` emission keeps operands in fixed registers for some
+  forms; acceptable for bring-up, revisited with the TableGen
+  target.
+- glslang/SPIR-V is deliberately out of scope here (§0); the
+  first GLSL shader arrives with the Stage 1 NIR path.
+
+## Appendix (to be filled during bring-up)
+
+- A1 findings: (toolchain inventory results)
+- Spec errata log: (D4 entries)
