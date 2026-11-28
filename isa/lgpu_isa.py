@@ -271,3 +271,46 @@ def enc_zwrite(fbase):
         raise ValueError("zwrite operand out of range")
     return ((GFXIO_FUNCT7 << 25) | (ZWRITE_FUNCT3 << 12)
             | (fbase << 7) | OP_CUSTOM1)
+
+
+# interp (custom-1, send class): funct7 = 0x01 (spec section 8 reserves
+# custom-1 funct7=0x01 for interp, "mode in imm"). Pinned at Mesa-sim
+# milestone S2 (2026-11-28). XS-style layout, all non-opcode fields are
+# immediates except the destination:
+#   [11:7]   rd   = destination f-register
+#   [19:15]  attr[4:0]
+#   [14:12]  attr[7:5]  (the funct3 field is immediate payload here;
+#                        interp is the only funct7=0x01 op, so no
+#                        funct3 selector is needed)
+#   [24:20]  mode (5 bits, bit flags below)
+# attr is the FLAT SCALAR CHANNEL index into the FS input coefficient
+# arrays (a0 / dadx / dady) exactly as llvmpipe's NIR builder indexes
+# them (params.inputs): attr = input_slot * 4 + component, where
+# input_slot is the NIR driver_location of the shader input. The
+# position slot (coefficient slot 0) is NOT an interp target and is
+# excluded from this indexing; the perspective w plane is launch
+# state, not a channel. Range 0..255 (64 input slots x 4 components).
+# This pinning supersedes spec section 5.4's pre-pinning wording
+# "attribute index (imm, 0-31)"; see the D4 erratum E-S2-1 in
+# docs/Shader_ISA_Bringup_Plan.md.
+INTERP_FUNCT7 = 0x01
+
+# interp mode bits (spec section 5.4). mode = 0 is the default:
+# perspective-correct (smooth) interpolation at the pixel center.
+INTERP_MODE_NOPERSPECTIVE = 0x01  # linear (no perspective divide)
+INTERP_MODE_FLAT = 0x02           # provoking-vertex value (a0) broadcast
+INTERP_MODE_CENTROID = 0x04       # evaluate at the centroid
+INTERP_MODE_AT_SAMPLE = 0x08      # evaluate at the named sample
+# mode bit 4 (0x10) is reserved, must be 0.
+
+
+def enc_interp(attr, mode, fdst):
+    if not 0 <= attr <= 255:
+        raise ValueError("interp attr out of range: %r" % (attr,))
+    if not 0 <= mode <= 0x0F:
+        raise ValueError("interp mode out of range: %r" % (mode,))
+    if not 0 <= fdst <= 31:
+        raise ValueError("interp fdst out of range: %r" % (fdst,))
+    return ((INTERP_FUNCT7 << 25) | (mode << 20) | ((attr & 0x1F) << 15)
+            | (((attr >> 5) & 0x7) << 12) | (fdst << 7) | OP_CUSTOM1)
+

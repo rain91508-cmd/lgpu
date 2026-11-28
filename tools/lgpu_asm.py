@@ -227,6 +227,10 @@ def encode(mn, ops, pc, labels):
         return lgpu_isa.enc_kill()
     if mn == "endpgm":
         return lgpu_isa.enc_endpgm()
+    if mn == "interp":
+        # interp fdst, attr, mode  (attr/mode are immediates, lgpu_isa)
+        return lgpu_isa.enc_interp(parse_int(ops[1]), parse_int(ops[2]),
+                                   FREG[ops[0]])
     if mn == "rtwrite":
         return lgpu_isa.enc_rtwrite(XREG[ops[0]], FREG[ops[1]])
     if mn == "zwrite":
@@ -294,3 +298,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

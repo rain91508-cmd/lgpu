@@ -151,3 +151,16 @@ consumes.
 
 - A1 findings: (toolchain inventory results)
 - Spec errata log: (D4 entries)
+  - E-S2-1 (2026-11-28, Mesa-sim S2): interp attr semantics clarified
+    at encoding pinning. Spec §5.4's "attr = attribute index (imm,
+    0–31)" is superseded: the pinned attr (isa/lgpu_isa.py
+    enc_interp, custom-1 funct7=0x01) is the flat scalar channel
+    index into the FS input coefficient arrays (a0/dadx/dady) exactly
+    as llvmpipe's NIR builder indexes its input array (position slot
+    excluded): attr = input_slot*4 + component, input_slot = the NIR
+    driver_location, range 0–255. Layout: fd in rd [11:7],
+    attr[4:0] in [19:15], attr[7:5] in [14:12], mode in [24:20];
+    mode bits: 0x01 noperspective, 0x02 flat, 0x04 centroid,
+    0x08 at-sample, 0 = perspective-correct default. The perspective
+    w plane is launch state, not an interp channel.
+
