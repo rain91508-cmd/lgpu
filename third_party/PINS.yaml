@@ -6,7 +6,17 @@
 # checkouts against these pins and clones the missing ones (fork URL
 # preferred, else upstream). Flat structure: one list of flat mappings.
 #
-# Fields: name, upstream, fork, pin, local, role, status.
+# Fields: name, upstream, fork, pin, local, role, status, dev_branch.
+#
+# Branch policy (user rule, 2026-11-28): development on an external repo
+# is done on a dedicated branch created from that repo's stable base --
+# the latest stable release where a usable release train exists,
+# otherwise the pinned commit recorded here. Never develop directly on
+# a tracked upstream branch or a moving tip. Applied: mesa dev_branch
+# lgpu-sim (from lgpu-base, the Mesa 26.3.1 release-tree import);
+# riscv-isa-sim dev_branch lgpu-dev (from pin 473e57d8 -- upstream's
+# only release is v1.1.0 from 2021, so the fork's pinned commit, the
+# same one the user's gem5 tree carries, is the stable base).
 
 deps:
   - name: mesa
@@ -16,6 +26,7 @@ deps:
     local: /Local/chenpeng/lavapipe-demo/mesa
     role: golden reference (Lavapipe) + SW fork base
     status: active
+    dev_branch: lgpu-sim
   - name: riscv-isa-sim
     upstream: https://github.com/riscv-software-src/riscv-isa-sim
     fork: https://github.com/rain91508-cmd/riscv-isa-sim
@@ -23,6 +34,7 @@ deps:
     local: /Local/chenpeng/riscv-isa-sim
     role: single-shader-thread scalar semantics oracle (Spike; same fork commit the user's gem5 tree carries as a gitlink)
     status: active
+    dev_branch: lgpu-dev
   - name: gem5
     upstream: none
     fork: https://github.com/rain91508-cmd/gem5
