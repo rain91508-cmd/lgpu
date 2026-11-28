@@ -3,11 +3,15 @@
 Status: proposed 2026-11-28. This plan slots in BEFORE the FL
 model work (implementation plan Stage 1) and reorders the
 executor half of Shader_ISA_Bringup_Plan.md: the first working
-Xlgpu executor is a C++ interpreter inside our Mesa fork, driven
-by the real Lavapipe pipeline; Spike and the Python FL follow and
-diff against it. The bring-up plan's compilation workstream
-(intrinsics, .insn lowering, ELF format, lgpu_isa.py as the one
-source of truth) is shared unchanged.
+warp executor is a C++ interpreter inside our Mesa fork, driven
+by the real Lavapipe pipeline. Spike is modified in this same
+phase (our fork, Xlgpu extension) as the single-thread executor
+and scalar oracle, per the bring-up plan's workstream B. What
+is deferred is only the FL *model* implementation (Python FL /
+PyMTL3) — no PyMTL3 model work happens in this phase. The
+bring-up plan's compilation workstream (intrinsics, .insn
+lowering, ELF format, lgpu_isa.py as the one source of truth)
+is shared unchanged.
 
 ## 0. Goal and non-goals
 
@@ -155,9 +159,14 @@ demo binary renders both ways for comparison.
 - Reuses from Shader_ISA_Bringup_Plan.md: intrinsics list,
   .insn lowering, ELF v0, lgpu_isa.py, the D-ISA-12 SFU
   contract, the shader ladder (as the §4 test set's skeleton).
-- Defers, does not cancel: Spike differential (bring-up M2/M3)
-  and the Python FL (Stage 1) — both now gain a second working
-  executor to diff against, which strengthens them.
+- In this phase, alongside S1–S5: Spike modification and
+  differential (bring-up plan workstream B and milestones
+  M2/M3) — Spike executes single threads of the same shader
+  ELFs the Mesa simulator runs warp-wide, and the two executors
+  diff on scalar behavior. Deferred, not cancelled: the FL
+  model implementation (Python FL of Stage 1, and PyMTL3 CL/RTL
+  of Stages 2–3), which later diffs against both executors
+  built here.
 - Feeds Stage 1: the NIR translator and the descriptor-table
   driver logic are early versions of the real driver's compiler
   and binding code, written against the real pipeline from day
