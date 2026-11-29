@@ -11,6 +11,7 @@ references for the Stage 1 exit check (pixel-exact vs the FL model).
 | `triangle.png` | `tests/workloads/triangle.c` (offscreen Vulkan triangle, `run_demo.sh`) | 800×600 | `c04b34ff919861e468cd9fe3f76f9df9` |
 | `mandelbulb_4k.png` | `tests/workloads/fractal/` (raymarched power-8 Mandelbulb, `run_fractal.sh`) | 3840×2160 | `87fb67562b16502f320bc8410d08adca` |
 | `texquad.png` | `tests/workloads/texquad.c` (offscreen Vulkan textured quad, 256x256 pattern texture, NEAREST left half / LINEAR right half) | 800x600 | `0904bd97202d8cf4efd65d78a6eb52ac` |
+| `fractal.png` | `demo-fractal/scene` (raymarched power-8 Mandelbulb, lavapipe-demo) | 800x600 | `4ba353e090034ecea91fe9e5d6c15a22` |
 
 The copies in this directory were uploaded from the original render
 outputs and their md5s re-verified on whss5 after upload — they match
@@ -35,3 +36,13 @@ reference for the S4 sim gate:
 | SAXPY (N=1048576, a=1.375, wg 256, grid 4096) | `tests/workloads/saxpy_out.bin` | 4194304 B | `9b86fc537969567a8d61a55fa7b00633` | `0x4098f5e71682011f` |
 | Workgroup reduce (SLM tree + barrier, 4096 partials) | `tests/workloads/reduce_out.bin` | 16384 B | `62778836f7f40cf0cc601b0327130c1c` | `0xeb868ffa7cd518df` |
 
+
+`fractal.png` was rendered 2026-11-29 on whss5 by the Mesa LGPU fork
+build (`/Local/chenpeng/mesa-lgpu-build/prefix`, LGPU_SIM unset) and
+verified byte-identical from the pinned lavapipe-demo build. It is
+the golden for the S5 sim gate: the LGPU_SIM=1 render from a cold
+shader cache is compared against it with `tools/pngcmp.py` plus a
+delta histogram analysis. SFU-class divergence (fpow/fsin/fcos via
+the SFU pipeline vs native) is sanctioned by the S5 plan; the S5 sim
+render is deterministic and lands at 99.68% pixel-exact (max
+per-channel delta 81, 84% of mismatches at delta 1).
