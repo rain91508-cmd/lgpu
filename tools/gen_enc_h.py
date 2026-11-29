@@ -90,6 +90,14 @@ def main():
     lines.append("#define LGPU_PARAM_SAMP_TABLE_BYTES_QW %uu" % lgpu_isa.PARAM_SAMP_TABLE_BYTES_QW)
     lines.append("#define LGPU_PARAM_FIRST_HANDLE_QW %uu" % lgpu_isa.PARAM_FIRST_HANDLE_QW)
     lines.append("")
+    lines.append("/* SFU group (custom-0; funct7 = op, funct3 = 0, rs2 = 0). */")
+    for _n in ("RCP", "RSQRT", "SQRT_APPROX", "SIN", "COS", "EXP2", "LOG2"):
+        lines.append("#define LGPU_SFU_%s_FUNCT7 0x%02Xu"
+                     % (_n, lgpu_isa.SFU_FUNCT7["sfu." + _n.lower().replace("_approx", ".approx")]))
+    lines.append("")
+    lines.append("/* FS position coefficients qword (FS param block; isa/lgpu_isa.py). */")
+    lines.append("#define LGPU_PARAM_FS_POS_QW %uu" % lgpu_isa.PARAM_FS_POS_QW)
+    lines.append("")
     lines.append("/* SLM aperture base (spec section 6). */")
     lines.append("#define LGPU_SLM_APERTURE_BASE 0x%012Xull" % lgpu_isa.SLM_APERTURE_BASE)
     lines.append("")

@@ -499,6 +499,90 @@ def decode(word):
     }
 
 
+# SFU group (custom-0): special-function approximations (spec section
+# 5 / section 8). Pinned at Mesa-sim milestone S5 (2026-11-29); see
+# the erratum E-S5-2 in docs/Shader_ISA_Bringup_Plan.md. Spec section
+# 8 reserves custom-0 funct7 0x20-0x26 for the SFU ops in the order
+# listed there ("f-reg R-type"); the pinning fixes the remaining
+# fields: funct3 = 0, rs2 = 0.
+#
+#   [31:25]  funct7 = SFU_FUNCT7[mnemonic] (0x20-0x26)
+#   [24:20]  rs2 = 0
+#   [19:15]  rs1 = source f-register
+#   [14:12]  funct3 = 0
+#   [11:7]   rd  = destination f-register
+#   [6:0]    opcode = custom-0 (0x0B)
+#
+# Precision is contractual per D-ISA-12; the one algorithm per op
+# that CL/RTL must reproduce bit-for-bit is docs/SFU_Algorithms.md,
+# implemented in tools/sfu_ref.py.
+SFU_RCP_FUNCT7 = 0x20
+SFU_RSQRT_FUNCT7 = 0x21
+SFU_SQRT_APPROX_FUNCT7 = 0x22
+SFU_SIN_FUNCT7 = 0x23
+SFU_COS_FUNCT7 = 0x24
+SFU_EXP2_FUNCT7 = 0x25
+SFU_LOG2_FUNCT7 = 0x26
+SFU_FUNCT7 = {
+    "sfu.rcp": SFU_RCP_FUNCT7,
+    "sfu.rsqrt": SFU_RSQRT_FUNCT7,
+    "sfu.sqrt.approx": SFU_SQRT_APPROX_FUNCT7,
+    "sfu.sin": SFU_SIN_FUNCT7,
+    "sfu.cos": SFU_COS_FUNCT7,
+    "sfu.exp2": SFU_EXP2_FUNCT7,
+    "sfu.log2": SFU_LOG2_FUNCT7,
+}
+SFU_FUNCT3 = 0
+_SFU_BY_FUNCT7 = {v: k for k, v in SFU_FUNCT7.items()}
+
+
+def enc_sfu(mnemonic_or_funct7, rd, rs1):
+    """Encode one SFU instruction (see the layout comment above).
+
+    mnemonic_or_funct7 is an SFU_FUNCT7 key (e.g. "sfu.rcp") or a
+    funct7 value 0x20-0x26; rd is the destination f-register and rs1
+    the source f-register.
+    """
+    if isinstance(mnemonic_or_funct7, str):
+        if mnemonic_or_funct7 not in SFU_FUNCT7:
+            raise ValueError("sfu mnemonic out of range: %r"
+                             % (mnemonic_or_funct7,))
+        funct7 = SFU_FUNCT7[mnemonic_or_funct7]
+    else:
+        funct7 = mnemonic_or_funct7
+        if funct7 not in _SFU_BY_FUNCT7:
+            raise ValueError("sfu funct7 out of range: %r" % (funct7,))
+    for v in (rd, rs1):
+        if not 0 <= v <= 31:
+            raise ValueError("sfu register field out of range: %r" % (v,))
+    return _r(OP_CUSTOM0, funct7, SFU_FUNCT3, rd, rs1, 0)
+
+
+def decode_sfu(word):
+    """Decode one 32-bit word as an SFU instruction. Returns a dict
+    of fields, or None if the word is not an SFU instruction.
+
+    SFU identification: opcode == custom-0, funct7 in 0x20-0x26,
+    funct3 == 0 and rs2 == 0.
+    """
+    if (word & 0x7F) != OP_CUSTOM0:
+        return None
+    funct7 = (word >> 25) & 0x7F
+    if funct7 not in _SFU_BY_FUNCT7:
+        return None
+    if ((word >> 12) & 0x7) != SFU_FUNCT3 or ((word >> 20) & 0x1F) != 0:
+        return None
+    return {
+        "mnemonic": _SFU_BY_FUNCT7[funct7],
+        "opcode": OP_CUSTOM0,
+        "funct7": funct7,
+        "funct3": SFU_FUNCT3,
+        "rd": (word >> 7) & 0x1F,
+        "rs1": (word >> 15) & 0x1F,
+        "rs2": 0,
+    }
+
+
 # Decoder table: one entry per pinned custom-1 group identifiable by
 # opcode + a funct7 mask/value pair. Tex is the first entry whose
 # funct7 is not a single fixed value (aux occupies the top 2 bits),
@@ -511,6 +595,19 @@ DECODERS = [
         "funct7_value": TEX_FUNCT5,
         "decode": decode,
     },
+]
+
+# SFU entries: one per op, each an exact funct7 match on custom-0
+# (the tex entry above is the mask form because aux shares funct7).
+DECODERS += [
+    {
+        "name": _mn,
+        "opcode": OP_CUSTOM0,
+        "funct7_mask": 0x7F,
+        "funct7_value": _f7,
+        "decode": decode_sfu,
+    }
+    for _mn, _f7 in SFU_FUNCT7.items()
 ]
 
 # ---------------------------------------------------------------------------
@@ -650,3 +747,26 @@ def param_handle_qwords(index):
         raise ValueError("sampler index out of range: %r" % (index,))
     return (PARAM_FIRST_HANDLE_QW + 2 * index,
             PARAM_FIRST_HANDLE_QW + 2 * index + 1)
+
+
+# ---------------------------------------------------------------------------
+# Param-block FS position area (FS; spec section 9: the param block
+# layout is a software contract, pinned here at Mesa-sim S5,
+# 2026-11-29; see the erratum E-S5-1 in
+# docs/Shader_ISA_Bringup_Plan.md)
+#
+# The handle area above bounds the FS param block: qwords 0..3 are
+# the descriptor tables and qwords 4..67 are handles for at most 32
+# sampler indices (4 + 2*32 = 68). Qword 68, at byte offset 68*8 =
+# 544, publishes the position slot's plane coefficients: six
+# consecutive f32 [z_a0, z_dadx, z_dady, w_a0, w_dadx, w_dady] -- the
+# z and w (1/w) planes of gl_FragCoord, in the same coefficient
+# convention as interp (value = fmaf(dadx, (float)pix_x, a0) then
+# fmaf(dady, (float)pix_y, .)). gl_FragCoord.x/.y are not in the
+# block: they are (float)pix.x + 0.5f / (float)pix.y + 0.5f from the
+# pix CSRs (0x8D0/0x8D1).
+# ---------------------------------------------------------------------------
+
+PARAM_FS_POS_QW = 68  # six f32 at byte offset 544: see the layout above
+PARAM_FS_POS_COEF_F32S = ["z_a0", "z_dadx", "z_dady",
+                          "w_a0", "w_dadx", "w_dady"]
