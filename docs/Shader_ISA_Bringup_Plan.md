@@ -203,3 +203,30 @@ consumes.
     The S1-S3 shaders were unaffected only because their
     reconvergence offsets happened to be multiples of 8. The
     encoding itself is unchanged.
+
+  - E-S5-1 (2026-11-29, Mesa-sim S5): FS position (gl_FragCoord)
+    ABI pinned (software contract, spec section 9; pinned in
+    isa/lgpu_isa.py as PARAM_FS_POS_QW). gl_FragCoord.x/.y come from
+    the pix CSRs (0x8D0/0x8D1) plus 0.5f; the z and w (1/w) plane
+    coefficients are published in the FS param block at qword 68
+    (byte offset 544) as six consecutive f32 [z_a0, z_dadx, z_dady,
+    w_a0, w_dadx, w_dady], in the interp coefficient convention, so
+    the position slot is evaluated exactly like llvmpipe's
+    lp_bld_interp.c attrib 0 (chan 0/1 = pixoff + 0.5 pos_offset,
+    chan 2/3 = linear interp with no perspective divide). Qword 68
+    is the first qword past the handle area, which bounds the FS
+    handle area at 32 sampler indices (qwords 4..67). The
+    translator lowers load_input of the position slot to CSR reads
+    plus these two plane evaluations; the position slot is not an
+    interp target (see E-S2-1).
+
+  - E-S5-2 (2026-11-29, Mesa-sim S5): SFU funct3/rs2 pinned
+    (isa/lgpu_isa.py SFU_FUNCT7 / enc_sfu). Spec section 8 reserved
+    custom-0 funct7 0x20-0x26 for the SFU ops in listed order
+    (sfu.rcp 0x20, sfu.rsqrt 0x21, sfu.sqrt.approx 0x22, sfu.sin
+    0x23, sfu.cos 0x24, sfu.exp2 0x25, sfu.log2 0x26) as "f-reg
+    R-type" without fixing funct3/rs2. Pinned: funct3 = 0, rs2 = 0,
+    rd = destination f-register, rs1 = source f-register. The
+    D-ISA-12 algorithms (one per op, FL-defined, CL/RTL
+    bit-identical) are specified in docs/SFU_Algorithms.md and
+    implemented in tools/sfu_ref.py.

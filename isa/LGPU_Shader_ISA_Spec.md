@@ -375,7 +375,7 @@ the reservation, bit-level polish is Stage 2 work):
 | custom-0 | f7=0x04–0x07 | `shfl.idx/up/down/bfly` (f7 low bits = mode; f3 = x/f form) |
 | custom-0 | f7=0x08 | `redux.*` (f3 = op/type) |
 | custom-0 | f7=0x10–0x12 | `fence.acq/rel/acqrel` (f3 = scope) |
-| custom-0 | f7=0x20–0x26 | `sfu.rcp/rsqrt/sqrt.approx/sin/cos/exp2/log2` (f-reg R-type) |
+| custom-0 | f7=0x20–0x26 | `sfu.rcp/rsqrt/sqrt.approx/sin/cos/exp2/log2` (f-reg R-type) (funct3=0, rs2=0; pinned S5, E-S5-2) |
 | custom-1 | f7=(aux<<5)+0x03, f3=0x0–0x3 | `tex.sample`, `tex.sample.lod`, `tex.sample.bias`, `tex.gather` (pinned S3, E-S3-1) |
 | custom-1 | f7=(aux<<5)+0x03, f3=0x4–0x6 | `tex.fetch`, `tex.load`, `tex.store` |
 | custom-1 | f7=(aux<<5)+0x03, f3=0x7 | `tex.size`, `tex.levels` (aux distinguishes: 0 = size, 1 = levels) |
@@ -397,7 +397,10 @@ shipping GPU builds full-range reduction in hardware). The bound
 numbers are frozen as the FL implementation lands them, within the
 adopted PTX ceilings. Precise forms: `fsqrt` from F; the rest via
 library sequences on the SFU seeds (the PTX `.approx` vs `.rn`
-split, adopted).
+split, adopted). The one algorithm per op that the FL model
+implements (and CL/RTL reproduce bit-for-bit) is specified in
+docs/SFU_Algorithms.md, with its reference implementation in
+tools/sfu_ref.py (pinned S5, E-S5-2).
 
 ## 9. Launch ABI and calling convention
 
@@ -421,7 +424,12 @@ undefined):
 
 The **param block** is a driver-built, read-only memory object
 (uniforms, descriptor handles, push constants); its layout is a
-software contract (SW doc), not ISA. IDs beyond the entry registers
+software contract (SW doc), not ISA. For FS, the block also
+publishes the position slot's z/w plane coefficients at
+PARAM_FS_POS_QW = 68 (six f32; the handle area ahead of it bounds
+FS bindings at 32 sampler indices), so gl_FragCoord.z/.w evaluate
+from the same coefficient convention as interp while .x/.y come
+from the pix CSRs plus 0.5 (pinned S5, E-S5-1). IDs beyond the entry registers
 are read from CSRs (§4) at any point — the `%tid`-style model, not
 AMD's launch-register packing, because CSR reads keep entry state
 minimal and let rarely-used IDs cost nothing.
