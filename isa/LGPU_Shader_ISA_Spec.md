@@ -187,6 +187,7 @@ lanes in (current exec mask ∩ member mask argument).
 | Instruction | Semantics |
 |---|---|
 | `setrecon target` | **Reconvergence marker** (SSY analogue). Declares that the reconvergence point of the next divergent branch executed by this warp is `target` (a code address, assembler-resolved label). Must dominate the branch it serves and name its immediate post-dominator. The hardware pushes {restore mask, `target`} when that branch diverges. A `setrecon` whose branch turns out uniform is a no-op. The compiler must emit `setrecon` before every potentially divergent branch (ABI obligation, §9); a divergent branch with no live `setrecon` reconverges at warp end (defined, but a compiler bug in practice). |
+| `setrecon.far target` | **Wide-reach form of `setrecon`** (adopted 2026-11-29, D-ISA-14). Identical semantics; only the target offset field is wider (18 bits, §8), for shaders whose reconvergence point sits beyond the base form's ±4 KiB reach (large shaders — the S5 fractal FS is ~78 KiB). Encoders must emit the base form whenever its offset fits and `setrecon.far` only when it cannot reach; decoders accept both. |
 | `syncwarp rs1` | **Explicit convergence + ordering.** Participants = lanes named in `rs1` ∩ live lanes. Each participating lane waits until all participants have arrived, then all proceed with the exec mask restored to the participant set. Acts as an acquire+release fence among the participating lanes. This is the `bar.warp.sync` analogue; it is the *only* guaranteed reconvergence point other than a `setrecon` IPDOM. **Mask uniformity (D-ISA-8):** the `rs1` value must be identical in all participating lanes — a compiler obligation, discharged by construction (legal masks originate from `ballot`/`activemask`/`vote`, whose results agree across participants). If the values nevertheless differ, the value presented by the **lowest-numbered participating lane** defines the rendezvous (deterministic in FL/CL/RTL; not undefined behavior). |
 | `activemask rd` | `rd` = the warp's current execution mask (identical value in every active lane). |
 | `ballot rd, rs1` | `rd` (in every participant) = mask of participants whose `rs1` ≠ 0. Participants = current exec mask. |
@@ -368,11 +369,12 @@ the reservation, bit-level polish is Stage 2 work):
 
 | Opcode | funct7/funct3 | Instructions |
 |---|---|---|
-| custom-0 | f7=0x00 | `setrecon` (J-style target in imm fields) |
+| custom-0 | f7=0x00 | `setrecon` (13-bit target offset in bits [24:12]) |
+| custom-0 | f7=0x04 | `setrecon.far` (18-bit target offset: imm[12:0] in bits [24:12], imm[17:13] in bits [11:7]) (pinned 2026-11-29, D-ISA-14) |
 | custom-0 | f7=0x01 | `syncwarp`, `bar.wg` (f3 distinguishes) |
 | custom-0 | f7=0x02 | `activemask`, `ballot`, `vote.all/any/uni` (f3) |
 | custom-0 | f7=0x03 | `kill`, `endpgm` (f3) |
-| custom-0 | f7=0x04–0x07 | `shfl.idx/up/down/bfly` (f7 low bits = mode; f3 = x/f form) |
+| custom-0 | f7=0x05–0x07 | `shfl.idx/up/down/bfly` (reservation narrowed 2026-11-29: f7=0x04 was taken by `setrecon.far`; the four modes' exact assignment is pinned at the shfl milestone) |
 | custom-0 | f7=0x08 | `redux.*` (f3 = op/type) |
 | custom-0 | f7=0x10–0x12 | `fence.acq/rel/acqrel` (f3 = scope) |
 | custom-0 | f7=0x20–0x26 | `sfu.rcp/rsqrt/sqrt.approx/sin/cos/exp2/log2` (f-reg R-type) (funct3=0, rs2=0; pinned S5, E-S5-2) |
@@ -382,6 +384,15 @@ the reservation, bit-level polish is Stage 2 work):
 | custom-1 | f7=0x01 | `interp` (mode in imm) |
 | custom-1 | f7=0x02 | `rtwrite`, `zwrite` (f3) |
 | custom-1 | f7=0x7F | **Reserved: `trace`** — ray tracing send (Stage 4, RTU); encoding space held |
+
+The two `setrecon` forms (pinned in `isa/lgpu_isa.py`): both are
+custom-0 with the target carried as a signed byte offset relative
+to the instruction's own PC, and decoders match on funct7 alone
+(the offset's low bits occupy the funct3 position, E-S4-2). The
+base form (f7=0x00) carries a 13-bit offset in bits [24:12] with
+bits [11:7] = 0, range −4096..4094. `setrecon.far` (f7=0x04)
+splits an 18-bit offset across bits [24:12] (imm[12:0]) and bits
+[11:7] (imm[17:13]), range −131072..131068.
 
 SFU precision contract (**D-ISA-12**, PTX-form): the ISA publishes
 per-op error bounds, adopting PTX's documented `.approx` bounds —
@@ -424,12 +435,26 @@ undefined):
 
 The **param block** is a driver-built, read-only memory object
 (uniforms, descriptor handles, push constants); its layout is a
-software contract (SW doc), not ISA. For FS, the block also
-publishes the position slot's z/w plane coefficients at
-PARAM_FS_POS_QW = 68 (six f32; the handle area ahead of it bounds
-FS bindings at 32 sampler indices), so gl_FragCoord.z/.w evaluate
-from the same coefficient convention as interp while .x/.y come
-from the pix CSRs plus 0.5 (pinned S5, E-S5-1). IDs beyond the entry registers
+software contract (SW doc), not ISA. For FS, the block's layout is pinned (S3/S5, reconciled
+2026-11-29, D-ISA-14) as one map:
+
+| Qwords | Contents |
+|---|---|
+| 0..3 | Resident descriptor tables: image table base VA, image table size (bytes), sampler table base VA, sampler table size (bytes) |
+| 4..35 | Tex-slot handles, one qword per slot. A slot is one deduplicated descriptor reference (constant-buffer index, byte offset, image-vs-sampler kind) traced by the compiler; its qword carries the slot's handle (an opaque 64-bit table offset, D-ISA-13). A tex instruction names an image slot and a sampler slot and reads both handles from their qwords. At most 32 slots per program (the compiler declines beyond that), so this area ends at qword 35 by construction |
+| 36..51 | Constant-buffer base VAs, one per constant buffer (16; push constants ride UBO 0), read by FS `load_ubo` |
+| 52..67 | Reserved (published as zero) |
+| 68.. | Position slot's z/w plane coefficients at PARAM_FS_POS_QW = 68 (six f32) |
+
+The allocation rule that keeps the areas disjoint is the slot
+cap: handles can never reach qword 36 because a program holds at
+most 32 of them, and the constant-buffer area is exactly the 16
+qwords that follow. The position coefficients sit at qword 68,
+past both, so gl_FragCoord.z/.w evaluate from the same
+coefficient convention as interp while .x/.y come from the pix
+CSRs plus 0.5 (pinned S5, E-S5-1). (The CS param block is a
+separate layout on the same pointer: SSBO bases at qwords
+0..31, constant-buffer bases at 32..47.) IDs beyond the entry registers
 are read from CSRs (§4) at any point — the `%tid`-style model, not
 AMD's launch-register packing, because CSR reads keep entry state
 minimal and let rarely-used IDs cost nothing.
@@ -571,8 +596,21 @@ base in `t1` from the VA map, §6):
   and free sampler reuse across images, rather than one
   combined texture-object handle.
 
+- **D-ISA-14** S5 fork-local pins adopted **RULED 2026-11-29
+  (user)**: `setrecon.far` (custom-0 f7=0x04, 18-bit offset) is a
+  spec'd second `setrecon` form alongside the 13-bit base form
+  (§5.1, §8; the §8 `shfl` reservation narrows to f7=0x05–0x07 —
+  `shfl` remains unencoded, so nothing implemented changes), and
+  the FS param-block layout is one authoritative map (§9):
+  descriptor tables at qwords 0..3, one handle qword per tex slot
+  at 4..35 (32-slot cap), constant-buffer bases at 36..51,
+  reserved 52..67, position coefficients at 68. The adoption
+  changes no implementation behavior; it conforms the contract
+  to what the Mesa sim and Spike extlib already execute.
+
 **Open items:**
 - *(none — the v0.1 open-item queue closed 2026-11-28 with
-  D-ISA-13.)*
+  D-ISA-13; the S5 reconciliation items closed 2026-11-29 with
+  D-ISA-14.)*
 
 *End of v0.1 draft.*

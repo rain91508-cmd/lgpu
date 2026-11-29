@@ -223,6 +223,8 @@ def encode(mn, ops, pc, labels):
     # Xlgpu custom instructions (encodings from lgpu_isa).
     if mn == "setrecon":
         return lgpu_isa.enc_setrecon(target(ops[0]))
+    if mn == "setrecon.far":
+        return lgpu_isa.enc_setrecon_far(target(ops[0]))
     if mn == "syncwarp":
         return lgpu_isa.enc_syncwarp(XREG[ops[0]])
     if mn == "bar.wg":

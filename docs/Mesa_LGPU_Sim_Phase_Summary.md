@@ -190,3 +190,25 @@ becomes their differential reference: identical traces in, bit-exact
 framebuffers out, with the SFU algorithms and descriptor formats
 already pinned and the false-green lessons (cold cache, decline
 audits, translation counts) carried into their gates.
+
+## Closure note (2026-11-29)
+
+The user accepted the Mandelbulb result — 99.6825% of pixels
+exact against the stock upstream golden — with the SFU
+attribution: the SFU was proven the sole contributor to the
+difference (the gallivm-polynomial swap experiment renders
+byte-identically), and the LGPU-contract reference build
+(`LGPU_REF_SFU=1`, fork commit `e93f6ac`) renders byte-identical
+to the sim, so the sim is exact against the reference that
+implements its own contract. **S5 and the Mesa LGPU Sim phase
+are closed.**
+
+The same ruling adopted the two S5 fork-local pins into the ISA
+contract (spec D-ISA-14): `setrecon.far` (custom-0 funct7 0x04,
+18-bit offset) as a spec'd second setrecon form, and the FS
+param-block layout as one authoritative map (descriptor tables
+at qwords 0..3, one handle qword per tex slot at 4..35 under a
+32-slot cap, constant-buffer bases at 36..51, reserved 52..67,
+position coefficients at 68). The reconciliation changed no
+implementation behavior; the sim's Mandelbulb output md5 is
+unchanged (`e05bda4d9a7a777bad0faebfe7f19f98`).

@@ -231,6 +231,18 @@ OP_CUSTOM1 = 0x2B  # standard RISC-V custom-1 major opcode
 # even offset).
 SETRECON_FUNCT7 = 0x00
 
+# setrecon.far (custom-0): the wide-reach form of setrecon, adopted
+# into the contract 2026-11-29 (spec D-ISA-14) after the S5 fractal
+# FS showed the 13-bit form cannot span large shaders (~78 KiB of
+# .text, reconvergence points up to ~74 KiB from their setrecon).
+# Same semantics as setrecon; only the offset field is wider:
+# funct7 = 0x04, the 18-bit signed byte offset is split imm[12:0] in
+# bits [24:12] and imm[17:13] in bits [11:7] (the rd field position).
+# Range -131072..131068, offset a multiple of 4. Encoders choose the
+# base form whenever the offset fits it; .far is emitted only when
+# the base form cannot reach.
+SETRECON_FAR_FUNCT7 = 0x04
+
 # kill / endpgm (custom-0): R-type layout, rs1/rs2/rd = 0.
 # funct7 = 0x03, funct3 selects: 0 = kill, 1 = endpgm.
 MASKCTL_FUNCT7 = 0x03
@@ -253,6 +265,37 @@ def enc_setrecon(offset):
         raise ValueError("setrecon offset out of range: %r" % (offset,))
     imm13 = offset & 0x1FFF
     return ((SETRECON_FUNCT7 << 25) | (imm13 << 12) | (0 << 7) | OP_CUSTOM0)
+
+
+def enc_setrecon_far(offset):
+    """setrecon.far offset: signed byte offset, -131072..131068,
+    a multiple of 4 (see the layout comment at SETRECON_FAR_FUNCT7)."""
+    if offset % 4 or not -131072 <= offset <= 131068:
+        raise ValueError("setrecon.far offset out of range: %r" % (offset,))
+    imm18 = offset & 0x3FFFF
+    return ((SETRECON_FAR_FUNCT7 << 25) | ((imm18 & 0x1FFF) << 12)
+            | (((imm18 >> 13) & 0x1F) << 7) | OP_CUSTOM0)
+
+
+def decode_setrecon(word):
+    """Decode a setrecon / setrecon.far word. Returns a dict with
+    mnemonic and the signed byte offset, or None if the word is not
+    a setrecon form (custom-0 with funct7 0x00 or 0x04)."""
+    if (word & 0x7F) != OP_CUSTOM0:
+        return None
+    funct7 = (word >> 25) & 0x7F
+    if funct7 == SETRECON_FUNCT7:
+        off = (word >> 12) & 0x1FFF
+        if off >= 0x1000:
+            off -= 0x2000
+        return {"mnemonic": "setrecon", "funct7": funct7, "offset": off}
+    if funct7 == SETRECON_FAR_FUNCT7:
+        off = (((word >> 12) & 0x1FFF) | (((word >> 7) & 0x1F) << 13))
+        if off >= 0x20000:
+            off -= 0x40000
+        return {"mnemonic": "setrecon.far", "funct7": funct7,
+                "offset": off}
+    return None
 
 
 def enc_kill():
@@ -711,9 +754,18 @@ DESC_TILING_LINEAR = 0
 # Param-block handle area (FS; spec section 9: the param block layout
 # is a software contract, pinned here at Mesa-sim S3, 2026-11-28)
 #
-# Qwords 0..3 publish the resident descriptor tables; per sampler
-# index i, qwords 4+2i / 5+2i carry that binding's image and sampler
-# handles (opaque 64-bit byte offsets into the tables above).
+# Qwords 0..3 publish the resident descriptor tables. The handle
+# area proper is ONE qword per tex slot, starting at qword 4: a tex
+# slot is one deduplicated descriptor reference (constant-buffer
+# index, byte offset, image-vs-sampler kind) traced by the
+# translator, and its qword carries that slot's handle (an opaque
+# 64-bit byte offset into the image or sampler table above,
+# according to the slot's kind). A tex instruction names two slots
+# (image and sampler) and reads both handles from their qwords.
+# The translator caps a program at PARAM_MAX_TEX_SLOTS slots and
+# declines the variant beyond that, so handles occupy at most
+# qwords 4..35 -- exactly the space ahead of the FS constant-buffer
+# bases at qword 36 (see the FS map at PARAM_FS_CONST_BASE_QW).
 # ---------------------------------------------------------------------------
 
 PARAM_IMG_TABLE_BASE_QW = 0    # u64: image descriptor table base VA
@@ -721,6 +773,7 @@ PARAM_IMG_TABLE_BYTES_QW = 1   # u64: image descriptor table size, bytes
 PARAM_SAMP_TABLE_BASE_QW = 2   # u64: sampler descriptor table base VA
 PARAM_SAMP_TABLE_BYTES_QW = 3  # u64: sampler descriptor table size, bytes
 PARAM_FIRST_HANDLE_QW = 4
+PARAM_MAX_TEX_SLOTS = 32   # handle qwords 4..35 (4 + 32 = 36)
 
 
 # ---------------------------------------------------------------------------
@@ -741,12 +794,26 @@ PARAM_CS_CONST_BASE_QW = 32   # + binding (0..15): u64 const-buffer base VA
 PARAM_CS_QWORDS = 48
 
 
-def param_handle_qwords(index):
-    """(image_handle_qword, sampler_handle_qword) for sampler index."""
-    if index < 0:
-        raise ValueError("sampler index out of range: %r" % (index,))
-    return (PARAM_FIRST_HANDLE_QW + 2 * index,
-            PARAM_FIRST_HANDLE_QW + 2 * index + 1)
+def param_handle_qword(index):
+    """Param qword carrying tex slot `index`'s handle."""
+    if not 0 <= index < PARAM_MAX_TEX_SLOTS:
+        raise ValueError("tex slot index out of range: %r" % (index,))
+    return PARAM_FIRST_HANDLE_QW + index
+
+
+# ---------------------------------------------------------------------------
+# Param-block FS constant-buffer bases (FS; spec section 9). Qwords
+# 36..51 carry the base VAs of the 16 constant buffers
+# (LP_MAX_TGSI_CONST_BUFFERS) for FS load_ubo; llvmpipe carries
+# Vulkan push constants as UBO 0. The area starts exactly where the
+# handle area ends (4 + PARAM_MAX_TEX_SLOTS = 36), so the two areas
+# are disjoint by construction, and qwords 52..67 are reserved
+# (published as zero) ahead of the position area at qword 68. The
+# Mesa sim's FS shim publishes all 16 bases unconditionally.
+# ---------------------------------------------------------------------------
+
+PARAM_FS_CONST_BASE_QW = 36   # + binding (0..15): u64 const-buffer base VA
+PARAM_FS_NR_CONST_BASES = 16  # qwords 36..51; 52..67 reserved
 
 
 # ---------------------------------------------------------------------------
@@ -755,9 +822,10 @@ def param_handle_qwords(index):
 # 2026-11-29; see the erratum E-S5-1 in
 # docs/Shader_ISA_Bringup_Plan.md)
 #
-# The handle area above bounds the FS param block: qwords 0..3 are
-# the descriptor tables and qwords 4..67 are handles for at most 32
-# sampler indices (4 + 2*32 = 68). Qword 68, at byte offset 68*8 =
+# The areas above bound the FS param block: qwords 0..3 are the
+# descriptor tables, 4..35 are tex-slot handles (at most 32 slots),
+# 36..51 are the constant-buffer bases, and 52..67 are reserved.
+# Qword 68, at byte offset 68*8 =
 # 544, publishes the position slot's plane coefficients: six
 # consecutive f32 [z_a0, z_dadx, z_dady, w_a0, w_dadx, w_dady] -- the
 # z and w (1/w) planes of gl_FragCoord, in the same coefficient
