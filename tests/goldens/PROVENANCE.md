@@ -13,6 +13,7 @@ references for the Stage 1 exit check (pixel-exact vs the FL model).
 | `texquad.png` | `tests/workloads/texquad.c` (offscreen Vulkan textured quad, 256x256 pattern texture, NEAREST left half / LINEAR right half) | 800x600 | `0904bd97202d8cf4efd65d78a6eb52ac` |
 | `rtquery.png` | `tests/workloads/rtquery.c` (offscreen Vulkan ray query: 2 BLAS / 4-instance TLAS, FS primary + shadow queries) | 800x600 | `dd9cc4b60f89f4252fea3680d620ca70` |
 | `fractal.png` | `demo-fractal/scene` (raymarched power-8 Mandelbulb, lavapipe-demo) | 800x600 | `4ba353e090034ecea91fe9e5d6c15a22` |
+| `depthtri.png` | `tests/workloads/depthtri.c` (offscreen Vulkan depth pair: far green z=0.7, near red z=0.3 with left-edge frustum clip, D32_SFLOAT depth, LESS test + write) | 800x600 | `54487caa4c26eb1a28d2b3f70169a158` |
 
 The copies in this directory were uploaded from the original render
 outputs and their md5s re-verified on whss5 after upload — they match
@@ -59,3 +60,12 @@ the block mapping are in `docs/RT_Demo_Selection.md`. The compiled
 shader binaries (`rtquery_vert.spv`, `rtquery_frag.spv`) are
 committed with the workload so the golden is reproducible
 bit-for-bit.
+
+`depthtri.png` was rendered 2026-11-29 on whss5 by two independent
+builds — the LGPU reference build (Mesa LGPU fork,
+`/Local/chenpeng/mesa-lgpu-build/prefix`, `LGPU_REF_SFU=1`,
+LGPU_SIM unset) and the pinned lavapipe-demo build above — and the
+two outputs are byte-identical (same md5; `tools/pngcmp.py`
+reports 0 mismatched pixels). The workload's shaders use no SFU
+operations, so the contract golden and the stock golden coincide.
+It is the golden for the M2 F3 depth (ZS) validation.
