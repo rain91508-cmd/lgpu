@@ -25,6 +25,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "../common/lgpu_m1.h"
+#include "../common/lgpu_m2.h"
 #include "hal.h"
 
 // No libc in the bare-metal build; the two helpers we need.
@@ -187,6 +188,277 @@ static int exec_draw(struct exec_state *st, uint32_t vcount) {
   return 0;
 }
 
+
+// ------------------------------------------------------------ M2 draws
+// DRAW2 submissions: the v2 packet set (multi-draw, indexed,
+// per-draw state records, depth pass state, vertex element list).
+// D1 runs per draw (one GEOM2 dispatch per DRAW packet; GEOM
+// appends the draw's prims to arena2). D2 runs once per pass over
+// ALL prims in the arena: a single cost-ordered pull queue of
+// (prim, tile) entries (cost descending; ties by prim, then tile
+// id), each entry dispatched to RAST2; when a tile's last entry
+// has been dispatched and the tile produced stamps, a BE2 FLUSH
+// for the tile rides the BE ring behind its fragments, and EXEC
+// drains on the BE tile-completion counter.
+// M2 bring-up diagnostic: last exec2 failure stage, in the EXEC
+// stats block's c[15] (read post-mortem from the GPU space file).
+static void fw_fail(uint32_t code) {
+  volatile uint64_t *cell =
+      (volatile uint64_t *)GPU(LGPU_GPU_OFF_STATS + 120);
+  if (*cell == 0) *cell = code;
+}
+
+struct exec2_state {
+  uint64_t bundle_off;
+  uint64_t vbuf_off;
+  uint64_t ibuf_off;
+  uint64_t draw_state_off;
+  uint32_t vbuf_bytes;
+  uint32_t vstride;
+  float vp_scale[3];
+  float vp_translate[3];
+  struct lgpu_elem elems[4];
+  uint32_t n_elems;
+  uint32_t pass_depth;
+  float pass_depth_clear;
+};
+
+
+static int exec2_clear(struct exec2_state *st, uint64_t abits,
+                       uint64_t bbits) {
+  struct lgpu_be2_req r;
+  memset(&r, 0, sizeof(r));
+  r.type = LGPU_BE2_CLEAR;
+  r.colors[0][0] = (uint32_t)abits;
+  r.colors[0][1] = (uint32_t)(abits >> 32);
+  r.colors[0][2] = (uint32_t)bbits;
+  r.colors[0][3] = (uint32_t)(bbits >> 32);
+  r.depth_mode = st->pass_depth ? LGPU_DEPTH_MODE(0, 0, 1) : 0;
+  r.depth[0] = st->pass_depth_clear;
+  ring_push(LGPU_GPU_OFF_Q2_BE, &r, sizeof(r));
+  hal_reg_write(DB(LGPU_BLK_BE), 55);
+  return wait_block_status(LGPU_BLK_BE, 55);
+}
+
+static uint32_t geom2_seq = 42;
+static int exec2_geom(struct exec2_state *st, const struct lgpu_packet *p,
+                      int indexed) {
+  struct lgpu_geom2_req g;
+  memset(&g, 0, sizeof(g));
+  g.type = 2;
+  g.seq = geom2_seq++;
+  g.bundle_off = st->bundle_off;
+  g.vbuf_off = st->vbuf_off;
+  g.ibuf_off = st->ibuf_off;
+  g.vstride = st->vstride;
+  if (indexed) {
+    g.vcount = st->vstride ? st->vbuf_bytes / st->vstride : 0;
+    g.icount = (uint32_t)p->a;
+    g.first_index = (uint32_t)p->b;
+    g.first_vertex = (uint32_t)p->c;
+  } else {
+    // Shade the buffer prefix through this draw's last vertex;
+    // assembly takes [first_vertex, vcount).
+    g.vcount = (uint32_t)(p->b + p->a);
+    g.icount = 0;
+    g.first_index = 0;
+    g.first_vertex = (uint32_t)p->b;
+  }
+  g.n_elems = st->n_elems;
+  for (int i = 0; i < 4; i++) g.elems[i] = st->elems[i];
+  for (int i = 0; i < 3; i++) {
+    g.vp_scale[i] = st->vp_scale[i];
+    g.vp_translate[i] = st->vp_translate[i];
+  }
+  g.arena_off = LGPU_GPU_OFF_ARENA2;
+  g.draw_state_off = st->draw_state_off;
+  ring_push(LGPU_GPU_OFF_Q2_GEOM, &g, sizeof(g));
+  hal_reg_write(DB(LGPU_BLK_GEOM), g.seq);
+  return wait_block_status(LGPU_BLK_GEOM, g.seq);
+}
+
+struct d2ent { uint32_t prim, tile_id, cost; };
+static struct d2ent d2q[4096];
+
+static int exec2_drain_d2(void) {
+  struct lgpu_arena2_hdr *ah =
+      (struct lgpu_arena2_hdr *)GPU(LGPU_GPU_OFF_ARENA2);
+  const uint32_t n_prims = ah->n_prims;
+  if (n_prims == 0) return 0;
+  uint32_t n = 0;
+  for (uint32_t prim = 0; prim < n_prims; prim++) {
+    const struct lgpu_setup_rec2 *sr = (const struct lgpu_setup_rec2 *)GPU(
+        LGPU_GPU_OFF_ARENA2 + LGPU_ARENA2_HDR_SIZE +
+        (uint64_t)prim * LGPU_ARENA2_PRIM_SIZE);
+    const struct lgpu_tile_entry *tiles =
+        (const struct lgpu_tile_entry *)GPU(
+            LGPU_GPU_OFF_ARENA2 + LGPU_ARENA2_HDR_SIZE +
+            (uint64_t)prim * LGPU_ARENA2_PRIM_SIZE + LGPU_ARENA2_TILES_OFF);
+    for (uint32_t t = 0; t < sr->n_tiles; t++) {
+      if (n >= 4096) { fw_fail(11); return -1; }
+      d2q[n].prim = prim;
+      d2q[n].tile_id = (uint32_t)tiles[t].ty * LGPU_TILES_X + tiles[t].tx;
+      d2q[n].cost = tiles[t].cost;
+      n++;
+    }
+  }
+  // Cost descending; ties by prim, then tile id (deterministic).
+  for (uint32_t i = 1; i < n; i++) {
+    struct d2ent key = d2q[i];
+    int j = (int)i - 1;
+    while (j >= 0 && (d2q[j].cost < key.cost ||
+                      (d2q[j].cost == key.cost &&
+                       (d2q[j].prim > key.prim ||
+                        (d2q[j].prim == key.prim &&
+                         d2q[j].tile_id > key.tile_id))))) {
+      d2q[j + 1] = d2q[j];
+      j--;
+    }
+    d2q[j + 1] = key;
+  }
+  struct lgpu_stats *be_stats =
+      (struct lgpu_stats *)GPU(LGPU_GPU_OFF_STATS + 128 * LGPU_BLK_BE);
+  volatile uint64_t *be_tiles = &be_stats->c[LGPU_STAT_TILES];
+  const uint64_t tiles_before = *be_tiles;
+  uint8_t tile_has_stamps[LGPU_MAX_TILES];
+  memset(tile_has_stamps, 0, sizeof(tile_has_stamps));
+  uint32_t flushes = 0;
+  for (uint32_t k = 0; k < n; k++) {
+    const uint32_t prim = d2q[k].prim;
+    const uint32_t tile_id = d2q[k].tile_id;
+    const uint64_t setup_off = LGPU_GPU_OFF_ARENA2 + LGPU_ARENA2_HDR_SIZE +
+                               (uint64_t)prim * LGPU_ARENA2_PRIM_SIZE;
+    const struct lgpu_setup_rec2 *sr =
+        (const struct lgpu_setup_rec2 *)GPU(setup_off);
+    struct lgpu_rast2_req r;
+    memset(&r, 0, sizeof(r));
+    r.type = 2;
+    r.seq = 2000 + k;
+    r.tile_id = tile_id;
+    r.tx = tile_id % LGPU_TILES_X;
+    r.ty = tile_id / LGPU_TILES_X;
+    r.setup_off = setup_off;
+    r.draw_state_off = sr->draw_state_off;
+    ring_push(LGPU_GPU_OFF_Q2_RAST, &r, sizeof(r));
+    hal_reg_write(DB(LGPU_BLK_RAST), r.seq);
+    if (wait_block_status(LGPU_BLK_RAST, r.seq) != 0) { fw_fail(12); return -1; }
+    volatile uint32_t *stamp_count =
+        (volatile uint32_t *)GPU(setup_off + LGPU_ARENA2_STAMPS_OFF);
+    if (*stamp_count) tile_has_stamps[tile_id] = 1;
+  }
+  // A tile's FLUSH must be ordered after the tile's fragments in
+  // the BE ring, and fragments are produced by SH, which lags RAST
+  // by the whole warp queue. So: first wait for SH to complete
+  // every queued request (its REQ counter reaches the Q2_SH head;
+  // SH posts a warp's FRAG before counting the request), then post
+  // one FLUSH per stamped tile.
+  {
+    struct lgpu_ring_hdr *sh_ring =
+        (struct lgpu_ring_hdr *)GPU(LGPU_GPU_OFF_Q2_SH);
+    struct lgpu_stats *sh_stats =
+        (struct lgpu_stats *)GPU(LGPU_GPU_OFF_STATS + 128 * LGPU_BLK_SH);
+    volatile uint64_t *sh_req = &sh_stats->c[LGPU_STAT_REQ];
+    const uint32_t sh_head = sh_ring->head;
+    for (uint64_t i = 0; i < 4000000000ull; i++) {
+      if (*sh_req >= sh_head) break;
+      if (i == 3999999999ull) { fw_fail(14); return -1; }
+    }
+  }
+  for (uint32_t tile_id = 0; tile_id < LGPU_MAX_TILES; tile_id++) {
+    if (!tile_has_stamps[tile_id]) continue;
+    struct lgpu_be2_req fr;
+    memset(&fr, 0, sizeof(fr));
+    fr.type = LGPU_BE2_FLUSH;
+    fr.tile_id = tile_id;
+    ring_push(LGPU_GPU_OFF_Q2_BE, &fr, sizeof(fr));
+    flushes++;
+  }
+  // The drain waits on work queued behind the whole fragment
+  // backlog (SH warp runs + TEX round trips feed BE), so the cap
+  // is a watchdog, not a schedule: ~4e9 polls.
+  for (uint64_t i = 0; i < 4000000000ull; i++) {
+    if (*be_tiles >= tiles_before + flushes) break;
+    if (i == 3999999999ull) { fw_fail(13); return -1; }
+  }
+  ah->n_prims = 0;
+  hal_fence();
+  return 0;
+}
+
+static uint32_t exec_submission2(const struct lgpu_submission *sub) {
+  uint64_t cmd_off = (uint64_t)sub->reserved[0] |
+                     ((uint64_t)sub->reserved[1] << 32);
+  uint32_t cmd_len = sub->reserved[2];
+  const struct lgpu_packet *pkts = (const struct lgpu_packet *)GPU(cmd_off);
+  struct exec2_state st;
+  memset(&st, 0, sizeof(st));
+  uint32_t draws = 0;
+  for (uint32_t i = 0; i * sizeof(struct lgpu_packet) < cmd_len; i++) {
+    const struct lgpu_packet *p = &pkts[i];
+    switch (p->opcode) {
+      case LGPU_PKT_END:
+        if (exec2_drain_d2() != 0) { fw_fail(21); return LGPU_DONE_BAD_MAGIC; }
+        if (!draws) fw_fail(27);
+        return draws ? LGPU_DONE_OK : LGPU_DONE_BAD_MAGIC;
+      case LGPU_PKT_SET_BUNDLE:
+        st.bundle_off = p->a;
+        break;
+      case LGPU_PKT_SET_VBUF:
+        st.vbuf_off = p->a;
+        st.vbuf_bytes = (uint32_t)p->b;
+        st.vstride = (uint32_t)p->c;
+        break;
+      case LGPU_PKT2_SET_IBUF:
+        st.ibuf_off = p->a;
+        break;
+      case LGPU_PKT2_SET_DRAWSTATE:
+        st.draw_state_off = p->a;
+        break;
+      case LGPU_PKT2_SET_PASS:
+        st.pass_depth = (uint32_t)p->a & 1u;
+        memcpy(&st.pass_depth_clear, &p->b, 4);
+        break;
+      case LGPU_PKT2_SET_ELEMS: {
+        const uint32_t ea = (uint32_t)p->a, eb = (uint32_t)(p->a >> 32);
+        const uint32_t ec = (uint32_t)p->b, ed = (uint32_t)(p->b >> 32);
+        memcpy(&st.elems[0], &ea, 4);
+        memcpy(&st.elems[1], &eb, 4);
+        memcpy(&st.elems[2], &ec, 4);
+        memcpy(&st.elems[3], &ed, 4);
+        st.n_elems = (uint32_t)p->c;
+        break;
+      }
+      case LGPU_PKT_SET_VIEWPORT: {
+        const uint32_t *fa = (const uint32_t *)&p->a;
+        const uint32_t *fb = (const uint32_t *)&p->b;
+        const uint32_t *fc = (const uint32_t *)&p->c;
+        float *sc = st.vp_scale, *tr = st.vp_translate;
+        memcpy(&sc[0], &fa[0], 4); memcpy(&sc[1], &fa[1], 4);
+        memcpy(&sc[2], &fb[0], 4); memcpy(&tr[0], &fb[1], 4);
+        memcpy(&tr[1], &fc[0], 4); memcpy(&tr[2], &fc[1], 4);
+        break;
+      }
+      case LGPU_PKT_CLEAR:
+        if (exec2_drain_d2() != 0) { fw_fail(22); return LGPU_DONE_BAD_MAGIC; }
+        if (exec2_clear(&st, p->a, p->b) != 0) { fw_fail(23); return LGPU_DONE_BAD_MAGIC; }
+        break;
+      case LGPU_PKT2_DRAW_INDEXED:
+        if (exec2_geom(&st, p, 1) != 0) { fw_fail(24); return LGPU_DONE_BAD_MAGIC; }
+        draws++;
+        break;
+      case LGPU_PKT2_DRAW:
+        if (exec2_geom(&st, p, 0) != 0) { fw_fail(24); return LGPU_DONE_BAD_MAGIC; }
+        draws++;
+        break;
+      default:
+        fw_fail(25);
+        return LGPU_DONE_BAD_MAGIC;
+    }
+  }
+  if (exec2_drain_d2() != 0) { fw_fail(26); return LGPU_DONE_BAD_MAGIC; }
+  return draws ? LGPU_DONE_OK : LGPU_DONE_BAD_MAGIC;
+}
+
 static uint32_t exec_submission(const struct lgpu_submission *sub) {
   if (sub->opcode == LGPU_SUBMIT_NULL) return LGPU_DONE_OK;
   if (sub->opcode != LGPU_SUBMIT_OP_DRAW) return LGPU_DONE_BAD_MAGIC;
@@ -227,6 +499,7 @@ static uint32_t exec_submission(const struct lgpu_submission *sub) {
         draws++;
         break;
       default:
+        fw_fail(25);
         return LGPU_DONE_BAD_MAGIC;
     }
   }
@@ -246,6 +519,10 @@ static void consume(const struct lgpu_ct_msg *m) {
         (struct lgpu_submission *)GPU(m->payload_off);
     if (sub->magic != LGPU_SUBMIT_MAGIC) {
       comp.status = LGPU_DONE_BAD_MAGIC;
+    } else if (sub->opcode == LGPU_SUBMIT_OP_DRAW2) {
+      comp.status = exec_submission2(sub);
+      comp.n_draws_executed = (comp.status == LGPU_DONE_OK)
+                                  ? sub->n_draws : 0;
     } else {
       comp.status = exec_submission(sub);
       comp.n_draws_executed = (sub->opcode == LGPU_SUBMIT_OP_DRAW &&
