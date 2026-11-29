@@ -13,7 +13,20 @@ references for the Stage 1 exit check (pixel-exact vs the FL model).
 | `texquad.png` | `tests/workloads/texquad.c` (offscreen Vulkan textured quad, 256x256 pattern texture, NEAREST left half / LINEAR right half) | 800x600 | `0904bd97202d8cf4efd65d78a6eb52ac` |
 | `rtquery.png` | `tests/workloads/rtquery.c` (offscreen Vulkan ray query: 2 BLAS / 4-instance TLAS, FS primary + shadow queries) | 800x600 | `dd9cc4b60f89f4252fea3680d620ca70` |
 | `fractal.png` | `demo-fractal/scene` (raymarched power-8 Mandelbulb, lavapipe-demo) | 800x600 | `4ba353e090034ecea91fe9e5d6c15a22` |
+| `fractal_contract.png` | `tests/workloads/fractal/` (same Mandelbulb scene), rendered with the LGPU reference build (`LGPU_REF_SFU=1`, Mesa fork `lgpu-sim`) | 800x600 | `e05bda4d9a7a777bad0faebfe7f19f98` |
 | `depthtri.png` | `tests/workloads/depthtri.c` (offscreen Vulkan depth pair: far green z=0.7, near red z=0.3 with left-edge frustum clip, D32_SFLOAT depth, LESS test + write) | 800x600 | `54487caa4c26eb1a28d2b3f70169a158` |
+
+`fractal_contract.png` was rendered 2026-11-29 on whss5 by the Mesa
+LGPU fork build (`/Local/chenpeng/mesa-lgpu-build/prefix`) with
+`LGPU_REF_SFU=1` and `LGPU_SIM` unset, cold shader cache
+(`MESA_SHADER_CACHE_DIR` pointed at a fresh directory — the disk
+cache is not keyed by the LGPU mode switches), per
+`docs/LGPU_Reference_Build.md`. It is byte-identical to the S5 sim
+render (same md5) and differs from the stock `fractal.png` on
+exactly the sanctioned SFU delta: 1,524 / 480,000 pixels, max
+per-channel delta 81 (verified with `tools/pngcmp.py` at install
+time). It is the M3 block-pipeline gate golden for the fractal
+workload; the stock golden remains the upstream reference.
 
 The copies in this directory were uploaded from the original render
 outputs and their md5s re-verified on whss5 after upload — they match
