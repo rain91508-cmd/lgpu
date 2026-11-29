@@ -18,7 +18,14 @@ binary standalone; and posts one lgpu_tex_req per case with all 32
 lanes at the case coordinates (identical lane coordinates give
 rho = 0, the oracle's is_lod=0 magnification semantics; SAMPLE_LOD
 carries the case lod). Negative cases check the D-ISA-13 handle
-bounds rules and the unimplemented LOAD form.
+bounds rules.
+
+M3 update: tex.load is implemented by the TEX block (the direct
+texel path, G7 scope), so the M2 "tex.load unimplemented"
+negative is replaced by a positive LOAD case checked against the
+pattern data itself (byte/255 per channel) plus a LOAD
+bad-handle negative. The M2 result stands for M2; this checker
+now gates the M3 form.
 
 Usage: tex_block_diff.py <blocks_dir> <work_dir>
 Exit 0 iff every case matches and every negative faults.
@@ -247,8 +254,8 @@ def main():
             ("samp handle past table", build_req(
                 rid + 2, F3_SAMPLE, 0, 0xFFFFFFFF, 0,
                 len(SAMPLERS) * 16, (0.5, 0.5), 0.0)),
-            ("tex.load unimplemented", build_req(
-                rid + 3, F3_LOAD, 0, 0xFFFFFFFF, 0, 0,
+            ("tex.load bad handle (M3)", build_req(
+                rid + 3, F3_LOAD, 0, 0xFFFFFFFF, LEVELS * 32, 0,
                 (0.5, 0.5), 0.0)),
         ]
         for name, req in negs:
@@ -258,6 +265,28 @@ def main():
                   f"{'OK' if status == 1 else 'FAIL'}")
             if status != 1:
                 fails += 1
+        # M3 positive: tex.load reads the level-0 texel directly.
+        # Coords travel as integer bit patterns in the coord slots.
+        def int_as_float(i):
+            return struct.unpack("<f", struct.pack("<i", i))[0]
+
+        lx, ly = 37, 91
+        ldata = level_data(0)
+        lw = level_dim(0)
+        loff = (ly * lw + lx) * 4
+        exp_load = [fbits(ldata[loff + c] / 255.0) for c in range(4)]
+        resp = post(build_req(
+            rid + 4, F3_LOAD, 0, 0xFFFFFFFF, 0, 0,
+            (int_as_float(lx), int_as_float(ly)), 0.0))
+        status = struct.unpack_from("<I", resp, 8)[0]
+        got_load = [struct.unpack_from("<I", resp, 16 + 4 * c)[0]
+                    for c in range(4)]
+        load_ok = status == 0 and got_load == exp_load
+        print(f"tex.load positive (M3): status={status} lane0="
+              f"{[hex(x) for x in got_load]} "
+              f"{'OK' if load_ok else 'FAIL vs ' + str([hex(x) for x in exp_load])}")
+        if not load_ok:
+            fails += 1
         print("CHECKER:", "PASS" if fails == 0 else f"FAIL ({fails})")
         return 1 if fails else 0
     finally:
