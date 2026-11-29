@@ -114,4 +114,20 @@
 #define LGPU_CSR_STAGE 0x8E1u
 #define LGPU_CSR_SLMSIZE 0x8E2u
 
+/* FS constant-buffer bases (S5; pinned as PARAM_FS_CONST_BASE_QW
+ * in isa/lgpu_isa.py, spec section 9 map, D-ISA-14): FS load_ubo
+ * (llvmpipe carries Vulkan push constants as UBO 0) reads bases
+ * published at param qwords 36..51 (after the tex handle area at
+ * qwords 4..35 -- at most 32 one-qword-per-slot handles). */
+#define LGPU_PARAM_FS_CONST_BASE_QW 36u
+
+/* setrecon.far (S5; adopted into the ISA contract 2026-11-29,
+ * spec D-ISA-14, pinned in isa/lgpu_isa.py): custom-0 funct7 =
+ * 0x04, signed byte
+ * offset split imm[12:0] -> bits [24:12], imm[17:13] -> bits [11:7];
+ * range +-128 KiB. Emitted only by the translator's setrecon fixup
+ * when the pinned 13-bit form cannot reach the reconvergence point
+ * (large shaders: the fractal FS's sites sit up to ~74 KiB away). */
+#define LGPU_SETRECON_FAR_FUNCT7 0x04u
+
 #endif /* LGPU_ENC_H */
