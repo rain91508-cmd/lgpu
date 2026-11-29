@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""tex_block_diff.py -- M2 checker: the S3 directed tex case set
+(38 cases) re-run with sampling executed by the TEX BLOCK through
+the pinned M2 interface, compared bit-exactly against the sim
+phase's sampling service invoked in-process by an independent
+reference driver (tex_refd.c: descriptor translation re-derived
+from the pinned formats, gallium constructors for the states).
+
+The S3 Python oracle is reported as a cross-check only: it encodes
+the S3 extlib's float semantics, while gallivm's sampler is a
+fixed-point s8 design — the two differ by construction on blend
+cases and on some unorm conversions (Block_M2_report.md F-TEX).
+
+The driver builds a fresh GPU space: the pattern texture in the
+block pipeline's own tightly-packed layout, the pinned descriptor
+tables (D-ISA-13 forms), and the TEX rings; launches the TEX block
+binary standalone; and posts one lgpu_tex_req per case with all 32
+lanes at the case coordinates (identical lane coordinates give
+rho = 0, the oracle's is_lod=0 magnification semantics; SAMPLE_LOD
+carries the case lod). Negative cases check the D-ISA-13 handle
+bounds rules and the unimplemented LOAD form.
+
+Usage: tex_block_diff.py <blocks_dir> <work_dir>
+Exit 0 iff every case matches and every negative faults.
+"""
+import os
+import struct
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, "/Local/chenpeng/riscv-isa-sim/xlgpu")
+from tex_oracle import expected, level_data, level_dim, LEVELS, f32  # noqa: E402
+from tex_cases_def import CASES, SAMPLERS  # noqa: E402
+
+GPU_SIZE = 64 << 20
+REG_SIZE = 4096
+RING_MAGIC = 0x52494E47
+VERSION = 0x00010000
+
+OFF_TEXREQ = 0x29C1000
+OFF_TEXRESP = 0x29D9000
+OFF_TEXIMG = 0x2E00000
+OFF_IMGTAB = 0x2F00000
+OFF_SAMPTAB = 0x2F10000
+REG_BLOCK_DB = 0x040
+BLK_TEX = 5
+
+REQ_SIZE = 1408
+RESP_SIZE = 1024
+F3_SAMPLE, F3_SAMPLE_LOD, F3_LOAD, F3_SIZE = 0, 2, 5, 7
+AUX_LEVELS, AUX_SIZE = 0, 2
+
+
+def fbits(x):
+    return struct.unpack("<I", struct.pack("<f", x))[0]
+
+
+def build_req(rid, funct3, aux, active, img_h, samp_h, coords, lod,
+              level=0):
+    b = bytearray(REQ_SIZE)
+    struct.pack_into("<IIII", b, 0, 1, funct3, aux, 0)
+    struct.pack_into("<Q", b, 16, rid)
+    struct.pack_into("<QQ", b, 24, OFF_IMGTAB, OFF_SAMPTAB)
+    struct.pack_into("<II", b, 40, LEVELS * 32, len(SAMPLERS) * 16)
+    struct.pack_into("<II", b, 48, active, 0)
+    for l in range(32):
+        struct.pack_into("<Q", b, 56 + 8 * l, img_h)
+        struct.pack_into("<Q", b, 312 + 8 * l, samp_h)
+        u, v = coords
+        struct.pack_into("<ffff", b, 568 + 16 * l, u, v, 0.0, 0.0)
+        struct.pack_into("<f", b, 1080 + 4 * l, lod)
+        struct.pack_into("<I", b, 1208 + 4 * l, level)
+    return bytes(b)
+
+
+def main():
+    blocks_dir, work = sys.argv[1], sys.argv[2]
+    os.makedirs(work, exist_ok=True)
+    gpu_path = os.path.join(work, "gpu.bin")
+    reg_path = os.path.join(work, "reg.bin")
+    gpu = bytearray(GPU_SIZE)
+    reg = bytearray(REG_SIZE)
+
+    # texture: levels tightly packed in our layout
+    off = OFF_TEXIMG
+    level_off = []
+    for l in range(LEVELS):
+        data = level_data(l)
+        level_off.append(off)
+        gpu[off:off + len(data)] = data
+        off += len(data)
+    # image descriptor table: one 32B entry per mip level
+    for l in range(LEVELS):
+        d = level_dim(l)
+        struct.pack_into("<QIIIII4B", gpu, OFF_IMGTAB + 32 * l,
+                         level_off[l], d * 4, d * d * 4, d, d, 1,
+                         1, 2, 0, LEVELS)
+    # sampler descriptor table: the S3 sampler set, pinned form
+    for i, s in enumerate(SAMPLERS):
+        struct.pack_into("<BBBBBBBBfBBBB", gpu, OFF_SAMPTAB + 16 * i,
+                         s["wrap_s"], s["wrap_t"], s["wrap_r"],
+                         s["min_filter"], s["mag_filter"],
+                         s["mip_filter"], 0, 0,
+                         s["lod_bias"], s["min_lod_x16"],
+                         s["max_lod_x16"], 0, 0)
+    # rings
+    for off_r, n, esz in ((OFF_TEXREQ, 64, REQ_SIZE),
+                          (OFF_TEXRESP, 64, RESP_SIZE)):
+        struct.pack_into("<IIIIII", gpu, off_r, RING_MAGIC, VERSION,
+                         n, esz, 0, 0)
+    with open(gpu_path, "wb") as f:
+        f.write(gpu)
+    with open(reg_path, "wb") as f:
+        f.write(reg)
+
+    tex_bin = os.path.join(blocks_dir, "bin", "lgpu_tex")
+    env = dict(os.environ)
+    env["LD_LIBRARY_PATH"] = (
+        "/Local/chenpeng/lavapipe-demo/deps/llvm/lib/"
+        "x86_64-unknown-linux-gnu:" + env.get("LD_LIBRARY_PATH", ""))
+    proc = subprocess.Popen([tex_bin, gpu_path, reg_path],
+                            stderr=subprocess.PIPE, text=True, env=env)
+    try:
+        # wait for the block's status word (doorbell pair status = 1)
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            with open(reg_path, "rb") as f:
+                f.seek(REG_BLOCK_DB + 8 * BLK_TEX + 4)
+                if struct.unpack("<I", f.read(4))[0] == 1:
+                    break
+            if proc.poll() is not None:
+                raise RuntimeError("lgpu_tex exited early: " +
+                                   proc.stderr.read())
+            time.sleep(0.05)
+        else:
+            raise RuntimeError("lgpu_tex did not come up")
+
+        # buffering=0 is load-bearing: a buffered reader can serve
+        # stale bytes for a file another process updates via mmap.
+        gm = open(gpu_path, "r+b", buffering=0)
+
+        def post(req_bytes):
+            gm.seek(OFF_TEXREQ)
+            head = struct.unpack("<I", gm.read(16)[12:16])[0] \
+                if False else None
+            gm.seek(OFF_TEXREQ + 16)
+            head = struct.unpack("<I", gm.read(4))[0]
+            slot = OFF_TEXREQ + 64 + (head % 64) * REQ_SIZE
+            gm.seek(slot)
+            gm.write(req_bytes)
+            gm.flush()
+            gm.seek(OFF_TEXREQ + 16)
+            gm.write(struct.pack("<I", head + 1))
+            gm.flush()
+            # wait for a response
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                gm.seek(OFF_TEXRESP + 16)
+                rhead = struct.unpack("<I", gm.read(4))[0]
+                gm.seek(OFF_TEXRESP + 20)
+                rtail = struct.unpack("<I", gm.read(4))[0]
+                if rtail != rhead:
+                    gm.seek(OFF_TEXRESP + 64 +
+                            (rtail % 64) * RESP_SIZE)
+                    resp = gm.read(RESP_SIZE)
+                    gm.seek(OFF_TEXRESP + 20)
+                    gm.write(struct.pack("<I", rtail + 1))
+                    gm.flush()
+                    return resp
+                if proc.poll() is not None:
+                    raise RuntimeError("lgpu_tex died mid-run")
+                time.sleep(0.002)
+            raise RuntimeError("response timeout")
+
+        # cases.bin for the reference driver: the 38 sample cases
+        # plus the two SIZE cases, as lgpu_tex_req records.
+        case_reqs = []
+        rid = 1
+        for (name, is_lod, samp_idx, u, v, lod) in CASES:
+            f3 = F3_SAMPLE_LOD if is_lod else F3_SAMPLE
+            case_reqs.append((name, build_req(
+                rid, f3, 0, 0xFFFFFFFF, 0, samp_idx * 16,
+                (f32(u), f32(v)), f32(lod))))
+            rid += 1
+        case_reqs.append(("size.levels", build_req(
+            rid, F3_SIZE, AUX_LEVELS, 0xFFFFFFFF, 0, 0, (0.0, 0.0), 0.0)))
+        rid += 1
+        case_reqs.append(("size.size L2", build_req(
+            rid, F3_SIZE, AUX_SIZE, 0xFFFFFFFF, 0, 0, (0.0, 0.0), 0.0,
+            level=2)))
+        rid += 1
+        cases_path = os.path.join(work, "cases.bin")
+        with open(cases_path, "wb") as f:
+            for _, req in case_reqs:
+                f.write(req)
+        exp_path = os.path.join(work, "expected.bin")
+        refd = os.path.join(blocks_dir, "bin", "lgpu_tex_refd")
+        env = dict(os.environ)
+        env["LD_LIBRARY_PATH"] = (
+            "/Local/chenpeng/lavapipe-demo/deps/llvm/lib/"
+            "x86_64-unknown-linux-gnu:" + env.get("LD_LIBRARY_PATH", ""))
+        subprocess.run([refd, gpu_path, cases_path, exp_path],
+                       check=True, env=env, capture_output=True,
+                       text=True)
+        with open(exp_path, "rb") as f:
+            exp_blob = f.read()
+        assert len(exp_blob) == len(case_reqs) * RESP_SIZE
+
+        fails = 0
+        oracle_agree = 0
+        for i, (name, req) in enumerate(case_reqs):
+            resp = post(req)
+            exp_resp = exp_blob[i * RESP_SIZE:(i + 1) * RESP_SIZE]
+            if resp != exp_resp:
+                fails += 1
+                gst = struct.unpack_from("<I", resp, 8)[0]
+                est = struct.unpack_from("<I", exp_resp, 8)[0]
+                got = [struct.unpack_from("<I", resp, 16 + 4 * c)[0]
+                       for c in range(4)]
+                expv = [struct.unpack_from("<I", exp_resp, 16 + 4 * c)[0]
+                        for c in range(4)]
+                print(f"FAIL {name}: status {gst} vs {est}, lane0 "
+                      f"{[hex(x) for x in got]} vs "
+                      f"{[hex(x) for x in expv]}")
+            # informational: float-oracle agreement (sample cases)
+            if i < len(CASES):
+                _, is_lod, samp_idx, u, v, lod = CASES[i]
+                got = [struct.unpack_from("<I", resp, 16 + 4 * c)[0]
+                       for c in range(4)]
+                if got == expected(SAMPLERS[samp_idx], f32(u), f32(v),
+                                   f32(lod), is_lod):
+                    oracle_agree += 1
+        print(f"cases: {len(case_reqs) - fails}/{len(case_reqs)} "
+              f"bit-exact vs sim service")
+        print(f"float-oracle agreement (informational): "
+              f"{oracle_agree}/{len(CASES)}")
+
+        # negatives: each must FAULT (status 1)
+        negs = [
+            ("img handle past table", build_req(
+                rid, F3_SAMPLE, 0, 0xFFFFFFFF, LEVELS * 32, 0,
+                (0.5, 0.5), 0.0)),
+            ("img handle misaligned", build_req(
+                rid + 1, F3_SAMPLE, 0, 0xFFFFFFFF, 16, 0,
+                (0.5, 0.5), 0.0)),
+            ("samp handle past table", build_req(
+                rid + 2, F3_SAMPLE, 0, 0xFFFFFFFF, 0,
+                len(SAMPLERS) * 16, (0.5, 0.5), 0.0)),
+            ("tex.load unimplemented", build_req(
+                rid + 3, F3_LOAD, 0, 0xFFFFFFFF, 0, 0,
+                (0.5, 0.5), 0.0)),
+        ]
+        for name, req in negs:
+            resp = post(req)
+            status = struct.unpack_from("<I", resp, 8)[0]
+            print(f"negative {name}: status={status} "
+                  f"{'OK' if status == 1 else 'FAIL'}")
+            if status != 1:
+                fails += 1
+        print("CHECKER:", "PASS" if fails == 0 else f"FAIL ({fails})")
+        return 1 if fails else 0
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
