@@ -43,6 +43,19 @@ def main():
     lines.append("#define LGPU_KILL_FUNCT3 %uu" % lgpu_isa.KILL_FUNCT3)
     lines.append("#define LGPU_ENDPGM_FUNCT3 %uu" % lgpu_isa.ENDPGM_FUNCT3)
     lines.append("")
+    lines.append("/* syncwarp / bar.wg (custom-0, funct7=0x01; funct3 selects). */")
+    lines.append("#define LGPU_SYNC_FUNCT7 0x%02Xu" % lgpu_isa.SYNC_FUNCT7)
+    lines.append("#define LGPU_SYNCWARP_FUNCT3 %uu" % lgpu_isa.SYNCWARP_FUNCT3)
+    lines.append("#define LGPU_BARWG_FUNCT3 %uu" % lgpu_isa.BARWG_FUNCT3)
+    lines.append("")
+    lines.append("/* fence.<kind>.<scope> (custom-0; funct7 = kind, funct3 = scope). */")
+    lines.append("#define LGPU_FENCE_ACQ_FUNCT7 0x%02Xu" % lgpu_isa.FENCE_ACQ_FUNCT7)
+    lines.append("#define LGPU_FENCE_REL_FUNCT7 0x%02Xu" % lgpu_isa.FENCE_REL_FUNCT7)
+    lines.append("#define LGPU_FENCE_ACQREL_FUNCT7 0x%02Xu" % lgpu_isa.FENCE_ACQREL_FUNCT7)
+    lines.append("#define LGPU_FENCE_SCOPE_WG %uu" % lgpu_isa.FENCE_SCOPE_WG)
+    lines.append("#define LGPU_FENCE_SCOPE_GPU %uu" % lgpu_isa.FENCE_SCOPE_GPU)
+    lines.append("#define LGPU_FENCE_SCOPE_SYS %uu" % lgpu_isa.FENCE_SCOPE_SYS)
+    lines.append("")
     lines.append("/* interp (custom-1, funct7=0x01; attr/mode immediates). */")
     lines.append("#define LGPU_INTERP_FUNCT7 0x%02Xu" % lgpu_isa.INTERP_FUNCT7)
     lines.append("#define LGPU_INTERP_MODE_NOPERSPECTIVE 0x%02Xu"
@@ -77,9 +90,25 @@ def main():
     lines.append("#define LGPU_PARAM_SAMP_TABLE_BYTES_QW %uu" % lgpu_isa.PARAM_SAMP_TABLE_BYTES_QW)
     lines.append("#define LGPU_PARAM_FIRST_HANDLE_QW %uu" % lgpu_isa.PARAM_FIRST_HANDLE_QW)
     lines.append("")
+    lines.append("/* SLM aperture base (spec section 6). */")
+    lines.append("#define LGPU_SLM_APERTURE_BASE 0x%012Xull" % lgpu_isa.SLM_APERTURE_BASE)
+    lines.append("")
+    lines.append("/* CS param-block buffer area qwords (isa/lgpu_isa.py). */")
+    lines.append("#define LGPU_PARAM_CS_SSBO_BASE_QW %uu" % lgpu_isa.PARAM_CS_SSBO_BASE_QW)
+    lines.append("#define LGPU_PARAM_CS_CONST_BASE_QW %uu" % lgpu_isa.PARAM_CS_CONST_BASE_QW)
+    lines.append("#define LGPU_PARAM_CS_QWORDS %uu" % lgpu_isa.PARAM_CS_QWORDS)
+    lines.append("")
     lines.append("/* Xlgpu CSR addresses used by the Mesa shims (spec section 4). */")
     csr_names = {
-        0x8C0: "LGPU_CSR_LANEID", 0x8D0: "LGPU_CSR_PIX_X",
+        0x8C0: "LGPU_CSR_LANEID",
+        0x8C1: "LGPU_CSR_TID_X", 0x8C2: "LGPU_CSR_TID_Y",
+        0x8C3: "LGPU_CSR_TID_Z", 0x8C4: "LGPU_CSR_WGID_X",
+        0x8C5: "LGPU_CSR_WGID_Y", 0x8C6: "LGPU_CSR_WGID_Z",
+        0x8C7: "LGPU_CSR_WGSIZE_X", 0x8C8: "LGPU_CSR_WGSIZE_Y",
+        0x8C9: "LGPU_CSR_WGSIZE_Z", 0x8CA: "LGPU_CSR_GRIDSIZE_X",
+        0x8CB: "LGPU_CSR_GRIDSIZE_Y", 0x8CC: "LGPU_CSR_GRIDSIZE_Z",
+        0x8CD: "LGPU_CSR_WARPID", 0x8CE: "LGPU_CSR_COREID",
+        0x8CF: "LGPU_CSR_SLICEID", 0x8D0: "LGPU_CSR_PIX_X",
         0x8D1: "LGPU_CSR_PIX_Y", 0x8D2: "LGPU_CSR_PRIMID",
         0x8D3: "LGPU_CSR_SAMPLEID", 0x8D4: "LGPU_CSR_FACING",
         0x8D5: "LGPU_CSR_HELPER", 0x8D6: "LGPU_CSR_VERTEXID",

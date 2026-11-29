@@ -224,7 +224,11 @@ OP_CUSTOM1 = 0x2B  # standard RISC-V custom-1 major opcode
 # potentially divergent branch (D-ISA-7). The 13-bit signed byte offset
 # in bits [24:12] gives the reconvergence point relative to the
 # setrecon's own PC; the branch that follows decides divergence.
-# funct7 = 0x00, funct3 = 0, rd field = 0.
+# funct7 = 0x00, rd field = 0. Bits [24:12] are the imm13 in full:
+# its low 3 bits sit in the funct3 position, so decoders match on
+# funct7 alone (erratum E-S4-2: an earlier "funct3 = 0" phrase here
+# was inconsistent with the 13-bit field; enc_setrecon allows any
+# even offset).
 SETRECON_FUNCT7 = 0x00
 
 # kill / endpgm (custom-0): R-type layout, rs1/rs2/rd = 0.
@@ -314,6 +318,61 @@ def enc_interp(attr, mode, fdst):
     return ((INTERP_FUNCT7 << 25) | (mode << 20) | ((attr & 0x1F) << 15)
             | (((attr >> 5) & 0x7) << 12) | (fdst << 7) | OP_CUSTOM1)
 
+
+
+# sync group (custom-0): synchronization and ordering (spec section
+# 5.5). Pinned at Mesa-sim milestone S4 (2026-11-28); see the erratum
+# E-S4-1 in docs/Shader_ISA_Bringup_Plan.md. Spec section 8 reserves
+# custom-0 funct7=0x01 for syncwarp / bar.wg (funct3 distinguishes)
+# and funct7=0x10-0x12 for fence.acq / fence.rel / fence.acqrel
+# (funct3 = scope); the funct3 assignments below are the pinning.
+#
+# syncwarp / bar.wg (funct7 = 0x01), R-type layout:
+#   [24:20]  rs2 = 0
+#   [19:15]  rs1 = x-register holding the member mask (syncwarp only;
+#                  bar.wg takes no operands: rs1/rs2/rd = 0)
+#   [14:12]  funct3: 0 = syncwarp, 1 = bar.wg
+#   [11:7]   rd = 0
+SYNC_FUNCT7 = 0x01
+SYNCWARP_FUNCT3 = 0
+BARWG_FUNCT3 = 1
+
+# fence.<kind>.<scope>: funct7 selects the kind (0x10 acq, 0x11 rel,
+# 0x12 acqrel), funct3 selects the scope (0 = .wg, 1 = .gpu,
+# 2 = .sys); all register fields are 0.
+FENCE_ACQ_FUNCT7 = 0x10
+FENCE_REL_FUNCT7 = 0x11
+FENCE_ACQREL_FUNCT7 = 0x12
+FENCE_KIND_FUNCT7 = {
+    "acq": FENCE_ACQ_FUNCT7,
+    "rel": FENCE_REL_FUNCT7,
+    "acqrel": FENCE_ACQREL_FUNCT7,
+}
+FENCE_SCOPE_WG = 0
+FENCE_SCOPE_GPU = 1
+FENCE_SCOPE_SYS = 2
+FENCE_SCOPES = {"wg": FENCE_SCOPE_WG, "gpu": FENCE_SCOPE_GPU,
+                "sys": FENCE_SCOPE_SYS}
+
+
+def enc_syncwarp(rs1):
+    if not 0 <= rs1 <= 31:
+        raise ValueError("syncwarp rs1 out of range: %r" % (rs1,))
+    return ((SYNC_FUNCT7 << 25) | (rs1 << 15) | (SYNCWARP_FUNCT3 << 12)
+            | OP_CUSTOM0)
+
+
+def enc_barwg():
+    return (SYNC_FUNCT7 << 25) | (BARWG_FUNCT3 << 12) | OP_CUSTOM0
+
+
+def enc_fence(kind, scope):
+    if kind not in FENCE_KIND_FUNCT7:
+        raise ValueError("fence kind out of range: %r" % (kind,))
+    if scope not in FENCE_SCOPES:
+        raise ValueError("fence scope out of range: %r" % (scope,))
+    return ((FENCE_KIND_FUNCT7[kind] << 25)
+            | (FENCE_SCOPES[scope] << 12) | OP_CUSTOM0)
 
 
 def _r(opcode, funct7, funct3, rd, rs1, rs2):
@@ -565,6 +624,24 @@ PARAM_IMG_TABLE_BYTES_QW = 1   # u64: image descriptor table size, bytes
 PARAM_SAMP_TABLE_BASE_QW = 2   # u64: sampler descriptor table base VA
 PARAM_SAMP_TABLE_BYTES_QW = 3  # u64: sampler descriptor table size, bytes
 PARAM_FIRST_HANDLE_QW = 4
+
+
+# ---------------------------------------------------------------------------
+# Param-block buffer area (CS; spec section 9: the param block layout
+# is a software contract, pinned here at Mesa-sim S4, 2026-11-28)
+#
+# Qwords [0, 32) hold shader-storage buffer base VAs by binding index;
+# qwords [32, 48) hold constant-buffer base VAs by binding index. The
+# counts mirror gallium's LP_MAX_TGSI_SHADER_BUFFERS (32) and
+# LP_MAX_TGSI_CONST_BUFFERS (16): the Mesa sim's CS shim publishes the
+# lp_jit_resources bases verbatim (identity VA = host pointer), and
+# the translator's load_ssbo / load_ubo lowerings read the base for
+# their binding from these qwords and add the access offset.
+# ---------------------------------------------------------------------------
+
+PARAM_CS_SSBO_BASE_QW = 0     # + binding (0..31): u64 SSBO base VA
+PARAM_CS_CONST_BASE_QW = 32   # + binding (0..15): u64 const-buffer base VA
+PARAM_CS_QWORDS = 48
 
 
 def param_handle_qwords(index):

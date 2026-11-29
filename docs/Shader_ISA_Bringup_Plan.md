@@ -178,3 +178,28 @@ consumes.
     filter bytes carry the gallium pipe enum values. Param-block
     handle area pinned: qwords 0-3 publish the table bases/sizes;
     per-index image/sampler handles at qwords 4+2i / 5+2i.
+
+  - E-S4-1 (2026-11-28, Mesa-sim S4): sync group funct3 assignments
+    pinned (isa/lgpu_isa.py enc_syncwarp / enc_barwg / enc_fence).
+    Spec section 8 reserved custom-0 funct7=0x01 for syncwarp /
+    bar.wg with "funct3 distinguishes" and funct7=0x10-0x12 for
+    fence.acq / fence.rel / fence.acqrel with funct3 = scope,
+    without fixing the values. Pinned: syncwarp funct3=0 (rs1 =
+    member-mask register), bar.wg funct3=1 (no operands); fence
+    funct3 = scope (0 = .wg, 1 = .gpu, 2 = .sys), register fields 0.
+    Also pinned at S4: the CS param-block buffer area (software
+    contract, spec section 9) — qwords [0,32) hold SSBO base VAs by
+    binding, qwords [32,48) constant-buffer base VAs by binding
+    (isa/lgpu_isa.py PARAM_CS_*).
+
+  - E-S4-2 (2026-11-29, Mesa-sim S4): the setrecon encoding note in
+    isa/lgpu_isa.py said "funct3 = 0", which is inconsistent with
+    the pinned 13-bit signed byte offset in bits [24:12] — the
+    offset's low 3 bits occupy the funct3 position, and
+    enc_setrecon allows any even offset (e.g. 84, whose bits [14:12]
+    are 100). Decoders match setrecon on funct7 = 0x00 alone (the
+    Spike extlib already did; the Mesa interpreter's extra
+    funct3 == 0 check faulted legal setrecons and was removed).
+    The S1-S3 shaders were unaffected only because their
+    reconvergence offsets happened to be multiples of 8. The
+    encoding itself is unchanged.

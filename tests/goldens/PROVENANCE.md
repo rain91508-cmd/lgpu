@@ -22,3 +22,16 @@ build (`/Local/chenpeng/mesa-lgpu-build/prefix`, LGPU_SIM unset) —
 and the two outputs are byte-identical (same md5;
 `tools/pngcmp.py` reports 0 mismatched pixels). It is the golden for
 the S3 texture work.
+
+Compute goldens (S4, 2026-11-29): the native llvmpipe outputs of
+`tests/workloads/saxpy.c` and `tests/workloads/reduce.c`, rendered
+on whss5 by the Mesa LGPU fork build (LGPU_SIM unset) and verified
+deterministic across runs. The output buffers live with the
+workloads (`saxpy_out.bin`, `reduce_out.bin`); their hashes are the
+reference for the S4 sim gate:
+
+| Workload | Output | Size | md5 | FNV-1a-64 |
+|---|---|---|---|---|
+| SAXPY (N=1048576, a=1.375, wg 256, grid 4096) | `tests/workloads/saxpy_out.bin` | 4194304 B | `9b86fc537969567a8d61a55fa7b00633` | `0x4098f5e71682011f` |
+| Workgroup reduce (SLM tree + barrier, 4096 partials) | `tests/workloads/reduce_out.bin` | 16384 B | `62778836f7f40cf0cc601b0327130c1c` | `0xeb868ffa7cd518df` |
+

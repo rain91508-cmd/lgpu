@@ -223,6 +223,14 @@ def encode(mn, ops, pc, labels):
     # Xlgpu custom instructions (encodings from lgpu_isa).
     if mn == "setrecon":
         return lgpu_isa.enc_setrecon(target(ops[0]))
+    if mn == "syncwarp":
+        return lgpu_isa.enc_syncwarp(XREG[ops[0]])
+    if mn == "bar.wg":
+        return lgpu_isa.enc_barwg()
+    if mn.startswith("fence."):
+        # fence.<acq|rel|acqrel>.<wg|gpu|sys>
+        parts = mn.split(".")
+        return lgpu_isa.enc_fence(parts[1], parts[2])
     if mn == "kill":
         return lgpu_isa.enc_kill()
     if mn == "endpgm":

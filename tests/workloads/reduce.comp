@@ -1,0 +1,17 @@
+#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer In { float v[]; };
+layout(set = 0, binding = 1) buffer Out { float partial[]; };
+layout(push_constant) uniform P { uint n; };
+shared float s[256];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint gid = gl_GlobalInvocationID.x;
+    s[tid] = (gid < n) ? v[gid] : 0.0;
+    barrier();
+    for (uint stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) s[tid] += s[tid + stride];
+        barrier();
+    }
+    if (tid == 0) partial[gl_WorkGroupID.x] = s[0];
+}
