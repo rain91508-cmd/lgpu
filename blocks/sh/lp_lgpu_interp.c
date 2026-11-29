@@ -1,7 +1,17 @@
 /* EXTRACTED VERBATIM at M1 from the Mesa fork (lgpu-sim tip bea0d31),
  * src/gallium/drivers/llvmpipe/lp_lgpu_interp.c — the SH block
  * execution engine (plan G5). Block-shell couplings live in
- * lgpu_sh.c, not here. */
+ * lgpu_sh.c, not here.
+ *
+ * M3 (block-validation phase, G7): this block copy gains the tex
+ * scoreboard. Tex sends complete asynchronously through the
+ * callback's ASYNC result: destinations are marked pending, an
+ * instruction that reads (or writes without reading) a pending
+ * register parks the warp with LP_LGPU_RUN_TEXWAIT, and bar.wg /
+ * scoped fences / syncwarp / endpgm park while tex stores are
+ * outstanding (the implicit drains). The fork's sim copy is
+ * unchanged; the divergence is deliberate — the block copy is the
+ * SH execution engine, and its scheduler lives in lgpu_sh.c. */
 /*
  * lp_lgpu_interp.c — LGPU Xlgpu warp interpreter (Mesa LGPU sim,
  * S1 + S2). See lp_lgpu_interp.h for the execution model. Encodings
@@ -562,6 +572,180 @@ arrive(struct lp_lgpu_mask_frame *stack, int *sp, uint32_t *active, uint32_t exi
    *done = true;
 }
 
+/* ------------------------------------------------------------ M3 tex
+ * scoreboard (G7). insn_access() decodes an instruction's register
+ * read/write sets for the hazard check: a warp parks before
+ * executing an instruction that reads a pending tex register, or
+ * writes a pending register it does not also read (WAW — the
+ * in-place tex groups read what they write, so sample-class ops
+ * never trip the WAW arm on their own group). Unclassified
+ * opcodes report no accesses: everything the translator and the
+ * directed programs emit is classified below, and an unclassified
+ * word faults in dispatch anyway. */
+static void
+insn_access(uint32_t insn, uint32_t *fr, uint32_t *fw,
+            uint32_t *xr, uint32_t *xw)
+{
+   const uint32_t opcode = insn & 0x7F;
+   const unsigned rd = (insn >> 7) & 0x1F;
+   const unsigned f3 = (insn >> 12) & 0x7;
+   const unsigned rs1 = (insn >> 15) & 0x1F;
+   const unsigned rs2 = (insn >> 20) & 0x1F;
+   const unsigned f7 = (insn >> 25) & 0x7F;
+   *fr = *fw = *xr = *xw = 0;
+   switch (opcode) {
+   case 0x37: case 0x17: case 0x6F:          /* LUI / AUIPC / JAL */
+      *xw = 1u << rd;
+      break;
+   case 0x67:                                /* JALR */
+      *xr = 1u << rs1; *xw = 1u << rd;
+      break;
+   case 0x63:                                /* branches */
+      *xr = (1u << rs1) | (1u << rs2);
+      break;
+   case 0x03:                                /* loads */
+      *xr = 1u << rs1; *xw = 1u << rd;
+      break;
+   case 0x23:                                /* stores */
+      *xr = (1u << rs1) | (1u << rs2);
+      break;
+   case 0x07:                                /* FLW / FLD */
+      *xr = 1u << rs1; *fw = 1u << rd;
+      break;
+   case 0x27:                                /* FSW / FSD */
+      *xr = 1u << rs1; *fr = 1u << rs2;
+      break;
+   case 0x13: case 0x1B:                     /* OP-IMM(-32) */
+      *xr = 1u << rs1; *xw = 1u << rd;
+      break;
+   case 0x33: case 0x3B:                     /* OP(-32) */
+      *xr = (1u << rs1) | (1u << rs2); *xw = 1u << rd;
+      break;
+   case 0x53:                                /* OP-FP */
+      switch (f7) {
+      case 0x50: case 0x51:                  /* feq/flt/fle */
+         *fr = (1u << rs1) | (1u << rs2); *xw = 1u << rd;
+         break;
+      case 0x60: case 0x61:                  /* fcvt f -> x */
+      case 0x70: case 0x71:                  /* fmv.x / fclass */
+         *fr = 1u << rs1; *xw = 1u << rd;
+         break;
+      case 0x68: case 0x69:                  /* fcvt x -> f */
+      case 0x78: case 0x79:                  /* fmv.w.x / fmv.d.x */
+         *xr = 1u << rs1; *fw = 1u << rd;
+         break;
+      case 0x2C: case 0x2D:                  /* fsqrt */
+         *fr = 1u << rs1; *fw = 1u << rd;
+         break;
+      default:                               /* binary f ops, fsgnj,
+                                              * fmin/fmax, fcvt.s.d */
+         *fr = (1u << rs1) | (1u << rs2); *fw = 1u << rd;
+         break;
+      }
+      break;
+   case 0x43: case 0x47: case 0x4B: case 0x4F: {  /* fmadd family */
+      const unsigned rs3 = (insn >> 27) & 0x1F;
+      *fr = (1u << rs1) | (1u << rs2) | (1u << rs3); *fw = 1u << rd;
+      break;
+   }
+   case 0x73:                                /* CSR read forms */
+      *xw = 1u << rd;
+      break;
+   case OP_CUSTOM0:
+      if (f7 >= LGPU_SFU_RCP_FUNCT7 && f7 <= LGPU_SFU_LOG2_FUNCT7) {
+         *fr = 1u << rs1; *fw = 1u << rd;    /* SFU */
+      }
+      /* setrecon / kill / endpgm / sync / fences: no register
+       * accesses (the sync forms are in the drain set below). */
+      break;
+   case OP_CUSTOM1:
+      if ((f7 & 0x1F) == LGPU_TEX_FUNCT5) {
+         /* tex: handles (and the SIZE level) are x reads; the
+          * f-group is read in place; sample-class results write
+          * the same group they read. */
+         *xr = (1u << rs1) | (1u << rs2);
+         const unsigned B = rd;
+         switch (f3) {
+         case LGPU_TEX_F3_SIZE:
+            *xw = 1u << rd;
+            break;
+         case LGPU_TEX_F3_STORE:
+            for (unsigned c = 0; c < 8 && B + c < 32; c++)
+               *fr |= 1u << (B + c);
+            break;
+         case LGPU_TEX_F3_LOAD:
+            for (unsigned c = 0; c < 4 && B + c < 32; c++) {
+               *fr |= 1u << (B + c);
+               *fw |= 1u << (B + c);
+            }
+            break;
+         default:  /* sample-class + gather + fetch */
+            for (unsigned c = 0; c < 4 && B + c < 32; c++) {
+               *fr |= 1u << (B + c);
+               *fw |= 1u << (B + c);
+            }
+            if ((f3 == LGPU_TEX_F3_SAMPLE_LOD ||
+                 f3 == LGPU_TEX_F3_SAMPLE_BIAS ||
+                 f3 == LGPU_TEX_F3_FETCH) && B + 4 < 32)
+               *fr |= 1u << (B + 4);
+            break;
+         }
+      } else if (f7 == INTERP_FUNCT7) {
+         *fw = 1u << rd;
+      } else if (f7 == GFXIO_FUNCT7 && f3 == RTWRITE_FUNCT3) {
+         *xr = 1u << rs1;
+         for (unsigned c = 0; c < 4 && rd + c < 32; c++)
+            *fr |= 1u << (rd + c);
+      } else if (f7 == GFXIO_FUNCT7 && f3 == ZWRITE_FUNCT3) {
+         *fr = 1u << rd;
+      }
+      break;
+   default:
+      break;
+   }
+}
+
+/* The implicit-drain set (G7 (ii)): instructions that may not
+ * take effect while the warp has tex stores outstanding. */
+static bool
+insn_is_drain_point(uint32_t insn)
+{
+   const uint32_t opcode = insn & 0x7F;
+   const unsigned f3 = (insn >> 12) & 0x7;
+   const unsigned f7 = (insn >> 25) & 0x7F;
+   if (opcode == 0x0F) return true;          /* plain FENCE */
+   if (opcode != OP_CUSTOM0) return false;
+   if (f7 == FENCE_ACQ_FUNCT7 || f7 == FENCE_REL_FUNCT7 ||
+       f7 == FENCE_ACQREL_FUNCT7)
+      return true;                            /* scoped fences */
+   if (f7 == SYNC_FUNCT7 && (f3 == BARWG_FUNCT3 || f3 == SYNCWARP_FUNCT3))
+      return true;                            /* bar.wg / syncwarp */
+   if (f7 == MASKCTL_FUNCT7 && f3 == ENDPGM_FUNCT3)
+      return true;                            /* endpgm */
+   return false;
+}
+
+/* Pre-dispatch hazard check: true (with exec_park_cause set) when
+ * the warp must park before executing insn. */
+static bool
+tex_park_needed(struct lp_lgpu_warp_state *w, uint32_t insn)
+{
+   if (w->tex_out_stores && insn_is_drain_point(insn)) {
+      w->exec_park_cause = LP_LGPU_PARK_DRAIN;
+      return true;
+   }
+   if (w->pend_f || w->pend_x) {
+      uint32_t fr, fw, xr, xw;
+      insn_access(insn, &fr, &fw, &xr, &xw);
+      if ((fr & w->pend_f) || (xr & w->pend_x) ||
+          ((fw & ~fr) & w->pend_f) || ((xw & ~xr) & w->pend_x)) {
+         w->exec_park_cause = LP_LGPU_PARK_SCORE;
+         return true;
+      }
+   }
+   return false;
+}
+
 static int
 lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                             const uint32_t *prog, unsigned prog_words)
@@ -628,6 +812,17 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
          if (done)
             RET_DONE();
          continue;
+      }
+      /* M3 scoreboard / implicit drain: park BEFORE the
+       * instruction executes (pc still names it), so the saved
+       * state resumes exactly at it once the shell installs the
+       * response(s) the warp waits on. The reconvergence arrival
+       * for this pc was already consumed above (the arrival check
+       * continues the loop), so parking here cannot double-arrive. */
+      if ((w->pend_f || w->pend_x || w->tex_out_stores) &&
+          tex_park_needed(w, prog[pc / 4])) {
+         SAVE_EXEC();
+         return LP_LGPU_RUN_TEXWAIT;
       }
       if (++steps > MAX_WARP_STEPS) {
          w->fault_pc = pc;
@@ -1296,9 +1491,13 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             break;
          }
          if ((f7 & 0x1F) == LGPU_TEX_FUNCT5) {
-            /* tex group (S3): funct7 = (aux<<5)|0x03. tex.store is
-             * dispatched like the rest; the callback declines it
-             * (returns false), which faults the warp. */
+            /* tex group (S3): funct7 = (aux<<5)|0x03. M3: the
+             * callback is the shell's async tex client (see
+             * lp_lgpu_interp.h for the result codes). On ASYNC the
+             * destinations become pending in the scoreboard and
+             * the op counts outstanding until the shell installs
+             * its response; on FULL nothing was posted and the
+             * warp parks at this instruction. */
             if (!w->tex_op)
                FAULT();
             struct lp_lgpu_tex_op op;
@@ -1311,8 +1510,29 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             op.active = active;
             op.dead = dead;
             op.exited = exited;
-            if (!w->tex_op(w->tex_opaque, w, &op))
+            const int trc = w->tex_op(w->tex_opaque, w, &op);
+            if (trc == LP_LGPU_TEXCB_FAULT)
                FAULT();
+            if (trc == LP_LGPU_TEXCB_FULL) {
+               SAVE_EXEC();
+               w->exec_park_cause = LP_LGPU_PARK_FULL;
+               return LP_LGPU_RUN_TEXWAIT;
+            }
+            if (trc == LP_LGPU_TEXCB_ASYNC) {
+               if (op.funct3 == LGPU_TEX_F3_SIZE) {
+                  w->pend_x |= 1u << op.rd;
+                  w->tex_out_loads++;
+               } else if (op.funct3 == LGPU_TEX_F3_STORE) {
+                  w->tex_out_stores++;
+               } else {
+                  if (op.group_base + 3 > 31)
+                     FAULT();
+                  for (unsigned c = 0; c < 4; c++)
+                     w->pend_f |= 1u << (op.group_base + c);
+                  w->tex_out_loads++;
+               }
+            }
+            /* SYNC: the callback installed the results itself. */
             break;
          }
          if (f7 != GFXIO_FUNCT7)

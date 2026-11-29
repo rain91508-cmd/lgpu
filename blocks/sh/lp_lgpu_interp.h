@@ -50,8 +50,24 @@ struct lp_lgpu_tex_op {
    uint32_t exited;
 };
 
-typedef bool (*lp_lgpu_tex_fn)(void *opaque, struct lp_lgpu_warp_state *w,
-                               const struct lp_lgpu_tex_op *op);
+/* Tex callback result codes (M3): the callback is the SH shell's
+ * tex client. FAULT fails the warp. SYNC means the request
+ * completed synchronously and results are already installed in the
+ * register files (the M2 form; kept for single-warp paths). ASYNC
+ * means the request was posted and completes later: the
+ * interpreter marks the destination registers pending in the
+ * scoreboard and counts the op outstanding; the shell installs
+ * the response and clears the pending bits when it arrives. FULL
+ * means the warp's outstanding queue (or the TEX ring) has no
+ * room: nothing was posted, and the interpreter parks the warp at
+ * the tex instruction itself. */
+#define LP_LGPU_TEXCB_FAULT 0
+#define LP_LGPU_TEXCB_SYNC  1
+#define LP_LGPU_TEXCB_ASYNC 2
+#define LP_LGPU_TEXCB_FULL  3
+
+typedef int (*lp_lgpu_tex_fn)(void *opaque, struct lp_lgpu_warp_state *w,
+                              const struct lp_lgpu_tex_op *op);
 
 /* One mask/PC-stack frame: a divergent branch parks one side of
  * the split here until the reconvergence point (spec sections
@@ -132,14 +148,41 @@ struct lp_lgpu_warp_state {
    bool exec_started;
    bool exec_done;
 
+   /* Tex scoreboard + outstanding counts (M3, G7): pend_f /
+    * pend_x mark result registers of tex ops that have issued but
+    * whose responses the shell has not yet installed. The
+    * interpreter sets bits and counts at issue; the shell clears
+    * bits and decrements counts when it installs a response.
+    * tex_out_stores additionally gates the implicit drains
+    * (bar.wg / fences / syncwarp / endpgm). */
+   uint32_t pend_f;
+   uint32_t pend_x;
+   uint32_t tex_out_loads;
+   uint32_t tex_out_stores;
+   /* Why the warp last parked (LP_LGPU_PARK_*), valid when
+    * lp_lgpu_warp_run_slice returns LP_LGPU_RUN_TEXWAIT. */
+   uint32_t exec_park_cause;
+
    /* Fault reporting (lp_lgpu_warp_run return != 0). */
    uint32_t fault_pc;
    uint32_t fault_word;
 };
 
+/* Park causes for LP_LGPU_RUN_TEXWAIT (exec_park_cause). */
+#define LP_LGPU_PARK_NONE  0
+#define LP_LGPU_PARK_SCORE 1   /* read/write of a pending register */
+#define LP_LGPU_PARK_DRAIN 2   /* sync point with tex stores out   */
+#define LP_LGPU_PARK_FULL  3   /* outstanding queue full at issue  */
+
 /* Run codes for lp_lgpu_warp_run_slice. */
 #define LP_LGPU_RUN_DONE    0   /* warp finished                    */
 #define LP_LGPU_RUN_BARRIER 1   /* warp suspended at bar.wg         */
+#define LP_LGPU_RUN_TEXWAIT 2   /* warp parked on tex (G7): the    */
+                                /* scoreboard, an implicit drain,  */
+                                /* or a full outstanding queue;    */
+                                /* exec_park_cause says which. The */
+                                /* shell resumes the warp after it */
+                                /* installs a response for it.     */
 
 /* Run one warp until it finishes, faults, or hits bar.wg.
  * Returns LP_LGPU_RUN_DONE (0) on completion, LP_LGPU_RUN_BARRIER
