@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <stdint.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -52,7 +53,14 @@ static uint8_t *map_file(const char *path, size_t size) {
 static uint8_t pack_unorm(float f) {
   if (!(f > 0.0f)) return 0;          // NaN and <= 0 -> 0
   if (f >= 1.0f) return 255;
-  return (uint8_t)(f * 255.0f + 0.5f);
+  /* llvmpipe's float->unorm conversion (gallivm lp_bld_conv.c)
+   * scales by 255 and rounds with lp_build_iround --
+   * round-to-nearest-EVEN (SSE2). The M2-era (f*255 + 0.5f)
+   * truncation rounds half-UP and differs on exact .5 ties
+   * (f*255 landing on k+0.5 in f32): the M3 fractal gate met
+   * seven such pixels. rintf uses the default nearest-even
+   * mode, mirroring gallivm. */
+  return (uint8_t)rintf(f * 255.0f);
 }
 
 static int resident_tile = -1;  // tile_id currently in the tile buffer
