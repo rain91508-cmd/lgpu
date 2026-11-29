@@ -23,8 +23,19 @@
 // Handle validation is D-ISA-13's: a handle must be entry-aligned
 // and inside the table published in the request's launch state, or
 // the request faults (the SH block turns a fault response into a
-// warp fault). tex.load / tex.store are not implemented (the
-// translator declines them; a request for one faults).
+// warp fault).
+//
+// M3 form: the block serves requests ASYNCHRONOUSLY (G7). Requests
+// are ingested from the ring into an in-flight table
+// (LGPU_TEX3_INFLIGHT entries) and served from the table, so
+// requests from multiple warps are in flight concurrently and
+// responses may complete out of order across warps (the service
+// policy is newest-first at the start of a burst, then round-
+// robin; see main()). Correctness never depends on response
+// order: every response carries its request_id and SH matches on
+// it. tex.load / tex.store are implemented here as direct texel
+// accesses (level 0, format 1) under the M3 marshaling convention
+// in lgpu_m3.h.
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,7 +47,9 @@
 #include <sys/mman.h>
 
 #include "../common/lgpu_m2.h"
+#include "../common/lgpu_m3.h"
 #include "../sh/lgpu_enc.h"
+#include <math.h>
 
 #include "pipe/p_state.h"
 #include "pipe/p_defines.h"
@@ -227,8 +240,56 @@ static int tex_dbg_on;
 static int tex_exec(const struct lgpu_tex_req *rq,
                     struct lgpu_tex_resp *rp) {
   const unsigned f3 = rq->funct3;
-  if (f3 == LGPU_TEX_F3_LOAD || f3 == LGPU_TEX_F3_STORE)
-    return LGPU_TEX_FAULT;  // pinned but not lowered (sim parity)
+  if (f3 == LGPU_TEX_F3_LOAD || f3 == LGPU_TEX_F3_STORE) {
+    // M3 direct texel path (lgpu_m3.h): storage-image load/store
+    // against the level-0 descriptor, format 1 (R8G8B8A8_UNORM),
+    // 2D linear. Coords are integer bit patterns in coords[0..1];
+    // out-of-range lanes drop silently. STORE data unpacks per
+    // the M3 marshaling convention; lanes dead at issue do not
+    // write (their side effects stopped when they died), while
+    // lanes killed after issue are not in rq->dead and complete
+    // normally (G7 (iv)).
+    const uint32_t part = rq->active;
+    const uint32_t lanes =
+        f3 == LGPU_TEX_F3_STORE ? (part & ~rq->dead) : part;
+    for (unsigned l = 0; l < 32; l++) {
+      if (!(lanes & (1u << l))) continue;
+      const uint64_t img_h = rq->img_handle[l];
+      if (img_h % 32 != 0 || img_h + 32 > rq->img_table_bytes)
+        return LGPU_TEX_FAULT;
+      const struct lgpu_img_desc *d =
+          (const struct lgpu_img_desc *)(GPU(rq->img_table_off) + img_h);
+      if (d->format != 1 || d->target != 2 || d->tiling != 0)
+        return LGPU_TEX_FAULT;
+      int32_t x, y;
+      memcpy(&x, &rq->coords[l][0], 4);
+      memcpy(&y, &rq->coords[l][1], 4);
+      if (x < 0 || y < 0 || (uint32_t)x >= d->width ||
+          (uint32_t)y >= d->height)
+        continue;
+      uint8_t *px = GPU(d->base_va) + (size_t)y * d->row_stride +
+                    (size_t)x * 4;
+      if (f3 == LGPU_TEX_F3_LOAD) {
+        for (unsigned c = 0; c < 4; c++) {
+          float v = px[c] / 255.0f;
+          memcpy(&rp->rgba[l][c], &v, 4);
+        }
+      } else {
+        float data[4];
+        data[0] = rq->coords[l][2];
+        data[1] = rq->coords[l][3];
+        data[2] = rq->lod[l];
+        memcpy(&data[3], &rq->level[l], 4);
+        for (unsigned c = 0; c < 4; c++) {
+          float v = data[c];
+          if (isnan(v)) v = 0.0f;
+          v = v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v;
+          px[c] = (uint8_t)floorf(v * 255.0f + 0.5f);
+        }
+      }
+    }
+    return LGPU_TEX_OK;
+  }
   const uint32_t part = rq->active;
   if (!part) return LGPU_TEX_OK;
 
@@ -413,30 +474,103 @@ int main(int argc, char **argv) {
 
   DBST(LGPU_BLK_TEX) = 1;
   fprintf(stderr, "lgpu_tex: ready\n");
-  for (;;) {
-    uint32_t tail = req_ring->tail;
-    if (tail == req_ring->head) { usleep(100); continue; }
-    struct lgpu_tex_req rq = req_slots[tail % req_ring->n_entries];
-    __sync_synchronize();
-    req_ring->tail = tail + 1;
+
+  // M3 async service (G7): an in-flight table between the rings.
+  // Requests are ingested as table slots free; one request is
+  // served per pass from a rotating cursor (newest-first at the
+  // start of a burst — a burst is an ingest batch that found the
+  // table empty — then round-robin, so no request starves), and
+  // its response is posted as soon as the response ring has room.
+  // A response that completes while an earlier-ingested request
+  // is still in flight is an out-of-order completion (c[6]).
+  struct tex3_ent {
+    int used;
+    uint64_t seq;
+    struct lgpu_tex_req rq;
     struct lgpu_tex_resp rp;
-    memset(&rp, 0, sizeof(rp));
-    rp.request_id = rq.request_id;
-    rp.status = (uint32_t)tex_exec(&rq, &rp);
-    if (rp.status != LGPU_TEX_OK) {
-      fprintf(stderr, "lgpu_tex: FAULT on request %llu funct3 %u\n",
-              (unsigned long long)rq.request_id, rq.funct3);
-      STAT(LGPU_STAT_ERR)++;
+  };
+  static struct tex3_ent table[LGPU_TEX3_INFLIGHT];
+  unsigned nr_inflight = 0;
+  uint64_t next_seq = 0;
+  unsigned serve_cursor = 0;
+  int pending_post = -1;  // table index served, awaiting ring room
+
+  for (;;) {
+    int progress = 0;
+    // Post the pending response when the ring has room (SH is the
+    // only consumer and polls every scheduler pass).
+    if (pending_post >= 0) {
+      uint32_t head = resp_ring->head;
+      if (head - resp_ring->tail < resp_ring->n_entries - 1) {
+        struct tex3_ent *e = &table[pending_post];
+        resp_slots[head % resp_ring->n_entries] = e->rp;
+        __sync_synchronize();
+        resp_ring->head = head + 1;
+        regs[(LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_TEX) / 4] = head + 1;
+        STAT(LGPU_STAT_REQ)++;
+        STAT(LGPU_STAT_ITEMS)++;
+        STAT(7)++;
+        if (e->rq.funct3 < 8) STAT(8 + e->rq.funct3)++;
+        DBST(LGPU_BLK_TEX) = (uint32_t)e->rq.request_id;
+        e->used = 0;
+        nr_inflight--;
+        pending_post = -1;
+        progress = 1;
+      }
     }
-    uint32_t head = resp_ring->head;
-    resp_slots[head % resp_ring->n_entries] = rp;
-    __sync_synchronize();
-    resp_ring->head = head + 1;
-    regs[(LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_TEX) / 4] = head + 1;
-    STAT(LGPU_STAT_REQ)++;
-    STAT(LGPU_STAT_ITEMS)++;
-    if (rq.funct3 < 8) STAT(8 + rq.funct3)++;
-    DBST(LGPU_BLK_TEX) = (uint32_t)rq.request_id;
+    // Ingest.
+    {
+      const int was_empty = nr_inflight == 0;
+      int last_slot = -1;
+      while (nr_inflight < LGPU_TEX3_INFLIGHT) {
+        uint32_t tail = req_ring->tail;
+        if (tail == req_ring->head) break;
+        int slot = -1;
+        for (unsigned i = 0; i < LGPU_TEX3_INFLIGHT; i++)
+          if (!table[i].used) { slot = (int)i; break; }
+        if (slot < 0) break;
+        table[slot].rq = req_slots[tail % req_ring->n_entries];
+        __sync_synchronize();
+        req_ring->tail = tail + 1;
+        table[slot].used = 1;
+        table[slot].seq = next_seq++;
+        nr_inflight++;
+        if ((uint64_t)nr_inflight > STAT(5)) STAT(5) = nr_inflight;
+        last_slot = slot;
+        progress = 1;
+      }
+      if (was_empty && last_slot >= 0) serve_cursor = (unsigned)last_slot;
+    }
+    // Serve one request (only with no response pending post, so
+    // completions post in completion order).
+    if (pending_post < 0 && nr_inflight > 0) {
+      for (unsigned k = 0; k < LGPU_TEX3_INFLIGHT; k++) {
+        unsigned idx = (serve_cursor + k) % LGPU_TEX3_INFLIGHT;
+        if (!table[idx].used) continue;
+        struct tex3_ent *e = &table[idx];
+        memset(&e->rp, 0, sizeof(e->rp));
+        e->rp.request_id = e->rq.request_id;
+        e->rp.status = (uint32_t)tex_exec(&e->rq, &e->rp);
+        if (e->rp.status != LGPU_TEX_OK) {
+          fprintf(stderr, "lgpu_tex: FAULT on request %llu funct3 %u\n",
+                  (unsigned long long)e->rq.request_id, e->rq.funct3);
+          STAT(LGPU_STAT_ERR)++;
+        }
+        // Out-of-order completion: an earlier-ingested request is
+        // still in flight (used and not this one — every other
+        // used entry is unserved, since posts are serialized).
+        for (unsigned j = 0; j < LGPU_TEX3_INFLIGHT; j++)
+          if (table[j].used && j != idx && table[j].seq < e->seq) {
+            STAT(6)++;
+            break;
+          }
+        serve_cursor = idx + 1;
+        pending_post = (int)idx;
+        progress = 1;
+        break;
+      }
+    }
+    if (!progress) usleep(50);
   }
   return 0;
 }
