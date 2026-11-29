@@ -1,9 +1,16 @@
-# Block-validation phase build (M0). Blocks are native C programs;
-# the firmware is cross-compiled RISC-V (firmware/Makefile).
+# Block-validation phase build (M0 + M1). Blocks are native C
+# programs; the firmware is cross-compiled RISC-V (firmware/Makefile).
+# -ffp-contract=off everywhere: the setup/interp float sequences are
+# pinned op-by-op (calc_coef4, generate_viewport) and must not be
+# silently contracted into FMAs by the host compiler.
 CC ?= gcc
-CFLAGS := -O2 -Wall -Wextra -Icommon
+CFLAGS := -O2 -Wall -Wextra -Icommon -ffp-contract=off
 
-all: bin/lgpu_dma bin/lgpu_submit firmware/firmware.elf
+BINS := bin/lgpu_dma bin/lgpu_submit bin/lgpu_submit_draw \
+        bin/lgpu_fe bin/lgpu_comp bin/lgpu_mem bin/lgpu_wsi \
+        bin/lgpu_geom bin/lgpu_rast bin/lgpu_sh bin/lgpu_be
+
+all: $(BINS) firmware/firmware.elf
 
 bin/lgpu_dma: dma/lgpu_dma.c common/lgpu_block.h
 	@mkdir -p bin
@@ -12,6 +19,42 @@ bin/lgpu_dma: dma/lgpu_dma.c common/lgpu_block.h
 bin/lgpu_submit: submission/lgpu_submit.c common/lgpu_block.h
 	@mkdir -p bin
 	$(CC) $(CFLAGS) $< -o $@ -lpthread
+
+bin/lgpu_submit_draw: submission/lgpu_submit_draw.c common/lgpu_block.h common/lgpu_m1.h
+	@mkdir -p bin
+	$(CC) $(CFLAGS) $< -o $@ -lpthread
+
+bin/lgpu_fe: host/lgpu_fe.c common/lgpu_block.h common/lgpu_m1.h
+	@mkdir -p bin
+	$(CC) $(CFLAGS) $< -o $@
+
+bin/lgpu_comp: host/lgpu_comp.c common/lgpu_block.h common/lgpu_m1.h
+	@mkdir -p bin
+	$(CC) $(CFLAGS) $< -o $@
+
+bin/lgpu_mem: host/lgpu_mem.c common/lgpu_block.h common/lgpu_m1.h
+	@mkdir -p bin
+	$(CC) $(CFLAGS) $< -o $@
+
+bin/lgpu_wsi: host/lgpu_wsi.c host/stb_image_write.h common/lgpu_block.h common/lgpu_m1.h
+	@mkdir -p bin
+	$(CC) $(CFLAGS) -Ihost $< -o $@
+
+bin/lgpu_geom: geom/lgpu_geom.c common/lgpu_block.h common/lgpu_m1.h
+	@mkdir -p bin
+	$(CC) $(CFLAGS) $< -o $@ -lm
+
+bin/lgpu_rast: rast/lgpu_rast.c common/lgpu_block.h common/lgpu_m1.h
+	@mkdir -p bin
+	$(CC) $(CFLAGS) $< -o $@
+
+bin/lgpu_sh: sh/lgpu_sh.c sh/lp_lgpu_interp.c sh/lp_lgpu_interp.h sh/lgpu_enc.h common/lgpu_block.h common/lgpu_m1.h
+	@mkdir -p bin
+	$(CC) $(CFLAGS) -Ish sh/lgpu_sh.c sh/lp_lgpu_interp.c -o $@ -lm
+
+bin/lgpu_be: be/lgpu_be.c common/lgpu_block.h common/lgpu_m1.h
+	@mkdir -p bin
+	$(CC) $(CFLAGS) $< -o $@
 
 firmware/firmware.elf:
 	$(MAKE) -C firmware
