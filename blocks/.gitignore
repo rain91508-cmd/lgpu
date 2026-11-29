@@ -1,0 +1,3 @@
+bin/
+firmware/*.elf
+__pycache__/
