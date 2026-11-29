@@ -1,0 +1,307 @@
+// lgpu_geom.c — Geometry Front-End block (VF.TG.PA.SETUP), M1 form.
+//
+// Consumes lgpu_geom_req from Q_GEOM. Pipeline for one draw:
+//   VF    — deinterleave the raw vertex buffer (GPU space) into S9
+//           attribute records (one vec4 slot per input location,
+//           missing components filled (0,0,0,1) — the sim VS shim's
+//           marshaling, lp_lgpu_vs.c).
+//   VS    — dispatched to the SH block (stage VS) over Q_SH; this
+//           block waits for the SH status register.
+//   PA    — frustum clipmask with the native unordered comparisons
+//           (lp_lgpu_vs.c), viewport transform with the fmaf
+//           sequence of draw's generate_viewport. Trivial reject
+//           (all vertices outside one plane) culls the draw; a
+//           partially clipped triangle is a HARD ERROR at M1
+//           (general clipping is M2 scope, recorded in the report).
+//   SETUP — fixed-point snap (FIXED_ORDER=8, pixel_offset 0.5 —
+//           Vulkan half_pixel_center), half-edge planes in the
+//           scalar form of lp_setup_tri.c, and interp coefficients
+//           in the exact float sequence of the setup JIT's
+//           calc_coef4 (lp_state_setup.c), including the
+//           perspective premultiply by 1/w (v[0][3] = invw).
+//   BIN   — bounding box + touched-tile list with stamp-count cost,
+//           written to the bin arena for the firmware's D2 queue.
+// TG is not exercised (no tessellation in the workload; its function
+// list entry is derived — plan S4 table).
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <math.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/mman.h>
+
+#include "../common/lgpu_m1.h"
+
+static uint8_t *gpu_sp;
+static volatile uint32_t *regs;
+static struct lgpu_stats *stats;
+
+static uint8_t *map_file(const char *path, size_t size) {
+  int fd = open(path, O_RDWR);
+  if (fd < 0) { perror(path); exit(1); }
+  void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (p == MAP_FAILED) { perror("mmap"); exit(1); }
+  close(fd);
+  return (uint8_t *)p;
+}
+
+#define GPU(off) (gpu_sp + (off))
+#define STAT(i) (stats->c[i])
+#define DB(b) (regs[(LGPU_REG_BLOCK_DB + 8 * (b)) / 4])
+#define DBST(b) (regs[(LGPU_REG_BLOCK_DB + 8 * (b) + 4) / 4])
+
+static uint32_t clipmask(const float pos[4]) {
+  unsigned mask = 0;
+  const float x = pos[0], y = pos[1], z = pos[2], w = pos[3];
+  if (!(x <= w)) mask |= 1u << 0;
+  if (!(0.0f <= x + w)) mask |= 1u << 1;
+  if (!(y <= w)) mask |= 1u << 2;
+  if (!(0.0f <= y + w)) mask |= 1u << 3;
+  if (!(0.0f <= z)) mask |= 1u << 4;      // clip_halfz (Vulkan)
+  if (!(z <= w)) mask |= 1u << 5;
+  return mask;
+}
+
+static int do_draw(const struct lgpu_geom_req *q) {
+  const struct lgpu_bundle_hdr *b =
+      (const struct lgpu_bundle_hdr *)GPU(q->bundle_off);
+  if (b->magic != LGPU_BUNDLE_MAGIC) return -1;
+  if (q->vcount > 32) return -1;  // one VS warp at M1
+
+  // ---- VF: raw interleaved (pos2 + color3, stride 20) -> records.
+  // The record layout follows the workload's two vertex elements
+  // (R32G32_FLOAT at offset 0, R32G32B32_FLOAT at offset 8), the
+  // S2-supported element pair.
+  float *rec = (float *)GPU(LGPU_GPU_OFF_VSIN);
+  const uint8_t *vb = GPU(q->vbuf_off);
+  for (uint32_t i = 0; i < q->vcount; i++) {
+    const float *v = (const float *)(vb + (size_t)i * q->vstride);
+    float *r = rec + i * 8;
+    r[0] = v[0]; r[1] = v[1]; r[2] = 0.0f; r[3] = 1.0f;  // slot 0: pos
+    r[4] = v[2]; r[5] = v[3]; r[6] = v[4]; r[7] = 1.0f;  // slot 1: color
+  }
+  __sync_synchronize();
+
+  // ---- VS via SH.
+  struct lgpu_ring_hdr *sh_ring = (struct lgpu_ring_hdr *)GPU(LGPU_GPU_OFF_Q_SH);
+  struct lgpu_sh_req *sh_slots =
+      (struct lgpu_sh_req *)(GPU(LGPU_GPU_OFF_Q_SH) + sizeof(*sh_ring));
+  uint32_t head = sh_ring->head;
+  struct lgpu_sh_req *sr = &sh_slots[head % sh_ring->n_entries];
+  memset(sr, 0, sizeof(*sr));
+  sr->stage = LGPU_SH_VS;
+  sr->seq = 7;  // dispatch seqs are >= 2 (1 is the ready value)
+  sr->bundle_off = q->bundle_off;
+  sr->in_off = LGPU_GPU_OFF_VSIN;
+  sr->out_off = LGPU_GPU_OFF_VSOUT;
+  sr->count = q->vcount;
+  __sync_synchronize();
+  sh_ring->head = head + 1;
+  DB(LGPU_BLK_SH) = 7;
+  for (int i = 0; i < 60000 && DBST(LGPU_BLK_SH) != 7; i++) usleep(100);
+  if (DBST(LGPU_BLK_SH) != 7) {
+    fprintf(stderr, "lgpu_geom: SH VS dispatch timed out / faulted\n");
+    return -1;
+  }
+
+  // ---- PA: clipmask + viewport transform (draw order = lane order;
+  // translator output slot 0 = position, slot 1 = varying).
+  const float *outs = (const float *)GPU(LGPU_GPU_OFF_VSOUT);
+  float scr[3][4];   // viewport-transformed position (x,y,z,invw)
+  float vary[3][4];  // varying slot
+  uint32_t masks[3];
+  for (int i = 0; i < 3; i++) {
+    const float *pos = outs + i * 8;
+    const float *col = outs + i * 8 + 4;
+    masks[i] = clipmask(pos);
+    const float invw = 1.0f / pos[3];
+    scr[i][0] = fmaf(pos[0] * invw, q->vp_scale[0], q->vp_translate[0]);
+    scr[i][1] = fmaf(pos[1] * invw, q->vp_scale[1], q->vp_translate[1]);
+    scr[i][2] = fmaf(pos[2] * invw, q->vp_scale[2], q->vp_translate[2]);
+    scr[i][3] = invw;
+    memcpy(vary[i], col, sizeof(vary[i]));
+  }
+  if ((masks[0] & masks[1] & masks[2]) != 0) {
+    // Trivially outside one plane: culled, zero tiles.
+    struct lgpu_setup_rec *s = (struct lgpu_setup_rec *)GPU(q->arena_off);
+    memset(s, 0, sizeof(*s));
+    s->n_tiles = 0;
+    STAT(LGPU_STAT_ITEMS)++;
+    return 0;
+  }
+  if (masks[0] | masks[1] | masks[2]) {
+    fprintf(stderr, "lgpu_geom: HARD ERROR: partially clipped triangle "
+                    "at M1 (clipping lands at M2)\n");
+    return -1;
+  }
+
+  // ---- Orientation normalization (lp_setup_tri.c triangle_both,
+  // cullMode NONE): setup always runs on the positive-area vertex
+  // order. A negative-area triangle swaps v0/v1 — screen positions,
+  // varyings and (below) fixed positions with them — and is not
+  // front-facing under a CCW frontFace state. Without the swap the
+  // half-edge planes' interior test inverts and coverage is empty.
+  // Area from the float positions in the same operand order as
+  // calc_fixed_position's fixed-point form (identical sign here:
+  // all coordinates are exact multiples of 1/256 after snapping).
+  int frontfacing = 1;
+  {
+    const float adx01 = scr[0][0] - scr[1][0], ady01 = scr[0][1] - scr[1][1];
+    const float adx20 = scr[2][0] - scr[0][0], ady20 = scr[2][1] - scr[0][1];
+    const float area2 = adx01 * ady20 - ady01 * adx20;
+    if (area2 == 0.0f) {
+      struct lgpu_setup_rec *s0 = (struct lgpu_setup_rec *)GPU(q->arena_off);
+      memset(s0, 0, sizeof(*s0));
+      s0->n_tiles = 0;
+      STAT(LGPU_STAT_ITEMS)++;
+      return 0;  // degenerate: zero coverage, zero tiles
+    }
+    if (area2 < 0.0f) {
+      frontfacing = 0;
+      for (int c = 0; c < 4; c++) {
+        float tf = scr[0][c]; scr[0][c] = scr[1][c]; scr[1][c] = tf;
+        tf = vary[0][c]; vary[0][c] = vary[1][c]; vary[1][c] = tf;
+      }
+    }
+  }
+
+  // ---- SETUP: fixed-point positions (pixel_offset 0.5, Vulkan
+  // half_pixel_center; util_iround = round-half-away on this host,
+  // matching the SSE cvtps path for these values).
+  int32_t fx[3], fy[3];
+  for (int i = 0; i < 3; i++) {
+    fx[i] = (int32_t)lrintf(256.0f * (scr[i][0] - 0.5f));
+    fy[i] = (int32_t)lrintf(256.0f * (scr[i][1] - 0.5f));
+  }
+  const int32_t dx01 = fx[0] - fx[1], dy01 = fy[0] - fy[1];
+  const int32_t dx20 = fx[2] - fx[0], dy20 = fy[2] - fy[0];
+
+  struct lgpu_setup_rec *s = (struct lgpu_setup_rec *)GPU(q->arena_off);
+  memset(s, 0, sizeof(*s));
+  // Half-edge planes, lp_setup_tri.c scalar form. Plane i runs
+  // through vertex i; dcdx = dy of its edge, dcdy = dx of its edge.
+  const int32_t p_dcdx[3] = {dy01, fy[1] - fy[2], dy20};
+  const int32_t p_dcdy[3] = {dx01, fx[1] - fx[2], dx20};
+  for (int i = 0; i < 3; i++) {
+    int64_t c = (int64_t)p_dcdx[i] * fx[i] - (int64_t)p_dcdy[i] * fy[i];
+    if (p_dcdx[i] < 0) c++;
+    else if (p_dcdx[i] == 0 && p_dcdy[i] > 0) c++;  // top-left rule
+    int32_t eo = 0;
+    if (p_dcdx[i] < 0) eo -= p_dcdx[i];
+    if (p_dcdy[i] > 0) eo += p_dcdy[i];
+    s->plane[i].c = c;
+    s->plane[i].dcdx = p_dcdx[i];
+    s->plane[i].dcdy = p_dcdy[i];
+    s->plane[i].eo = eo;
+  }
+
+  // Coefficients, lp_state_setup.c init_args + calc_coef4 sequence.
+  // attr_pos slot data: position (scr) and varying, per vertex.
+  float attr[3][8];
+  for (int i = 0; i < 3; i++) {
+    for (int ch = 0; ch < 4; ch++) attr[i][ch] = scr[i][ch];
+    for (int ch = 0; ch < 4; ch++) attr[i][4 + ch] = vary[i][ch];
+  }
+  // Perspective premultiply for the varying slot (channels 4..7):
+  // attribv[i] *= v_i[0][3] (= invw), apply_perspective_corr.
+  for (int i = 0; i < 3; i++)
+    for (int ch = 4; ch < 8; ch++) attr[i][ch] = attr[i][ch] * scr[i][3];
+
+  const float dx01f = scr[0][0] - scr[1][0], dy01f = scr[0][1] - scr[1][1];
+  const float dx20f = scr[2][0] - scr[0][0], dy20f = scr[2][1] - scr[0][1];
+  const float ooa = 1.0f / (dx01f * dy20f - dy01f * dx20f);
+  const float dx01_ooa = dx01f * ooa, dy01_ooa = dy01f * ooa;
+  const float dx20_ooa = dx20f * ooa, dy20_ooa = dy20f * ooa;
+  const float x0c = scr[0][0] - 0.5f, y0c = scr[0][1] - 0.5f;
+  for (int ch = 0; ch < 8; ch++) {
+    const float da01 = attr[0][ch] - attr[1][ch];
+    const float da20 = attr[2][ch] - attr[0][ch];
+    const float dadx = da01 * dy20_ooa - da20 * dy01_ooa;
+    const float dady = da20 * dx01_ooa - da01 * dx20_ooa;
+    s->coef_dadx[ch] = dadx;
+    s->coef_dady[ch] = dady;
+    s->coef_a0[ch] = attr[0][ch] - (dadx * x0c + dady * y0c);
+  }
+
+  // ---- BIN: bbox (lp_setup_tri.c form) + touched tiles + cost.
+  int32_t minx = fx[0] < fx[1] ? (fx[0] < fx[2] ? fx[0] : fx[2])
+                               : (fx[1] < fx[2] ? fx[1] : fx[2]);
+  int32_t maxx = fx[0] > fx[1] ? (fx[0] > fx[2] ? fx[0] : fx[2])
+                               : (fx[1] > fx[2] ? fx[1] : fx[2]);
+  int32_t miny = fy[0] < fy[1] ? (fy[0] < fy[2] ? fy[0] : fy[2])
+                               : (fy[1] < fy[2] ? fy[1] : fy[2]);
+  int32_t maxy = fy[0] > fy[1] ? (fy[0] > fy[2] ? fy[0] : fy[2])
+                               : (fy[1] > fy[2] ? fy[1] : fy[2]);
+  s->bbox[0] = minx >> 8;
+  s->bbox[1] = miny >> 8;
+  s->bbox[2] = (maxx - 1) >> 8;
+  s->bbox[3] = (maxy - 1) >> 8;
+  s->frontfacing = (uint32_t)frontfacing;
+  if (s->bbox[0] < 0) s->bbox[0] = 0;
+  if (s->bbox[1] < 0) s->bbox[1] = 0;
+  if (s->bbox[2] >= (int)LGPU_FB_W) s->bbox[2] = LGPU_FB_W - 1;
+  if (s->bbox[3] >= (int)LGPU_FB_H) s->bbox[3] = LGPU_FB_H - 1;
+
+  struct lgpu_tile_entry *tiles =
+      (struct lgpu_tile_entry *)GPU(q->arena_off + LGPU_ARENA_TILES_OFF);
+  uint32_t n = 0;
+  for (uint32_t ty = (uint32_t)s->bbox[1] / LGPU_TILE;
+       ty <= (uint32_t)s->bbox[3] / LGPU_TILE; ty++)
+    for (uint32_t tx = (uint32_t)s->bbox[0] / LGPU_TILE;
+         tx <= (uint32_t)s->bbox[2] / LGPU_TILE; tx++) {
+      // Cost: 4x4 stamps of the tile inside the bbox (BIN estimate).
+      int x0 = tx * LGPU_TILE, y0 = ty * LGPU_TILE;
+      int x1 = x0 + LGPU_TILE - 1, y1 = y0 + LGPU_TILE - 1;
+      int ix0 = x0 > s->bbox[0] ? x0 : s->bbox[0];
+      int iy0 = y0 > s->bbox[1] ? y0 : s->bbox[1];
+      int ix1 = x1 < s->bbox[2] ? x1 : s->bbox[2];
+      int iy1 = y1 < s->bbox[3] ? y1 : s->bbox[3];
+      uint32_t cost = (uint32_t)(((ix1 - ix0) / 4 + 1) * ((iy1 - iy0) / 4 + 1));
+      tiles[n].tx = (uint16_t)tx;
+      tiles[n].ty = (uint16_t)ty;
+      tiles[n].cost = cost;
+      tiles[n].reserved = 0;
+      n++;
+    }
+  s->n_tiles = n;
+  __sync_synchronize();
+  STAT(LGPU_STAT_ITEMS)++;
+  STAT(LGPU_STAT_TILES) = n;
+  return 0;
+}
+
+int main(int argc, char **argv) {
+  if (argc != 3) {
+    fprintf(stderr, "usage: lgpu_geom <gpu_space> <regfile>\n");
+    return 2;
+  }
+  gpu_sp = map_file(argv[1], LGPU_GPU_SPACE_SIZE);
+  regs = (volatile uint32_t *)map_file(argv[2], LGPU_REGFILE_SIZE);
+  stats = (struct lgpu_stats *)GPU(LGPU_GPU_OFF_STATS + 128 * LGPU_BLK_GEOM);
+
+  struct lgpu_ring_hdr *ring = (struct lgpu_ring_hdr *)GPU(LGPU_GPU_OFF_Q_GEOM);
+  struct lgpu_geom_req *slots =
+      (struct lgpu_geom_req *)(GPU(LGPU_GPU_OFF_Q_GEOM) + sizeof(*ring));
+
+  DBST(LGPU_BLK_GEOM) = 1;
+  fprintf(stderr, "lgpu_geom: ready\n");
+  for (;;) {
+    uint32_t tail = ring->tail;
+    if (tail == ring->head) { usleep(100); continue; }
+    struct lgpu_geom_req q = slots[tail % ring->n_entries];
+    __sync_synchronize();
+    ring->tail = tail + 1;
+    if (q.type != LGPU_GEOM_DRAW || do_draw(&q) != 0) {
+      fprintf(stderr, "lgpu_geom: HARD ERROR on draw seq %u\n", q.seq);
+      STAT(LGPU_STAT_ERR)++;
+      DBST(LGPU_BLK_GEOM) = 0xDEAD;
+      return 1;
+    }
+    STAT(LGPU_STAT_REQ)++;
+    DBST(LGPU_BLK_GEOM) = q.seq;
+  }
+  return 0;
+}
