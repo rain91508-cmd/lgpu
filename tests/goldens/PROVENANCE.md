@@ -11,6 +11,7 @@ references for the Stage 1 exit check (pixel-exact vs the FL model).
 | `triangle.png` | `tests/workloads/triangle.c` (offscreen Vulkan triangle, `run_demo.sh`) | 800×600 | `c04b34ff919861e468cd9fe3f76f9df9` |
 | `mandelbulb_4k.png` | `tests/workloads/fractal/` (raymarched power-8 Mandelbulb, `run_fractal.sh`) | 3840×2160 | `87fb67562b16502f320bc8410d08adca` |
 | `texquad.png` | `tests/workloads/texquad.c` (offscreen Vulkan textured quad, 256x256 pattern texture, NEAREST left half / LINEAR right half) | 800x600 | `0904bd97202d8cf4efd65d78a6eb52ac` |
+| `rtquery.png` | `tests/workloads/rtquery.c` (offscreen Vulkan ray query: 2 BLAS / 4-instance TLAS, FS primary + shadow queries) | 800x600 | `dd9cc4b60f89f4252fea3680d620ca70` |
 | `fractal.png` | `demo-fractal/scene` (raymarched power-8 Mandelbulb, lavapipe-demo) | 800x600 | `4ba353e090034ecea91fe9e5d6c15a22` |
 
 The copies in this directory were uploaded from the original render
@@ -46,3 +47,15 @@ delta histogram analysis. SFU-class divergence (fpow/fsin/fcos via
 the SFU pipeline vs native) is sanctioned by the S5 plan; the S5 sim
 render is deterministic and lands at 99.68% pixel-exact (max
 per-channel delta 81, 84% of mismatches at delta 1).
+
+`rtquery.png` was rendered 2026-11-29 on whss5 by the pinned
+lavapipe-demo build (the reference build above). It is the golden
+for the RT block of the block-validation phase: a fragment-shader
+ray query traverses a Lavapipe-built BVH (2 BLAS, 4 TLAS instances)
+for a primary closest-hit query and a shadow any-hit query per
+pixel. Two consecutive runs are byte-identical (md5 above);
+10,925 distinct colors. Selection rationale, build recipe, and
+the block mapping are in `docs/RT_Demo_Selection.md`. The compiled
+shader binaries (`rtquery_vert.spv`, `rtquery_frag.spv`) are
+committed with the workload so the golden is reproducible
+bit-for-bit.
