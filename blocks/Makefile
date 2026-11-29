@@ -8,7 +8,9 @@ CFLAGS := -O2 -Wall -Wextra -Icommon -ffp-contract=off
 
 BINS := bin/lgpu_dma bin/lgpu_submit bin/lgpu_submit_draw \
         bin/lgpu_fe bin/lgpu_comp bin/lgpu_mem bin/lgpu_wsi \
-        bin/lgpu_geom bin/lgpu_rast bin/lgpu_sh bin/lgpu_be
+        bin/lgpu_geom bin/lgpu_rast bin/lgpu_sh bin/lgpu_be \
+        bin/lgpu_submit2 bin/lgpu_fe2 bin/lgpu_comp2 bin/lgpu_mem2 \
+        bin/lgpu_geom2 bin/lgpu_rast2 bin/lgpu_be2 bin/lgpu_tex bin/lgpu_tex_refd
 
 all: $(BINS) firmware/firmware.elf
 
@@ -48,13 +50,49 @@ bin/lgpu_rast: rast/lgpu_rast.c common/lgpu_block.h common/lgpu_m1.h
 	@mkdir -p bin
 	$(CC) $(CFLAGS) $< -o $@
 
-bin/lgpu_sh: sh/lgpu_sh.c sh/lp_lgpu_interp.c sh/lp_lgpu_interp.h sh/lgpu_enc.h common/lgpu_block.h common/lgpu_m1.h
+bin/lgpu_sh: sh/lgpu_sh.c sh/lp_lgpu_interp.c sh/lp_lgpu_interp.h sh/lgpu_enc.h common/lgpu_block.h common/lgpu_m1.h common/lgpu_m2.h
 	@mkdir -p bin
 	$(CC) $(CFLAGS) -Ish sh/lgpu_sh.c sh/lp_lgpu_interp.c -o $@ -lm
 
 bin/lgpu_be: be/lgpu_be.c common/lgpu_block.h common/lgpu_m1.h
 	@mkdir -p bin
 	$(CC) $(CFLAGS) $< -o $@
+
+bin/lgpu_submit2: submission/lgpu_submit2.c common/lgpu_block.h common/lgpu_m2.h
+	@mkdir -p bin
+	$(CC) $(CFLAGS) $< -o $@ -lpthread
+
+bin/lgpu_fe2: host/lgpu_fe2.c common/lgpu_block.h common/lgpu_m2.h
+	@mkdir -p bin
+	$(CC) $(CFLAGS) $< -o $@
+
+bin/lgpu_comp2: host/lgpu_comp2.c common/lgpu_block.h common/lgpu_m2.h
+	@mkdir -p bin
+	$(CC) $(CFLAGS) $< -o $@
+
+bin/lgpu_mem2: host/lgpu_mem2.c common/lgpu_block.h common/lgpu_m2.h
+	@mkdir -p bin
+	$(CC) $(CFLAGS) $< -o $@
+
+bin/lgpu_geom2: geom/lgpu_geom2.c common/lgpu_block.h common/lgpu_m2.h
+	@mkdir -p bin
+	$(CC) $(CFLAGS) $< -o $@ -lm
+
+bin/lgpu_rast2: rast/lgpu_rast2.c common/lgpu_block.h common/lgpu_m2.h
+	@mkdir -p bin
+	$(CC) $(CFLAGS) $< -o $@
+
+bin/lgpu_be2: be/lgpu_be2.c common/lgpu_block.h common/lgpu_m2.h
+	@mkdir -p bin
+	$(CC) $(CFLAGS) $< -o $@
+
+bin/lgpu_tex: tex/lgpu_tex.c tex/lp_lgpu_tex.c tex/build_tex.py common/lgpu_m2.h
+	@mkdir -p bin
+	tex/build_tex.sh
+
+bin/lgpu_tex_refd: checker/tex_refd.c tex/lp_lgpu_tex.c checker/build_refd.py common/lgpu_m2.h
+	@mkdir -p bin
+	checker/build_refd.sh
 
 firmware/firmware.elf:
 	$(MAKE) -C firmware

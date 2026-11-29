@@ -1,0 +1,237 @@
+// lgpu_be2.c — Back-End block (ZS.ROP.WB), M2 form.
+//
+// Consumes lgpu_be2_req from Q2_BE:
+//   CLEAR2 — fill the framebuffer with the clear color and, when
+//            the pass has a depth attachment (depth_mode enable),
+//            the depth image with the clear depth.
+//   FRAG2  — one 4x4 stamp of fragment results from SH. ZS runs
+//            here, in the resident tile: when the fragment's
+//            depth_mode enables depth, each covered lane's depth
+//            is tested against the tile's depth buffer (pipe
+//            compare funcs) and written back on pass when the
+//            mode's write bit is set; passing lanes' colors are
+//            packed R8G8B8A8_UNORM (M1's pack) into the color
+//            tile. This is F3's exercised function list: depth
+//            test + depth write in the tile, depth flush at WB.
+//   FLUSH  — the firmware's D2 completion token for a tile (its
+//            fragments are all ahead of this record in the ring):
+//            flush the resident tile if it is this one, and count
+//            the tile complete (the firmware drains on the count).
+// A tile switch on FRAG2 also flushes the outgoing tile (color
+// and, if loaded, depth). Tile geometry derives from tile_id
+// (tx = id % LGPU_TILES_X, ty = id / LGPU_TILES_X), as at M1.
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/mman.h>
+
+#include "../common/lgpu_m2.h"
+
+static uint8_t *gpu_sp;
+static volatile uint32_t *regs;
+static struct lgpu_stats *stats;
+
+static uint8_t *map_file(const char *path, size_t size) {
+  int fd = open(path, O_RDWR);
+  if (fd < 0) { perror(path); exit(1); }
+  void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (p == MAP_FAILED) { perror("mmap"); exit(1); }
+  close(fd);
+  return (uint8_t *)p;
+}
+
+#define GPU(off) (gpu_sp + (off))
+#define STAT(i) (stats->c[i])
+#define DBST(b) (regs[(LGPU_REG_BLOCK_DB + 8 * (b) + 4) / 4])
+
+static uint8_t pack_unorm(float f) {
+  if (!(f > 0.0f)) return 0;
+  if (f >= 1.0f) return 255;
+  return (uint8_t)(f * 255.0f + 0.5f);
+}
+
+static int resident_tile = -1;
+static int resident_depth = 0;  // depth tile holds this tile's depth
+
+static void tile_load(uint32_t tile_id, int with_depth) {
+  const uint32_t tx = tile_id % LGPU_TILES_X, ty = tile_id / LGPU_TILES_X;
+  uint8_t *fb = GPU(LGPU_GPU_OFF_FB);
+  uint8_t *tc = GPU(LGPU_GPU_OFF_TILEC);
+  for (uint32_t y = 0; y < LGPU_TILE; y++) {
+    uint32_t gy = ty * LGPU_TILE + y;
+    if (gy >= LGPU_FB_H) break;
+    memcpy(tc + y * LGPU_TILE * 4,
+           fb + ((size_t)gy * LGPU_FB_W + (size_t)tx * LGPU_TILE) * 4,
+           LGPU_TILE * 4);
+  }
+  if (with_depth) {
+    float *di = (float *)GPU(LGPU_GPU_OFF_DEPTHIMG);
+    float *td = (float *)GPU(LGPU_GPU_OFF_TILED);
+    const uint32_t w = (tx + 1) * LGPU_TILE <= LGPU_FB_W
+                           ? LGPU_TILE : LGPU_FB_W - tx * LGPU_TILE;
+    for (uint32_t y = 0; y < LGPU_TILE; y++) {
+      uint32_t gy = ty * LGPU_TILE + y;
+      if (gy >= LGPU_FB_H) break;
+      memcpy(td + y * LGPU_TILE,
+             di + (size_t)gy * LGPU_FB_W + (size_t)tx * LGPU_TILE,
+             w * 4);
+    }
+  }
+  resident_tile = (int)tile_id;
+  resident_depth = with_depth;
+}
+
+static void tile_flush(void) {
+  if (resident_tile < 0) return;
+  const uint32_t tx = (uint32_t)resident_tile % LGPU_TILES_X;
+  const uint32_t ty = (uint32_t)resident_tile / LGPU_TILES_X;
+  uint8_t *fb = GPU(LGPU_GPU_OFF_FB);
+  uint8_t *tc = GPU(LGPU_GPU_OFF_TILEC);
+  const uint32_t w = (tx + 1) * LGPU_TILE <= LGPU_FB_W
+                         ? LGPU_TILE : LGPU_FB_W - tx * LGPU_TILE;
+  for (uint32_t y = 0; y < LGPU_TILE; y++) {
+    uint32_t gy = ty * LGPU_TILE + y;
+    if (gy >= LGPU_FB_H) break;
+    memcpy(fb + ((size_t)gy * LGPU_FB_W + (size_t)tx * LGPU_TILE) * 4,
+           tc + y * LGPU_TILE * 4, w * 4);
+  }
+  if (resident_depth) {
+    float *di = (float *)GPU(LGPU_GPU_OFF_DEPTHIMG);
+    float *td = (float *)GPU(LGPU_GPU_OFF_TILED);
+    for (uint32_t y = 0; y < LGPU_TILE; y++) {
+      uint32_t gy = ty * LGPU_TILE + y;
+      if (gy >= LGPU_FB_H) break;
+      memcpy(di + (size_t)gy * LGPU_FB_W + (size_t)tx * LGPU_TILE,
+             td + y * LGPU_TILE, w * 4);
+    }
+  }
+  resident_tile = -1;
+  resident_depth = 0;
+}
+
+static void do_clear(const struct lgpu_be2_req *r) {
+  uint8_t px[4];
+  for (int c = 0; c < 4; c++) {
+    float f;
+    memcpy(&f, &r->colors[0][c], 4);
+    px[c] = pack_unorm(f);
+  }
+  uint32_t *fb = (uint32_t *)GPU(LGPU_GPU_OFF_FB);
+  uint32_t word;
+  memcpy(&word, px, 4);
+  for (size_t i = 0; i < (size_t)LGPU_FB_W * LGPU_FB_H; i++) fb[i] = word;
+  if (LGPU_DEPTH_ON(r->depth_mode)) {
+    float *di = (float *)GPU(LGPU_GPU_OFF_DEPTHIMG);
+    const float dc = r->depth[0];
+    for (size_t i = 0; i < (size_t)LGPU_FB_W * LGPU_FB_H; i++) di[i] = dc;
+  }
+  resident_tile = -1;
+  resident_depth = 0;
+  STAT(LGPU_STAT_REQ)++;
+}
+
+static int depth_pass(uint32_t func, float z, float stored) {
+  switch (func) {
+    case 0: return 0;                    // PIPE_FUNC_NEVER
+    case 1: return z < stored;           // LESS
+    case 2: return z == stored;          // EQUAL
+    case 3: return z <= stored;          // LEQUAL
+    case 4: return z > stored;           // GREATER
+    case 5: return z != stored;          // NOTEQUAL
+    case 6: return z >= stored;          // GEQUAL
+    case 7: return 1;                    // ALWAYS
+    default: return 0;
+  }
+}
+
+static void do_frag(const struct lgpu_be2_req *r) {
+  const int depth_on = LGPU_DEPTH_ON(r->depth_mode) != 0;
+  if (resident_tile != (int)r->tile_id) {
+    tile_flush();
+    tile_load(r->tile_id, depth_on);
+  } else if (depth_on && !resident_depth) {
+    // Same tile, first depth-carrying fragment: pull depth in.
+    tile_flush();
+    tile_load(r->tile_id, 1);
+  }
+  const uint32_t tx = r->tile_id % LGPU_TILES_X;
+  const uint32_t ty = r->tile_id / LGPU_TILES_X;
+  uint8_t *tc = GPU(LGPU_GPU_OFF_TILEC);
+  float *td = (float *)GPU(LGPU_GPU_OFF_TILED);
+  const uint32_t func = LGPU_DEPTH_FUNC(r->depth_mode);
+  const int dwrite = LGPU_DEPTH_WRITE(r->depth_mode) != 0;
+  uint32_t committed = 0;
+  for (unsigned l = 0; l < 16; l++) {
+    if (!(r->mask & (1u << l))) continue;
+    const unsigned dx = (l & 1) + ((l & 4) >> 1);
+    const unsigned dy = ((l & 2) >> 1) + ((l & 8) >> 2);
+    const uint32_t lx = r->stamp_x - tx * LGPU_TILE + dx;
+    const uint32_t ly = r->stamp_y - ty * LGPU_TILE + dy;
+    if (depth_on) {
+      STAT(8)++;  // ZS depth-tested lanes
+      float *dp = &td[ly * LGPU_TILE + lx];
+      if (!depth_pass(func, r->depth[l], *dp)) continue;
+      if (dwrite) *dp = r->depth[l];
+      STAT(9)++;  // ZS depth-passed lanes
+    }
+    uint8_t *dst = tc + ((size_t)ly * LGPU_TILE + lx) * 4;
+    for (int c = 0; c < 4; c++) {
+      float f;
+      memcpy(&f, &r->colors[l][c], 4);
+      dst[c] = pack_unorm(f);
+    }
+    committed++;
+  }
+  STAT(LGPU_STAT_STAMPS) += committed;
+  STAT(LGPU_STAT_ITEMS)++;
+}
+
+static void do_flush(const struct lgpu_be2_req *r) {
+  if (resident_tile == (int)r->tile_id) tile_flush();
+  STAT(LGPU_STAT_TILES)++;
+  STAT(LGPU_STAT_REQ)++;
+}
+
+int main(int argc, char **argv) {
+  if (argc != 3) {
+    fprintf(stderr, "usage: lgpu_be2 <gpu_space> <regfile>\n");
+    return 2;
+  }
+  gpu_sp = map_file(argv[1], LGPU_GPU_SPACE_SIZE);
+  regs = (volatile uint32_t *)map_file(argv[2], LGPU_REGFILE_SIZE);
+  stats = (struct lgpu_stats *)GPU(LGPU_GPU_OFF_STATS +
+                                   128 * LGPU_BLK_BE);
+  struct lgpu_ring_hdr *ring =
+      (struct lgpu_ring_hdr *)GPU(LGPU_GPU_OFF_Q2_BE);
+  struct lgpu_be2_req *slots =
+      (struct lgpu_be2_req *)(GPU(LGPU_GPU_OFF_Q2_BE) + sizeof(*ring));
+
+  DBST(LGPU_BLK_BE) = 1;
+  fprintf(stderr, "lgpu_be2: ready\n");
+  for (;;) {
+    uint32_t tail = ring->tail;
+    if (tail == ring->head) { usleep(100); continue; }
+    struct lgpu_be2_req r = slots[tail % ring->n_entries];
+    __sync_synchronize();
+    ring->tail = tail + 1;
+    if (r.type == LGPU_BE2_CLEAR) {
+      do_clear(&r);
+      DBST(LGPU_BLK_BE) = 55;  // CLEAR dispatch seq (firmware-side)
+    } else if (r.type == LGPU_BE2_FRAG) {
+      do_frag(&r);
+    } else if (r.type == LGPU_BE2_FLUSH) {
+      do_flush(&r);
+    } else {
+      fprintf(stderr, "lgpu_be2: HARD ERROR: unknown req type %u\n",
+              r.type);
+      STAT(LGPU_STAT_ERR)++;
+      DBST(LGPU_BLK_BE) = 0xDEAD;
+      return 1;
+    }
+  }
+  return 0;
+}

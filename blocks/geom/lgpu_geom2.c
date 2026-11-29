@@ -1,0 +1,526 @@
+// lgpu_geom2.c — Geometry Front-End block (VF.TG.PA.SETUP), M2 form.
+//
+// Consumes lgpu_geom2_req (one draw; the firmware parses the
+// packet stream and dispatches per draw, as at M1) from Q2_GEOM.
+// The draw's prims are appended to the v2 prim arena at the arena
+// header's n_prims; the firmware's D2 queue is built over the
+// arena afterwards. Per draw:
+//   VF    — deinterleave the whole vertex buffer into S9 records
+//           using the request's element list (missing components
+//           filled (0,0,0,1) — the sim VS shim's marshaling).
+//   VS    — every buffer vertex shaded once via the SH block
+//           (stage VS over Q2_SH, 32-lane warps), outputs kept in
+//           the arena scratch for assembly.
+//   PA    — indexed / non-indexed assembly; general frustum
+//           clipping implementing draw's clip stage
+//           (draw_pipe_clip.c) operation for operation: the same
+//           plane set (clip_halfz plane 4 = (0,0,1,0)), the same
+//           signed-distance form and t selection, attributes
+//           interpolated in clip space, window coordinates of
+//           clipped vertices recomputed in draw's mul form (the
+//           unclipped vertices keep the fmaf form of the VS
+//           epilogue), and emit_poly's fan order (i-1, i, 0).
+//   SETUP — fixed-point snap, half-edge planes, and interp
+//           coefficients in the exact float sequence of the setup
+//           JIT's calc_coef4 (as M1), generalized to the bundle's
+//           FS interp channel count: setup channels 0..3 are the
+//           position slot, channels 4.. are the FS interp channels
+//           in attr order (attr = input_slot*4 + component,
+//           E-S2-1), sourced from VS out slot 1+input_slot and
+//           premultiplied by 1/w (all-perspective, as M1). The
+//           setup record also carries the draw's scissor and depth
+//           mode (from the draw-state record) for RAST/BE.
+//   BIN   — bbox + touched-tile list with stamp-count cost, in
+//           the prim slot (as M1).
+// TG is not exercised (no tessellation in the workloads).
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <math.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/mman.h>
+
+#include "../common/lgpu_m2.h"
+
+static uint8_t *gpu_sp;
+static volatile uint32_t *regs;
+static struct lgpu_stats *stats;
+
+static uint8_t *map_file(const char *path, size_t size) {
+  int fd = open(path, O_RDWR);
+  if (fd < 0) { perror(path); exit(1); }
+  void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (p == MAP_FAILED) { perror("mmap"); exit(1); }
+  close(fd);
+  return (uint8_t *)p;
+}
+
+#define GPU(off) (gpu_sp + (off))
+#define STAT(i) (stats->c[i])
+#define DB(b) (regs[(LGPU_REG_BLOCK_DB + 8 * (b)) / 4])
+#define DBST(b) (regs[(LGPU_REG_BLOCK_DB + 8 * (b) + 4) / 4])
+
+// VS scratch lives in the arena2 tail past the prim slots:
+// HDR_SIZE + MAX_PRIMS * PRIM_SIZE = 0x3C1000; two 64 KiB record
+// areas (2048 verts x 32 B) end at 0x3E1000, inside the 4 MiB arena.
+#define VSIN2_OFF  (LGPU_GPU_OFF_ARENA2 + 0x3C1000ull)
+#define VSOUT2_OFF (LGPU_GPU_OFF_ARENA2 + 0x3D1000ull)
+#define VS_MAX_VERTS 2048  // scratch capacity (64 KiB / 32 B records)
+
+static struct lgpu_ring_hdr *sh2_ring;
+static struct lgpu_sh2_req *sh2_slots;
+static uint32_t geom_seq = 100;
+
+static uint32_t clipmask(const float pos[4]) {
+  unsigned mask = 0;
+  const float x = pos[0], y = pos[1], z = pos[2], w = pos[3];
+  if (!(x <= w)) mask |= 1u << 0;
+  if (!(0.0f <= x + w)) mask |= 1u << 1;
+  if (!(y <= w)) mask |= 1u << 2;
+  if (!(0.0f <= y + w)) mask |= 1u << 3;
+  if (!(0.0f <= z)) mask |= 1u << 4;      // clip_halfz (Vulkan)
+  if (!(z <= w)) mask |= 1u << 5;
+  return mask;
+}
+
+// ------------------------------------------------------------ clipping
+// One vertex in the clip stage: clip-space position, window
+// position (valid for unclipped vertices), and the varying slot
+// (VS out slot 1) in clip space.
+struct cvert {
+  float clip[4];
+  float scr[4];
+  float vary[4];
+};
+
+static const float clip_planes[6][4] = {
+  {-1, 0, 0, 1}, {1, 0, 0, 1}, {0, -1, 0, 1},
+  {0, 1, 0, 1},  {0, 0, 1, 0}, {0, 0, -1, 1},  // plane 4: clip_halfz
+};
+
+static float dot4(const float *a, const float *b) {
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+}
+
+// draw_pipe_clip.c interp(): dst = out + t * (in - out) per
+// component (LINTERP), applied to the clip position and to the
+// perspective varying slot. (Noperspective attribs would take
+// interp's t_nopersp path; neither gated workload has any.)
+static void clip_interp(struct cvert *dst, float t,
+                        const struct cvert *in,
+                        const struct cvert *out) {
+  for (int c = 0; c < 4; c++)
+    dst->clip[c] = out->clip[c] + t * (in->clip[c] - out->clip[c]);
+  for (int c = 0; c < 4; c++)
+    dst->vary[c] = out->vary[c] + t * (in->vary[c] - out->vary[c]);
+}
+
+// draw's viewport recompute for created vertices, in its mul form
+// (pos * oow * scale + trans — NOT the fmaf form the VS epilogue
+// used for the original vertices).
+static void clip_viewport(struct cvert *v, const float vp_scale[3],
+                          const float vp_translate[3]) {
+  const float oow = 1.0f / v->clip[3];
+  v->scr[0] = v->clip[0] * oow * vp_scale[0] + vp_translate[0];
+  v->scr[1] = v->clip[1] * oow * vp_scale[1] + vp_translate[1];
+  v->scr[2] = v->clip[2] * oow * vp_scale[2] + vp_translate[2];
+  v->scr[3] = oow;
+}
+
+// do_clip_tri transcribed: planes in ffs order of the primitive
+// mask; per plane, the walk starts at vertex 0 and emits the
+// previous vertex when it is inside, then the crossing vertex when
+// the sign changes, with draw's exact t selection. Returns the
+// output vertex count (0 = culled / discarded).
+static int clip_tri(struct cvert *out, const struct cvert in[3],
+                    uint32_t prim_mask, const float vp_scale[3],
+                    const float vp_translate[3]) {
+  static struct cvert lists[2][13];
+  memcpy(lists[0], in, 3 * sizeof(struct cvert));
+  int cur = 0, n = 3;
+  uint32_t mask = prim_mask;
+  while (mask && n >= 3) {
+    const int plane_idx = __builtin_ffs((int)mask) - 1;
+    mask &= ~(1u << plane_idx);
+    const float *plane = clip_planes[plane_idx];
+    struct cvert *inlist = lists[cur];
+    struct cvert *outlist = lists[cur ^ 1];
+    inlist[n] = inlist[0];  // prevent rotation of vertices
+    float dp_prev = dot4(inlist[0].clip, plane);
+    if (!isfinite(dp_prev)) return 0;  // draw discards on inf/nan
+    const struct cvert *vert_prev = &inlist[0];
+    int outcount = 0;
+    for (int i = 1; i <= n; i++) {
+      const struct cvert *vert = &inlist[i];
+      const float dp = dot4(vert->clip, plane);
+      if (!isfinite(dp)) return 0;
+      int different_sign;
+      if (dp_prev >= 0.0f) {
+        outlist[outcount++] = *vert_prev;
+        different_sign = dp < 0.0f;
+      } else {
+        different_sign = !(dp < 0.0f);
+      }
+      if (different_sign) {
+        struct cvert *nv = &outlist[outcount++];
+        const float denom = dp - dp_prev;
+        if (dp < 0.0f) {           // going out of bounds
+          if (-dp < dp_prev) {
+            const float t = dp / denom;
+            clip_interp(nv, t, vert_prev, vert);
+          } else {
+            const float t = -dp_prev / denom;
+            clip_interp(nv, t, vert, vert_prev);
+          }
+        } else {                   // coming back in
+          if (-dp_prev < dp) {
+            const float t = -dp_prev / denom;
+            clip_interp(nv, t, vert, vert_prev);
+          } else {
+            const float t = dp / denom;
+            clip_interp(nv, t, vert_prev, vert);
+          }
+        }
+        clip_viewport(nv, vp_scale, vp_translate);
+      }
+      vert_prev = vert;
+      dp_prev = dp;
+    }
+    n = outcount;
+    cur ^= 1;
+  }
+  if (n < 3) return 0;
+  memcpy(out, lists[cur], (size_t)n * sizeof(struct cvert));
+  return n;
+}
+
+// ------------------------------------------------------------ setup
+// SETUP + BIN for one output triangle into its prim slot.
+static void setup_tri(uint32_t prim_id, const struct cvert v_in[3],
+                      const struct lgpu_geom2_req *q,
+                      const struct lgpu_draw_state *ds,
+                      int n_channels) {
+  float scr[3][4], vary[3][4];
+  for (int i = 0; i < 3; i++) {
+    memcpy(scr[i], v_in[i].scr, sizeof(scr[i]));
+    memcpy(vary[i], v_in[i].vary, sizeof(vary[i]));
+  }
+  uint64_t slot_off = q->arena_off + LGPU_ARENA2_HDR_SIZE +
+                      (uint64_t)prim_id * LGPU_ARENA2_PRIM_SIZE;
+  struct lgpu_setup_rec2 *s = (struct lgpu_setup_rec2 *)GPU(slot_off);
+  memset(s, 0, sizeof(*s));
+  s->draw_state_off = q->draw_state_off;
+  s->depth_mode = ds->depth_mode;
+  memcpy(s->scissor, ds->scissor, sizeof(s->scissor));
+
+  // The float interpolation coefficients are computed in the
+  // ORIGINAL vertex order, anchored at v0, exactly as llvmpipe's
+  // JIT setup (lp_state_setup.c calc_coef4) receives them:
+  // lp_setup_tri.c does not reorder vertices for winding (its only
+  // reorder is the DEBUG_ACCURATE_A0 rotation, off by default).
+  // Reordering here (an earlier form of this code swapped v0/v1
+  // for negative area) changes the a0 anchor and with it the
+  // rounding walk of every interpolated value -- invisible on
+  // smooth color ramps, but it flips NEAREST texel selection at
+  // texel-boundary pixels against the golden path (M2 finding
+  // F-CLIP-COEF). The fixed-point edge planes below still use a
+  // locally swapped copy so the rasterizer's coverage convention
+  // (all plane values > 0 inside) is unchanged.
+  int frontfacing = 1;
+  float area2;
+  {
+    const float adx01 = scr[0][0] - scr[1][0], ady01 = scr[0][1] - scr[1][1];
+    const float adx20 = scr[2][0] - scr[0][0], ady20 = scr[2][1] - scr[0][1];
+    area2 = adx01 * ady20 - ady01 * adx20;
+    if (area2 == 0.0f) { s->n_tiles = 0; return; }
+    if (area2 < 0.0f) frontfacing = 0;
+  }
+
+  // Fixed-point edge planes + bbox from a locally swapped copy
+  // (negative area -> swap v0/v1) so coverage is uniform.
+  float fscr[3][2];
+  for (int i = 0; i < 3; i++) {
+    fscr[i][0] = scr[i][0];
+    fscr[i][1] = scr[i][1];
+  }
+  if (area2 < 0.0f) {
+    float t0 = fscr[0][0], t1 = fscr[0][1];
+    fscr[0][0] = fscr[1][0]; fscr[0][1] = fscr[1][1];
+    fscr[1][0] = t0; fscr[1][1] = t1;
+  }
+  int32_t fx[3], fy[3];
+  for (int i = 0; i < 3; i++) {
+    fx[i] = (int32_t)lrintf(256.0f * (fscr[i][0] - 0.5f));
+    fy[i] = (int32_t)lrintf(256.0f * (fscr[i][1] - 0.5f));
+  }
+  const int32_t dx01 = fx[0] - fx[1], dy01 = fy[0] - fy[1];
+  const int32_t dx20 = fx[2] - fx[0], dy20 = fy[2] - fy[0];
+  const int32_t p_dcdx[3] = {dy01, fy[1] - fy[2], dy20};
+  const int32_t p_dcdy[3] = {dx01, fx[1] - fx[2], dx20};
+  for (int i = 0; i < 3; i++) {
+    int64_t c = (int64_t)p_dcdx[i] * fx[i] - (int64_t)p_dcdy[i] * fy[i];
+    if (p_dcdx[i] < 0) c++;
+    else if (p_dcdx[i] == 0 && p_dcdy[i] > 0) c++;
+    int32_t eo = 0;
+    if (p_dcdx[i] < 0) eo -= p_dcdx[i];
+    if (p_dcdy[i] > 0) eo += p_dcdy[i];
+    s->plane[i].c = c;
+    s->plane[i].dcdx = p_dcdx[i];
+    s->plane[i].dcdy = p_dcdy[i];
+    s->plane[i].eo = eo;
+  }
+
+  // attr channels: 0..3 position slot; 4..4+N-1 the FS interp
+  // channels (attr order), sourced from the varying slot.
+  float attr[3][8];
+  for (int i = 0; i < 3; i++) {
+    for (int ch = 0; ch < 4; ch++) attr[i][ch] = scr[i][ch];
+    for (int ch = 0; ch < n_channels; ch++) {
+      const int slot = ch / 4, comp = ch % 4;
+      attr[i][4 + ch] = (slot == 0) ? vary[i][comp] : 0.0f;
+    }
+  }
+  for (int i = 0; i < 3; i++)
+    for (int ch = 4; ch < 4 + n_channels; ch++)
+      attr[i][ch] = attr[i][ch] * scr[i][3];
+
+  const float dx01f = scr[0][0] - scr[1][0], dy01f = scr[0][1] - scr[1][1];
+  const float dx20f = scr[2][0] - scr[0][0], dy20f = scr[2][1] - scr[0][1];
+  const float ooa = 1.0f / (dx01f * dy20f - dy01f * dx20f);
+  const float dx01_ooa = dx01f * ooa, dy01_ooa = dy01f * ooa;
+  const float dx20_ooa = dx20f * ooa, dy20_ooa = dy20f * ooa;
+  const float x0c = scr[0][0] - 0.5f, y0c = scr[0][1] - 0.5f;
+  for (int ch = 0; ch < 4 + n_channels; ch++) {
+    const float da01 = attr[0][ch] - attr[1][ch];
+    const float da20 = attr[2][ch] - attr[0][ch];
+    const float dadx = da01 * dy20_ooa - da20 * dy01_ooa;
+    const float dady = da20 * dx01_ooa - da01 * dx20_ooa;
+    s->coef_dadx[ch] = dadx;
+    s->coef_dady[ch] = dady;
+    s->coef_a0[ch] = attr[0][ch] - (dadx * x0c + dady * y0c);
+  }
+
+  int32_t minx = fx[0] < fx[1] ? (fx[0] < fx[2] ? fx[0] : fx[2])
+                               : (fx[1] < fx[2] ? fx[1] : fx[2]);
+  int32_t maxx = fx[0] > fx[1] ? (fx[0] > fx[2] ? fx[0] : fx[2])
+                               : (fx[1] > fx[2] ? fx[1] : fx[2]);
+  int32_t miny = fy[0] < fy[1] ? (fy[0] < fy[2] ? fy[0] : fy[2])
+                               : (fy[1] < fy[2] ? fy[1] : fy[2]);
+  int32_t maxy = fy[0] > fy[1] ? (fy[0] > fy[2] ? fy[0] : fy[2])
+                               : (fy[1] > fy[2] ? fy[1] : fy[2]);
+  s->bbox[0] = minx >> 8;
+  s->bbox[1] = miny >> 8;
+  s->bbox[2] = (maxx - 1) >> 8;
+  s->bbox[3] = (maxy - 1) >> 8;
+  s->frontfacing = (uint32_t)frontfacing;
+  if (s->bbox[0] < 0) s->bbox[0] = 0;
+  if (s->bbox[1] < 0) s->bbox[1] = 0;
+  if (s->bbox[2] >= (int)LGPU_FB_W) s->bbox[2] = LGPU_FB_W - 1;
+  if (s->bbox[3] >= (int)LGPU_FB_H) s->bbox[3] = LGPU_FB_H - 1;
+
+  struct lgpu_tile_entry *tiles =
+      (struct lgpu_tile_entry *)GPU(slot_off + LGPU_ARENA2_TILES_OFF);
+  uint32_t n = 0;
+  for (uint32_t ty = (uint32_t)s->bbox[1] / LGPU_TILE;
+       ty <= (uint32_t)s->bbox[3] / LGPU_TILE; ty++)
+    for (uint32_t tx = (uint32_t)s->bbox[0] / LGPU_TILE;
+         tx <= (uint32_t)s->bbox[2] / LGPU_TILE; tx++) {
+      int x0 = (int)tx * LGPU_TILE, y0 = (int)ty * LGPU_TILE;
+      int x1 = x0 + LGPU_TILE - 1, y1 = y0 + LGPU_TILE - 1;
+      int ix0 = x0 > s->bbox[0] ? x0 : s->bbox[0];
+      int iy0 = y0 > s->bbox[1] ? y0 : s->bbox[1];
+      int ix1 = x1 < s->bbox[2] ? x1 : s->bbox[2];
+      int iy1 = y1 < s->bbox[3] ? y1 : s->bbox[3];
+      tiles[n].tx = (uint16_t)tx;
+      tiles[n].ty = (uint16_t)ty;
+      tiles[n].cost = (uint32_t)(((ix1 - ix0) / 4 + 1) *
+                                 ((iy1 - iy0) / 4 + 1));
+      tiles[n].reserved = 0;
+      n++;
+    }
+  s->n_tiles = n;
+}
+
+// ------------------------------------------------------------ draw
+static int run_vs_warp(const struct lgpu_geom2_req *q, uint32_t voff,
+                       uint32_t count, uint32_t seq) {
+  uint32_t head = sh2_ring->head;
+  struct lgpu_sh2_req *sr = &sh2_slots[head % sh2_ring->n_entries];
+  memset(sr, 0, sizeof(*sr));
+  sr->stage = LGPU_SH_VS;
+  sr->seq = seq;
+  sr->bundle_off = q->bundle_off;
+  sr->in_off = VSIN2_OFF + (uint64_t)voff * 32;
+  sr->out_off = VSOUT2_OFF + (uint64_t)voff * 32;
+  sr->count = count;
+  __sync_synchronize();
+  sh2_ring->head = head + 1;
+  DB(LGPU_BLK_SH) = seq;
+  for (int i = 0; i < 60000 && DBST(LGPU_BLK_SH) != seq; i++) usleep(100);
+  if (DBST(LGPU_BLK_SH) != seq) {
+    fprintf(stderr, "lgpu_geom2: SH VS dispatch timed out / faulted\n");
+    return -1;
+  }
+  return 0;
+}
+
+static int do_draw(const struct lgpu_geom2_req *q) {
+  const struct lgpu_bundle_hdr *b =
+      (const struct lgpu_bundle_hdr *)GPU(q->bundle_off);
+  if (b->magic != LGPU_BUNDLE_MAGIC) return -1;
+  const int n_channels = (int)b->interp_channels;
+  if (n_channels < 0 || n_channels > 4) return -1;
+  if (b->vs_out_slots != 2) {
+    fprintf(stderr, "lgpu_geom2: vs_out_slots %u unsupported (2 expected)\n",
+            b->vs_out_slots);
+    return -1;
+  }
+  if (q->vcount > VS_MAX_VERTS) {
+    fprintf(stderr, "lgpu_geom2: vcount %u over scratch capacity\n",
+            q->vcount);
+    return -1;
+  }
+  const struct lgpu_draw_state *ds =
+      (const struct lgpu_draw_state *)GPU(q->draw_state_off);
+  struct lgpu_arena2_hdr *ah = (struct lgpu_arena2_hdr *)GPU(q->arena_off);
+  if (ah->magic != LGPU_ARENA2_MAGIC) return -1;
+  uint32_t prim_id = ah->n_prims;
+  const uint32_t prim_base = prim_id;
+
+  // ---- VF: the whole vertex buffer -> S9 records.
+  float *rec = (float *)GPU(VSIN2_OFF);
+  const uint8_t *vb = GPU(q->vbuf_off);
+  for (uint32_t i = 0; i < q->vcount; i++) {
+    const uint8_t *v = vb + (size_t)i * q->vstride;
+    float *r = rec + i * 8;
+    for (uint32_t e = 0; e < q->n_elems && e < 2; e++) {
+      const float *src = (const float *)(v + q->elems[e].offset);
+      for (uint32_t c = 0; c < 4; c++)
+        r[e * 4 + c] = c < q->elems[e].ncomp
+            ? src[c] : (c == 3 ? 1.0f : 0.0f);
+    }
+  }
+  __sync_synchronize();
+
+  // ---- VS: shade every buffer vertex once, 32-lane warps.
+  for (uint32_t base = 0; base < q->vcount; base += 32) {
+    const uint32_t chunk = q->vcount - base < 32 ? q->vcount - base : 32;
+    if (run_vs_warp(q, base, chunk, geom_seq++) != 0) return -1;
+  }
+  const float *outs = (const float *)GPU(VSOUT2_OFF);
+  const uint32_t *ib = q->icount
+      ? (const uint32_t *)GPU(q->ibuf_off) : NULL;
+  // Assembly stream length: indexed draws consume icount indices;
+  // non-indexed draws consume (vcount - first_vertex) vertices --
+  // vcount is the buffer-space end (first_vertex + count) so the
+  // VS shades the whole prefix, but assembly must stop at the
+  // draw's own count. (First exposed by the depth workload, the
+  // first non-indexed v2 draw: the tail assembled a garbage
+  // triangle past the buffer end.)
+  const uint32_t stream = q->icount ? q->icount
+                                    : q->vcount - q->first_vertex;
+
+  // ---- PA + SETUP per primitive.
+  for (uint32_t p = 0; p + 2 < stream; p += 3) {
+    struct cvert cv[3];
+    uint32_t prim_mask = 0;
+    uint32_t vmasks[3];
+    for (int i = 0; i < 3; i++) {
+      uint32_t vidx;
+      if (ib) {
+        vidx = q->first_vertex + ib[q->first_index + p + i];
+      } else {
+        vidx = q->first_vertex + p + i;
+      }
+      const float *pos = outs + (size_t)vidx * 8;
+      const float *var = outs + (size_t)vidx * 8 + 4;
+      memcpy(cv[i].clip, pos, 16);
+      memcpy(cv[i].vary, var, 16);
+      vmasks[i] = clipmask(pos);
+      prim_mask |= vmasks[i];
+      const float invw = 1.0f / pos[3];
+      cv[i].scr[0] = fmaf(pos[0] * invw, q->vp_scale[0], q->vp_translate[0]);
+      cv[i].scr[1] = fmaf(pos[1] * invw, q->vp_scale[1], q->vp_translate[1]);
+      cv[i].scr[2] = fmaf(pos[2] * invw, q->vp_scale[2], q->vp_translate[2]);
+      cv[i].scr[3] = invw;
+    }
+    if (prim_id >= LGPU_ARENA2_MAX_PRIMS) return -1;
+    if ((vmasks[0] & vmasks[1] & vmasks[2]) != 0) {
+      // trivially outside one plane: zero-tile prim slot
+      uint64_t slot_off = q->arena_off + LGPU_ARENA2_HDR_SIZE +
+                          (uint64_t)prim_id * LGPU_ARENA2_PRIM_SIZE;
+      struct lgpu_setup_rec2 *s = (struct lgpu_setup_rec2 *)GPU(slot_off);
+      memset(s, 0, sizeof(*s));
+      s->draw_state_off = q->draw_state_off;
+      s->n_tiles = 0;
+      prim_id++;
+      continue;
+    }
+    if (prim_mask == 0) {
+      // Unclipped: the prim reaches SETUP in the original vertex
+      // order, as in the golden path (draw emits unclipped prims
+      // unchanged; only the clipper's emit_poly fans/rotates).
+      // Fanning here would rotate the coefficient anchor to v1
+      // and change every interpolant's rounding walk (F-CLIP-COEF).
+      if (prim_id >= LGPU_ARENA2_MAX_PRIMS) return -1;
+      setup_tri(prim_id, cv, q, ds, n_channels);
+      prim_id++;
+      continue;
+    }
+    struct cvert poly[12];
+    int n = clip_tri(poly, cv, prim_mask, q->vp_scale, q->vp_translate);
+    STAT(9)++;  // clipped prims (audit counter)
+    if (n < 3) continue;  // clipped away entirely: no prim slot
+    for (int f = 2; f < n; f++) {
+      // emit_poly order (provoking vertex last): (i-1, i, 0)
+      struct cvert tri[3] = {poly[f - 1], poly[f], poly[0]};
+      if (prim_id >= LGPU_ARENA2_MAX_PRIMS) return -1;
+      setup_tri(prim_id, tri, q, ds, n_channels);
+      prim_id++;
+    }
+  }
+  ah->n_prims = prim_id;
+  __sync_synchronize();
+  STAT(LGPU_STAT_ITEMS) += prim_id - prim_base;
+  return 0;
+}
+
+int main(int argc, char **argv) {
+  if (argc != 3) {
+    fprintf(stderr, "usage: lgpu_geom2 <gpu_space> <regfile>\n");
+    return 2;
+  }
+  gpu_sp = map_file(argv[1], LGPU_GPU_SPACE_SIZE);
+  regs = (volatile uint32_t *)map_file(argv[2], LGPU_REGFILE_SIZE);
+  stats = (struct lgpu_stats *)GPU(LGPU_GPU_OFF_STATS +
+                                   128 * LGPU_BLK_GEOM);
+  struct lgpu_ring_hdr *ring =
+      (struct lgpu_ring_hdr *)GPU(LGPU_GPU_OFF_Q2_GEOM);
+  struct lgpu_geom2_req *slots =
+      (struct lgpu_geom2_req *)(GPU(LGPU_GPU_OFF_Q2_GEOM) + sizeof(*ring));
+  sh2_ring = (struct lgpu_ring_hdr *)GPU(LGPU_GPU_OFF_Q2_SH);
+  sh2_slots = (struct lgpu_sh2_req *)(GPU(LGPU_GPU_OFF_Q2_SH) +
+                                     sizeof(*sh2_ring));
+
+  DBST(LGPU_BLK_GEOM) = 1;
+  fprintf(stderr, "lgpu_geom2: ready\n");
+  for (;;) {
+    uint32_t tail = ring->tail;
+    if (tail == ring->head) { usleep(100); continue; }
+    struct lgpu_geom2_req q = slots[tail % ring->n_entries];
+    __sync_synchronize();
+    ring->tail = tail + 1;
+    if (q.type != 2 || do_draw(&q) != 0) {
+      fprintf(stderr, "lgpu_geom2: HARD ERROR on draw seq %u\n", q.seq);
+      STAT(LGPU_STAT_ERR)++;
+      DBST(LGPU_BLK_GEOM) = 0xDEAD;
+      return 1;
+    }
+    STAT(LGPU_STAT_REQ)++;
+    DBST(LGPU_BLK_GEOM) = q.seq;
+  }
+  return 0;
+}
