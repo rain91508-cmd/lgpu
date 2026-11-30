@@ -255,6 +255,21 @@ consumes.
     Opaque, so every accepted hit commits in the RTU) --
     candidate (non-committed) intersection flows decline at
     translation, as they have no one-shot send form.
+    Correction (2026-11-30, M5): the TRACE_RAY_FLAG_* values
+    first pinned in isa/lgpu_isa.py assigned
+    SkipClosestHitShader's bit (0x008) to SkipTriangles,
+    shifting CullBackFacing / CullFrontFacing / CullOpaque /
+    CullNoOpaque / SkipTriangles / SkipAABBs one bit each.
+    The pinned values are the SPIR-V RayFlags masks (spirv.h
+    SpvRayFlags*Mask): Opaque 0x001, NoOpaque 0x002,
+    TerminateOnFirstHit 0x004, SkipClosestHitShader 0x008,
+    CullBackFacing 0x010, CullFrontFacing 0x020, CullOpaque
+    0x040, CullNoOpaque 0x080, SkipTriangles 0x100, SkipAABBs
+    0x200. Corrected in isa/lgpu_isa.py, the generated
+    lgpu_enc.h copies, and both traversal copies (block
+    lgpu_trav.c, fork lp_lgpu_trav.c). Only the directed RT
+    checker's cull-flag ray exposed the defect; rtquery's two
+    flag words (0x1, 0x5) were unaffected.
 
   - E-M5-2 (2026-11-29, block-validation M5): FS SSBO bases
     pinned (isa/lgpu_isa.py PARAM_FS_SSBO_BASE_QW). The FS param
