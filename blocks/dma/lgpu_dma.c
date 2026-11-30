@@ -5,7 +5,11 @@
 // space moves inside a job consumed from the DMA job ring in host
 // space, and every job is written to the audit log. Job semantics
 // (plan §5, M0 minimal): COPY, FILL, CT_POST (payload copy + H2G
-// ring post), CT_ACK (G2H tail advance).
+// ring post), CT_ACK (G2H tail advance). M4 completes the job set
+// (the descriptor's full form, plan §5): COPY_PITCH, the
+// buffer<->image form with pitch/layout conversion — rows of
+// row_bytes between regions of differing row pitch, parameters in
+// the job's extended block (lgpu_m4.h).
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +21,7 @@
 #include <sys/stat.h>
 
 #include "../common/lgpu_block.h"
+#include "../common/lgpu_m4.h"
 
 static uint8_t *map_file(const char *path, size_t size, int *fd_out) {
   int fd = open(path, O_RDWR);
@@ -83,6 +88,24 @@ static uint32_t run_job(struct lgpu_dma_job *j) {
       slots[head % LGPU_CT_N] = j->ct_msg;
       __sync_synchronize();
       h->head = head + 1;
+      return LGPU_JOB_DONE;
+    }
+    case LGPU_DMA_COPY_PITCH: {
+      const struct lgpu_dma_pitch *pp =
+          (const struct lgpu_dma_pitch *)&j->ct_msg;
+      if (pp->row_bytes == 0 || pp->rows == 0 ||
+          pp->src_pitch < pp->row_bytes || pp->dst_pitch < pp->row_bytes)
+        return LGPU_JOB_ERROR;
+      const uint64_t s_ext = (uint64_t)(pp->rows - 1) * pp->src_pitch +
+                             pp->row_bytes;
+      const uint64_t d_ext = (uint64_t)(pp->rows - 1) * pp->dst_pitch +
+                             pp->row_bytes;
+      uint8_t *s = space_ptr(j->src_space, j->src_off, s_ext);
+      uint8_t *d = space_ptr(j->dst_space, j->dst_off, d_ext);
+      if (!s || !d) return LGPU_JOB_ERROR;
+      for (uint32_t r = 0; r < pp->rows; r++)
+        memcpy(d + (uint64_t)r * pp->dst_pitch,
+               s + (uint64_t)r * pp->src_pitch, pp->row_bytes);
       return LGPU_JOB_DONE;
     }
     case LGPU_DMA_CT_ACK: {
