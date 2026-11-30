@@ -203,8 +203,11 @@ INSTRUCTION_GROUPS = {
     "sfu": SFU,
 }
 
-# Reserved for the Stage 4 RTU: the `trace` opcode (custom-1 space).
-RESERVED_OPCODES = ["trace"]
+# The Stage 4 RTU's `trace` opcode (custom-1 space) was reserved
+# here through the sim phase; it is pinned at block-validation
+# milestone M5 (see the trace group in the encoding section below
+# and erratum E-M5-1 in docs/Shader_ISA_Bringup_Plan.md).
+RESERVED_OPCODES = []
 
 # ---------------------------------------------------------------------------
 # Xlgpu instruction encodings (spec section 8)
@@ -424,6 +427,85 @@ def _r(opcode, funct7, funct3, rd, rs1, rs2):
             | (rd << 7) | opcode)
 
 
+# mask group (custom-0, funct7 = 0x02): activemask / ballot / vote.*
+# (spec section 5.1). Pinned at block milestone M5 (2026-11-30); see
+# the erratum E-M5-3 in docs/Shader_ISA_Bringup_Plan.md. R-type
+# layout: rs2 = 0; funct3 selects the op; participants are the lanes
+# of the current execution mask (the XW member-mask operand of the
+# section 5 signature is not carried by the pinned form -- compilers
+# lower subgroup ops over active lanes, which is exactly this).
+#
+#   funct3: 0 = activemask rd        (rd = current execution mask)
+#           1 = ballot rd, rs1       (rd = mask of participants with
+#                                     rs1 != 0; bit i = lane i)
+#           2 = vote.all rd, rs1     (rd = 1 iff every participant
+#                                     has rs1 != 0)
+#           3 = vote.any rd, rs1     (rd = 1 iff some participant
+#                                     has rs1 != 0)
+#           4 = vote.uni rd, rs1     (rd = 1 iff all participants
+#                                     agree on rs1 != 0)
+MASK_FUNCT7 = 0x02
+MASK_F3_ACTIVEMASK = 0
+MASK_F3_BALLOT = 1
+MASK_F3_VOTE_ALL = 2
+MASK_F3_VOTE_ANY = 3
+MASK_F3_VOTE_UNI = 4
+
+
+def enc_activemask(rd):
+    return _r(OP_CUSTOM0, MASK_FUNCT7, MASK_F3_ACTIVEMASK, rd, 0, 0)
+
+
+def enc_ballot(rd, rs1):
+    return _r(OP_CUSTOM0, MASK_FUNCT7, MASK_F3_BALLOT, rd, rs1, 0)
+
+
+def enc_vote(funct3, rd, rs1):
+    if funct3 not in (MASK_F3_VOTE_ALL, MASK_F3_VOTE_ANY, MASK_F3_VOTE_UNI):
+        raise ValueError("vote funct3 out of range: %r" % (funct3,))
+    return _r(OP_CUSTOM0, MASK_FUNCT7, funct3, rd, rs1, 0)
+
+
+# shfl group (custom-0): lane data exchange (spec section 5.2).
+# Pinned at block milestone M5 (2026-11-30); see the erratum E-M5-3.
+# funct7 selects the mode (the section 8 reservation f7=0x05-0x07):
+# 0x05 = shfl.idx, 0x06 = shfl.up (funct3 bit 0 = 0) / shfl.down
+# (bit 0 = 1), 0x07 = shfl.bfly. funct3 bit 1 (value 2) selects the
+# f-register class (shfl.f.*: 32-bit values in f-registers); bit 1 = 0
+# is the x-register class (64-bit values). R-type layout:
+#   [19:15] rs1 = value register (x or f per class)
+#   [24:20] rs2 = x-register holding the source selector: for idx,
+#           the ABSOLUTE source lane id; for up/down, the delta; for
+#           bfly, the xor mask.
+#   [11:7]  rd  = destination register (same class as rs1)
+# Participants are the lanes of the current execution mask; a lane
+# reads the source lane's register value whether or not the source
+# participates (deferred-kill data flow, spec section 5.1). For
+# up/down the segment width is the full warp (32): an out-of-range
+# source yields the lane's own value.
+SHFL_IDX_FUNCT7 = 0x05
+SHFL_UPDOWN_FUNCT7 = 0x06
+SHFL_BFLY_FUNCT7 = 0x07
+SHFL_F3_X = 0
+SHFL_F3_F = 2
+SHFL_F3_DOWN_BIT = 1
+
+
+def enc_shfl_idx(rd, rs1, rs2, fclass=False):
+    return _r(OP_CUSTOM0, SHFL_IDX_FUNCT7,
+              SHFL_F3_F if fclass else SHFL_F3_X, rd, rs1, rs2)
+
+
+def enc_shfl_updown(rd, rs1, rs2, down=False, fclass=False):
+    f3 = (SHFL_F3_F if fclass else SHFL_F3_X) | (SHFL_F3_DOWN_BIT if down else 0)
+    return _r(OP_CUSTOM0, SHFL_UPDOWN_FUNCT7, f3, rd, rs1, rs2)
+
+
+def enc_shfl_bfly(rd, rs1, rs2, fclass=False):
+    return _r(OP_CUSTOM0, SHFL_BFLY_FUNCT7,
+              SHFL_F3_F if fclass else SHFL_F3_X, rd, rs1, rs2)
+
+
 # tex group (custom-1, send class): texture and image access (spec
 # section 5.3). Pinned at Mesa-sim milestone S3 (2026-11-28); see the
 # erratum E-S3-1 in docs/Shader_ISA_Bringup_Plan.md. The pre-pinning
@@ -535,6 +617,121 @@ def decode(word):
         "funct7": funct7,
         "funct3": funct3,
         "aux": aux,
+        "group_base": (word >> 7) & 0x1F,
+        "rd": (word >> 7) & 0x1F,
+        "rs1": (word >> 15) & 0x1F,
+        "rs2": (word >> 20) & 0x1F,
+    }
+
+
+# trace group (custom-1, send class): ray queries against the RTU
+# (spec section 5.3; section 8 reserved custom-1 funct7 = 0x7F for
+# it). Pinned at block-validation milestone M5 (2026-11-29); see
+# erratum E-M5-1 in docs/Shader_ISA_Bringup_Plan.md. The form
+# mirrors the tex group: an in-place f-register group, a handle in
+# an x-register operand, asynchronous completion under the
+# hardware scoreboard interlock (spec section 1.6 / 5.3).
+#
+#   [31:25]  funct7 = 0x7F
+#   [24:20]  rs2 = x-register holding the packed query word:
+#                  bits [15:0]  = ray flags (the SPIR-V RayFlags
+#                                 mask values, TRACE_RAY_FLAG_*)
+#                  bits [23:16] = cull mask (8 bits)
+#                  bits [31:24] = 0
+#   [19:15]  rs1 = x-register holding the TLAS handle (the
+#                  acceleration structure's device address, under
+#                  the D-ISA-13 handle discipline)
+#   [14:12]  funct3 = 0 (trace.query; other funct3 reserved)
+#   [11:7]   rd  = the f-register GROUP BASE B (B <= 24). At issue
+#                  the group carries the ray, per lane:
+#                    f[B+0..2] = origin (x, y, z)
+#                    f[B+3..5] = direction (x, y, z)
+#                    f[B+6]    = tmin
+#                    f[B+7]    = tmax
+#                  On completion the group carries the committed
+#                  hit record, per lane (raw 32-bit patterns in the
+#                  f registers, the tex convention):
+#                    f[B+0] = hit word: bits [1:0] = committed
+#                             intersection type (0 = none,
+#                             1 = triangle, 2 = AABB); bit [8] =
+#                             front-face (1 = front); other bits 0
+#                    f[B+1] = hit t (f32); on a miss, the input tmax
+#                    f[B+2] = barycentrics.x (f32)
+#                    f[B+3] = barycentrics.y (f32)
+#                    f[B+4] = primitive id (u32)
+#                    f[B+5] = geometry id (u32: the low 24 bits of
+#                             the node's geometry_id_and_flags)
+#                    f[B+6] = instance custom index (u32: the low
+#                             24 bits of the instance node's
+#                             custom_instance_and_mask)
+#                    f[B+7] = instance node offset (u32): the hit
+#                             instance node's byte offset within
+#                             the TLAS buffer. The remaining
+#                             committed getters (instance id,
+#                             ObjectToWorld / WorldToObject,
+#                             object-space ray) are ordinary loads
+#                             from TLAS handle + this offset + the
+#                             node's field offsets -- the reference
+#                             lowering's own mechanism.
+#                  On a miss, f[B+2..B+7] are 0.
+#
+# One trace.query runs one ray query to completion in the RTU:
+# full traversal, committed-closest-hit under the query's flags,
+# TerminateOnFirstHit as the any-hit early-out. The emitted subset
+# is the opaque path: a compiler emits trace.query only for a
+# query whose flags carry Opaque, so every accepted hit commits
+# inside the RTU. Candidate (non-committed) flows -- non-opaque
+# candidates the shader must confirm or skip, procedural (AABB)
+# candidates it must generate an intersection for -- have no
+# one-shot send form and decline at translation (E-M5-1).
+TRACE_FUNCT7 = 0x7F
+TRACE_F3_QUERY = 0
+
+# Ray flag bits (the SPIR-V RayFlags mask values, carried in the
+# packed query word's bits [15:0]).
+TRACE_RAY_FLAG_OPAQUE = 0x001
+TRACE_RAY_FLAG_NO_OPAQUE = 0x002
+TRACE_RAY_FLAG_TERMINATE_ON_FIRST_HIT = 0x004
+TRACE_RAY_FLAG_SKIP_TRIANGLES = 0x008
+TRACE_RAY_FLAG_SKIP_AABBS = 0x010
+TRACE_RAY_FLAG_CULL_BACK_FACING = 0x020
+TRACE_RAY_FLAG_CULL_FRONT_FACING = 0x040
+TRACE_RAY_FLAG_CULL_OPAQUE = 0x080
+TRACE_RAY_FLAG_CULL_NO_OPAQUE = 0x100
+
+# Committed intersection types in the hit word (the ray-query
+# enum: none / triangle / AABB).
+TRACE_HIT_NONE = 0
+TRACE_HIT_TRIANGLE = 1
+TRACE_HIT_AABB = 2
+TRACE_HIT_FRONT_FACE_BIT = 0x100
+
+
+def enc_trace(group_base, rs1, rs2):
+    """Encode one trace.query (see the layout comment above)."""
+    if not 0 <= group_base <= 24:
+        raise ValueError("trace group base out of range: %r" % (group_base,))
+    for v in (rs1, rs2):
+        if not 0 <= v <= 31:
+            raise ValueError("trace register field out of range: %r" % (v,))
+    return _r(OP_CUSTOM1, TRACE_FUNCT7, TRACE_F3_QUERY, group_base,
+              rs1, rs2)
+
+
+def decode_trace(word):
+    """Decode one 32-bit word as a trace-group instruction, or
+    None if the word is not one."""
+    if (word & 0x7F) != OP_CUSTOM1:
+        return None
+    if ((word >> 25) & 0x7F) != TRACE_FUNCT7:
+        return None
+    if ((word >> 12) & 0x7) != TRACE_F3_QUERY:
+        return None
+    return {
+        "mnemonic": "trace.query",
+        "opcode": OP_CUSTOM1,
+        "funct7": TRACE_FUNCT7,
+        "funct3": TRACE_F3_QUERY,
         "group_base": (word >> 7) & 0x1F,
         "rd": (word >> 7) & 0x1F,
         "rs1": (word >> 15) & 0x1F,
@@ -813,7 +1010,7 @@ def param_handle_qword(index):
 # ---------------------------------------------------------------------------
 
 PARAM_FS_CONST_BASE_QW = 36   # + binding (0..15): u64 const-buffer base VA
-PARAM_FS_NR_CONST_BASES = 16  # qwords 36..51; 52..67 reserved
+PARAM_FS_NR_CONST_BASES = 16  # qwords 36..51; 52..67: FS SSBO bases (M5)
 
 
 # ---------------------------------------------------------------------------
@@ -824,7 +1021,8 @@ PARAM_FS_NR_CONST_BASES = 16  # qwords 36..51; 52..67 reserved
 #
 # The areas above bound the FS param block: qwords 0..3 are the
 # descriptor tables, 4..35 are tex-slot handles (at most 32 slots),
-# 36..51 are the constant-buffer bases, and 52..67 are reserved.
+# 36..51 are the constant-buffer bases, and 52..67 are the FS
+# SSBO bases (pinned at M5, PARAM_FS_SSBO_BASE_QW below).
 # Qword 68, at byte offset 68*8 =
 # 544, publishes the position slot's plane coefficients: six
 # consecutive f32 [z_a0, z_dadx, z_dady, w_a0, w_dadx, w_dady] -- the
@@ -836,5 +1034,19 @@ PARAM_FS_NR_CONST_BASES = 16  # qwords 36..51; 52..67 reserved
 # ---------------------------------------------------------------------------
 
 PARAM_FS_POS_QW = 68  # six f32 at byte offset 544: see the layout above
+
+
+# ---------------------------------------------------------------------------
+# Param-block FS SSBO bases (FS; spec section 9). Qwords 52..67
+# carry the base VAs of the 16 SSBO bindings for FS load_ssbo /
+# store_ssbo -- the FS counterpart of the CS map's qwords [0,32).
+# The area was reserved (published as zero) through S5; pinned at
+# block-validation milestone M5 (2026-11-29), when the first
+# SSBO-reading FS (rtquery's vertex fetch) reached the pipeline.
+# See erratum E-M5-2 in docs/Shader_ISA_Bringup_Plan.md.
+# ---------------------------------------------------------------------------
+
+PARAM_FS_SSBO_BASE_QW = 52    # + binding (0..15): u64 SSBO base VA
+PARAM_FS_NR_SSBO_BASES = 16   # qwords 52..67
 PARAM_FS_POS_COEF_F32S = ["z_a0", "z_dadx", "z_dady",
                           "w_a0", "w_dadx", "w_dady"]

@@ -372,9 +372,9 @@ the reservation, bit-level polish is Stage 2 work):
 | custom-0 | f7=0x00 | `setrecon` (13-bit target offset in bits [24:12]) |
 | custom-0 | f7=0x04 | `setrecon.far` (18-bit target offset: imm[12:0] in bits [24:12], imm[17:13] in bits [11:7]) (pinned 2026-11-29, D-ISA-14) |
 | custom-0 | f7=0x01 | `syncwarp`, `bar.wg` (f3 distinguishes) |
-| custom-0 | f7=0x02 | `activemask`, `ballot`, `vote.all/any/uni` (f3) |
+| custom-0 | f7=0x02 | `activemask` (f3=0), `ballot` (f3=1), `vote.all/any/uni` (f3=2/3/4); rs1 = predicate, rd = result, rs2 = 0; participants = current exec mask (pinned M5, E-M5-3) |
 | custom-0 | f7=0x03 | `kill`, `endpgm` (f3) |
-| custom-0 | f7=0x05–0x07 | `shfl.idx/up/down/bfly` (reservation narrowed 2026-11-29: f7=0x04 was taken by `setrecon.far`; the four modes' exact assignment is pinned at the shfl milestone) |
+| custom-0 | f7=0x05–0x07 | `shfl.idx` (f7=0x05), `shfl.up`/`shfl.down` (f7=0x06, f3 bit 0 = down), `shfl.bfly` (f7=0x07); f3 bit 1 = f-register class; rs1 = value, rs2 = source selector (absolute lane / delta / xor mask), rd = destination; participants = current exec mask, segment width = warp (pinned M5, E-M5-3) |
 | custom-0 | f7=0x08 | `redux.*` (f3 = op/type) |
 | custom-0 | f7=0x10–0x12 | `fence.acq/rel/acqrel` (f3 = scope) |
 | custom-0 | f7=0x20–0x26 | `sfu.rcp/rsqrt/sqrt.approx/sin/cos/exp2/log2` (f-reg R-type) (funct3=0, rs2=0; pinned S5, E-S5-2) |
@@ -383,7 +383,7 @@ the reservation, bit-level polish is Stage 2 work):
 | custom-1 | f7=(aux<<5)+0x03, f3=0x7 | `tex.size`, `tex.levels` (aux distinguishes: 0 = size, 1 = levels) |
 | custom-1 | f7=0x01 | `interp` (mode in imm) |
 | custom-1 | f7=0x02 | `rtwrite`, `zwrite` (f3) |
-| custom-1 | f7=0x7F | **Reserved: `trace`** — ray tracing send (Stage 4, RTU); encoding space held |
+| custom-1 | f7=0x7F | `trace.query` — ray query send (RTU): rs1 = TLAS handle, rs2 = packed query word (ray flags [15:0], cull mask [23:16]), rd = f-group base (ray in, committed hit record out, in place) (pinned M5, E-M5-1) |
 
 The two `setrecon` forms (pinned in `isa/lgpu_isa.py`): both are
 custom-0 with the target carried as a signed byte offset relative
@@ -443,7 +443,7 @@ software contract (SW doc), not ISA. For FS, the block's layout is pinned (S3/S5
 | 0..3 | Resident descriptor tables: image table base VA, image table size (bytes), sampler table base VA, sampler table size (bytes) |
 | 4..35 | Tex-slot handles, one qword per slot. A slot is one deduplicated descriptor reference (constant-buffer index, byte offset, image-vs-sampler kind) traced by the compiler; its qword carries the slot's handle (an opaque 64-bit table offset, D-ISA-13). A tex instruction names an image slot and a sampler slot and reads both handles from their qwords. At most 32 slots per program (the compiler declines beyond that), so this area ends at qword 35 by construction |
 | 36..51 | Constant-buffer base VAs, one per constant buffer (16; push constants ride UBO 0), read by FS `load_ubo` |
-| 52..67 | Reserved (published as zero) |
+| 52..67 | SSBO base VAs, one per SSBO binding (16), read by FS `load_ssbo` / `store_ssbo` (pinned M5, E-M5-2; previously reserved) |
 | 68.. | Position slot's z/w plane coefficients at PARAM_FS_POS_QW = 68 (six f32) |
 
 The allocation rule that keeps the areas disjoint is the slot

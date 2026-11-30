@@ -230,3 +230,61 @@ consumes.
     D-ISA-12 algorithms (one per op, FL-defined, CL/RTL
     bit-identical) are specified in docs/SFU_Algorithms.md and
     implemented in tools/sfu_ref.py.
+
+  - E-M5-1 (2026-11-29, block-validation M5): `trace` pinned
+    (isa/lgpu_isa.py TRACE_FUNCT7 / enc_trace). Spec section 8
+    reserved custom-1 funct7 = 0x7F for the RTU send without
+    fixing the operand layout. Pinned: funct3 = 0 (trace.query);
+    rd = the f-register group base B (B <= 24) of an in-place
+    group -- at issue f[B..B+7] = origin.xyz, direction.xyz,
+    tmin, tmax; on completion f[B..B+7] = the committed hit
+    record (hit word with type in bits [1:0] and front-face at
+    bit 8, t, barycentrics.xy, primitive id, geometry id,
+    instance custom index, instance node offset within the TLAS);
+    rs1 = the x-register holding the TLAS handle (device
+    address, D-ISA-13 discipline); rs2 = the x-register holding
+    the packed query word (ray flags in bits [15:0] with the
+    SPIR-V RayFlags mask values, cull mask in bits [23:16]).
+    Completion is asynchronous under the section 1.6 scoreboard
+    interlock, tex-class (the M3/G7 discipline). The remaining
+    committed getters (instance id, ObjectToWorld /
+    WorldToObject, object-space ray) are ordinary loads from
+    TLAS handle + instance node offset + the node's field
+    offsets. One trace.query runs one query to completion; the
+    emitted subset is the opaque path (the query's flags carry
+    Opaque, so every accepted hit commits in the RTU) --
+    candidate (non-committed) intersection flows decline at
+    translation, as they have no one-shot send form.
+
+  - E-M5-2 (2026-11-29, block-validation M5): FS SSBO bases
+    pinned (isa/lgpu_isa.py PARAM_FS_SSBO_BASE_QW). The FS param
+    map (spec section 9) left qwords 52..67 reserved (published
+    as zero); FS load_ssbo / store_ssbo had no base area (the CS
+    map carries its own at qwords [0,32)). Pinned: qwords
+    52..67 carry the base VAs of the 16 FS SSBO bindings, the FS
+    counterpart of the CS map. First consumer: rtquery's FS,
+    which fetches hit-triangle vertices from an SSBO.
+
+  - E-M5-3 (2026-11-30, block-validation M5): ballot / vote /
+    activemask and shfl encodings pinned (isa/lgpu_isa.py
+    MASK_FUNCT7 / enc_ballot / enc_vote / enc_activemask,
+    SHFL_*_FUNCT7 / enc_shfl_*). The LBVH build kernels are the
+    first consumers of the subgroup collectives, so the spec
+    section 8 reservations are pinned now. Mask group: custom-0,
+    funct7 = 0x02, R-type with rs2 = 0; funct3 0 = activemask,
+    1 = ballot, 2/3/4 = vote.all/any/uni; rs1 is the predicate
+    register, rd the result. Shfl group: funct7 0x05 = shfl.idx,
+    0x06 = shfl.up/down (funct3 bit 0 = down), 0x07 = shfl.bfly;
+    funct3 bit 1 selects the f-register class; rs1 = value,
+    rs2 = the source selector (absolute lane id for idx, delta
+    for up/down, xor mask for bfly), rd = destination in the
+    same class. Two deliberate simplifications against the
+    section 5 signatures, recorded here: the pinned forms carry
+    NO explicit member-mask operand (the XW format's rs3 field
+    is deferred) -- participants are the current execution mask,
+    which is exactly the semantics of the source-language
+    subgroup ops the translator lowers; and the up/down segment
+    width is the full warp (32), the only width the M5 kernels
+    use. A source lane's register value is readable whether or
+    not the source lane participates (the deferred-kill
+    data-flow rule).
