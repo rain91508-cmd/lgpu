@@ -341,6 +341,20 @@ machine hierarchy, not the whole system:
   their ordering is by pipeline construction (a pass's outputs are
   visible to later passes through the pass-boundary synchronization
   in the packet stream, HW doc §6.1), not by fences.
+- **Tex store visibility (implicit synchronization only).** There
+  is no tex wait or drain instruction: the §1.6 scoreboard
+  interlock is the whole synchronization mechanism for tex
+  *results*. Memory is different. A warp's `tex.store` is not
+  visible to its own later loads until a sync point intervenes:
+  `bar.wg`, a scoped fence (§5.5), or `endpgm` implicitly drains
+  the warp's outstanding tex stores before taking effect, and a
+  load issued after the sync point observes the store. The
+  scoreboard park on a pending result register orders the
+  operation's *value*, not memory — it does not make an
+  outstanding store visible. This is the Vulkan image-coherence
+  rule, adopted deliberately: an invocation's image stores are
+  not coherent with its own later reads without an intervening
+  barrier.
 - Within a warp, a lane's own accesses are program-ordered; accesses
   of *different lanes* to the same address are ordered only through
   the synchronization above — never by lockstep timing (§1.5).
