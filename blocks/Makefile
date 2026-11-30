@@ -13,7 +13,7 @@ BINS := bin/lgpu_dma bin/lgpu_submit bin/lgpu_submit_draw \
         bin/lgpu_geom2 bin/lgpu_rast2 bin/lgpu_be2 bin/lgpu_tex bin/lgpu_tex_refd \
         bin/lgpu_submit3 bin/lgpu_fe3 bin/lgpu_comp3 bin/lgpu_mem3 \
         bin/lgpu_submit4 bin/lgpu_fe4 bin/lgpu_comp4 bin/lgpu_mem4 \
-        bin/lgpu_readback4
+        bin/lgpu_readback4 bin/lgpu_rt
 
 all: $(BINS) firmware/firmware.elf
 
@@ -53,7 +53,7 @@ bin/lgpu_rast: rast/lgpu_rast.c common/lgpu_block.h common/lgpu_m1.h
 	@mkdir -p bin
 	$(CC) $(CFLAGS) $< -o $@
 
-bin/lgpu_sh: sh/lgpu_sh.c sh/lp_lgpu_interp.c sh/lp_lgpu_interp.h sh/lgpu_enc.h common/lgpu_block.h common/lgpu_m1.h common/lgpu_m2.h common/lgpu_m3.h common/lgpu_m4.h
+bin/lgpu_sh: sh/lgpu_sh.c sh/lp_lgpu_interp.c sh/lp_lgpu_interp.h sh/lgpu_enc.h common/lgpu_block.h common/lgpu_m1.h common/lgpu_m2.h common/lgpu_m3.h common/lgpu_m4.h common/lgpu_m5.h
 	@mkdir -p bin
 	$(CC) $(CFLAGS) -Ish sh/lgpu_sh.c sh/lp_lgpu_interp.c -o $@ -lm
 
@@ -141,3 +141,7 @@ bin/lgpu_mem4: host/lgpu_mem4.c common/lgpu_block.h common/lgpu_m4.h
 bin/lgpu_readback4: host/lgpu_readback4.c common/lgpu_block.h common/lgpu_m4.h
 	@mkdir -p bin
 	$(CC) $(CFLAGS) $< -o $@
+
+bin/lgpu_rt: rt/lgpu_rt.c rt/lgpu_trav.c rt/lgpu_trav.h common/lgpu_m5.h
+	@mkdir -p bin
+	$(CC) $(CFLAGS) -Irt rt/lgpu_rt.c rt/lgpu_trav.c -o $@ -lm
