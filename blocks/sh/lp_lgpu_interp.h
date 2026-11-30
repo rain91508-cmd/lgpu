@@ -132,6 +132,16 @@ struct lp_lgpu_warp_state {
 
    uint8_t *slm;                   /**< SLM scratch (may be NULL) */
    uint32_t slm_size;
+   uint8_t *mem_window;            /**< M5: when non-NULL, guest
+                                    * addresses below the GPU space
+                                    * size are GPU-space OFFSETS
+                                    * into this base (the BVH build
+                                    * kernels' push arguments carry
+                                    * offsets — a host process cannot
+                                    * know SH's mapping VA, G1);
+                                    * larger addresses pass through
+                                    * (SH-published pointers). CS
+                                    * warps only; NULL elsewhere. */
 
    /* Outputs captured from rtwrite / zwrite, indexed [rt][lane]. */
    float rt_color[LP_LGPU_MAX_OUTPUTS][LP_LGPU_WARP_WIDTH][4];

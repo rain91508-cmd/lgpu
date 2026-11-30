@@ -207,7 +207,12 @@ struct lgpu_draw_state5_ext {
   uint32_t n_ssbo;            // FS SSBO bindings published below
   uint64_t ssbo_off[8];       // GPU offsets by binding (< n slots;
                               // index = Vulkan binding)
-  uint32_t reserved[6];
+  uint64_t cbuf1_off;         // GPU offset of the descriptor-set
+                              // buffer the FS reads as cbuf 1 (the
+                              // AS entry at +0, SSBO descriptor
+                              // records after); SH publishes it at
+                              // FS param qword 37 (const base 1)
+  uint32_t reserved[4];
 };  // 104 bytes
 
 /* Bundle trailer slot records (COMP5): the M2 lgpu_tex_slot_rec
@@ -255,5 +260,72 @@ struct lgpu_m5_stat {
 #define LGPU_RTQ_DEPTH 8u
 /* RT block in-flight table depth (requests). */
 #define LGPU_RT_INFLIGHT 16u
+
+// ------------------------------------------------------------ bundle5
+// COMP5 emits the four BVH build kernels into bundle5 slots (the
+// M4 bundle4 region holds only two 32 KiB slots; morton_sort at
+// the translator's codegen level is ~68 KiB of words). The header
+// is struct lgpu_bundle4_hdr (magic LGPU_BUNDLE4_MAGIC, cs_off /
+// cs_words), one kernel per 128 KiB slot. GPU space between
+// CONST3 (ends 0x3510000) and BUNDLE4 (0x3600000); host staging in
+// the free host tail.
+#define LGPU_GPU_OFF_BUNDLE5  0x3520000ull
+#define LGPU_BUNDLE5_SIZE     0x80000ull   // 512 KiB, 4 slots
+#define LGPU_BUNDLE5_STRIDE   0x20000ull   // 128 KiB per kernel
+#define LGPU_HOST_OFF_BUNDLE5 0xD80000ull  // 512 KiB
+#define LGPU_M5_KERNEL_LEAF   0u
+#define LGPU_M5_KERNEL_MORTON 1u
+#define LGPU_M5_KERNEL_MAIN   2u
+#define LGPU_M5_KERNEL_GEN    3u
+#define LGPU_M5_N_KERNELS     4u
+#define LGPU_M5_N_BUILDS      3u
+#define LGPU_M5_BUILD_BLAS0   0u
+#define LGPU_M5_BUILD_BLAS1   1u
+#define LGPU_M5_BUILD_TLAS    2u
+// CS desc indices MEM5 assigns: build * 4 + stage (leaf, morton,
+// main, gen), 12 of the 16 CS_DESC slots.
+#define LGPU_M5_DESC(build, stage) ((build) * 4u + (stage))
+
+// ------------------------------------------------------------- scene5
+// FE5's record of the rtquery scene + AS build descriptions. The
+// build inputs (vertex arrays / instance array) are written by FE5
+// into the STAGE5 host area; their GPU homes are inside SCRATCH5
+// (inputs sub-area) assigned by MEM5 from the same layout math.
+#define LGPU_SCENE5_MAGIC 0x354E4353u  // 'SCN5' little-endian
+
+struct lgpu_build5 {
+  uint32_t geom_type;      // 0 = triangles, 2 = instances (Vk order)
+  uint32_t leaf_count;     // primitives / instances
+  uint64_t data_host_off;  // build input in host STAGE5
+  uint32_t data_bytes;
+  uint32_t stride;         // 12 (verts) or 64 (instances)
+  uint32_t scratch_bytes;  // vk build scratch size (build_state_init)
+  uint32_t reserved;
+};  // 32 bytes
+
+struct lgpu_scene5 {
+  uint32_t magic;
+  uint32_t version;
+  struct lgpu_build5 builds[LGPU_M5_N_BUILDS];
+  uint32_t kernel_shared[LGPU_M5_N_KERNELS];  // SLM bytes per kernel
+  float push[16];          // FS push constants (64 B, rtquery Cam)
+  float clear[4];
+  uint32_t verts_ssbo_floats;  // 27 (tri 9 + quad 18)
+  uint32_t reserved[8];
+};  // 104 + 128 + 64 + 16 + 8 + 32 = 352 bytes (approx, see assert)
+
+// ------------------------------------------------------------- alloc5
+// MEM5's allocation + submission record (the lgpu_alloc4 shape):
+// SUBMISSION5 reads it (twice: the build submission, then, after
+// MEM5's encode step rewrites it, the draw submission).
+struct lgpu_alloc5 {
+  uint64_t cmd_off;
+  uint32_t cmd_len;
+  uint32_t watermark;
+  uint32_t n_items;    // draws + dispatches EXEC must execute
+  uint32_t n_migrate;  // post-submission migrations the watermark
+                       // counts (0 at M5: placements precede the
+                       // post; the encode split makes it so)
+};  // 24 bytes
 
 #endif  // LGPU_M5_H

@@ -650,6 +650,14 @@ static void sh3_launch(struct sh3_slot *s, const struct lgpu_sh2_req *q) {
   s->ds5 = NULL;
   s->state = SH3_ACTIVE;
   struct lp_lgpu_warp_state *w = &s->w;
+  // M5: GPU-space data structures written by host SW carry GPU
+  // offsets, not SH pointers (G1: a host process cannot mint SH
+  // addresses) -- e.g. the cbuf1 descriptor-set buffer's SSBO
+  // records hold the verts buffer's GPU offset, and the FS uses
+  // the loaded value directly as its load base.  Offset-form
+  // addresses (< 64 MiB) translate through the window; the
+  // pointer-form launch state SH itself publishes passes through.
+  w->mem_window = gpu_sp;
   if (q->stage == LGPU_SH_VS) {
     s->ds = NULL;
     static const float zero_params[16] = {0};
@@ -707,6 +715,9 @@ static void sh3_launch(struct sh3_slot *s, const struct lgpu_sh2_req *q) {
               (uint64_t)(uintptr_t)GPU(ext5->ssbo_off[b]);
       s->params[4 + ext5->as_slot] =
           (uint64_t)(uintptr_t)GPU(ext5->tlas_off);
+      if (ext5->cbuf1_off)
+        s->params[LGPU_PARAM_FS_CONST_BASE_QW + 1] =
+            (uint64_t)(uintptr_t)GPU(ext5->cbuf1_off);
     }
     float *pos = (float *)&s->params[LGPU_PARAM_FS_POS_QW];
     for (int i = 0; i < 6; i++) pos[i] = q->pos_a0[i];
@@ -997,6 +1008,7 @@ static void sh4_run_workgroup(const struct lgpu_sh4_req *q) {
     w->initial_dead = 0;
     w->slm = GPU(LGPU_GPU_OFF_CS_SLM);
     w->slm_size = d->shared_size;
+    w->mem_window = gpu_sp;  // M5: offset-form kernel arguments
     w->csr_read = sh4_csr_read;
     w->csr_opaque = c;
     // tex_op stays NULL: a tex send in a CS warp faults (the sim

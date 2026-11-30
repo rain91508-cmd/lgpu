@@ -94,6 +94,8 @@ translate(struct lp_lgpu_warp_state *w, uint64_t addr)
    if (addr >= LP_LGPU_SLM_APERTURE_BASE &&
        addr < LP_LGPU_SLM_APERTURE_BASE + w->slm_size && w->slm)
       return w->slm + (addr - LP_LGPU_SLM_APERTURE_BASE);
+   if (w->mem_window && addr < (64ull << 20))
+      return w->mem_window + addr;
    return (uint8_t *)(uintptr_t)addr;
 }
 
