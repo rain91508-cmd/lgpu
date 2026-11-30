@@ -27,6 +27,7 @@
 #include "../common/lgpu_m1.h"
 #include "../common/lgpu_m2.h"
 #include "../common/lgpu_m4.h"
+#include "../common/lgpu_m5.h"
 #include "hal.h"
 
 // No libc in the bare-metal build; the two helpers we need.
@@ -81,7 +82,14 @@ static void ring_push(uint64_t ring_off, const void *entry, uint32_t sz) {
 }
 
 static int wait_block_status(uint32_t blk, uint32_t seq) {
-  for (uint64_t i = 0; i < 200000000ull; i++) {
+  // M5 calibration: this budget was 2e8 spins, 20x below the
+  // drain waits elsewhere in EXEC (4e9). An RT-latency-bound
+  // fragment draw (480K lanes, every warp parking on traversal
+  // round-trips) drains the SH ring slowly enough that RAST's
+  // per-tile completion legitimately exceeds 2e8 spins; the
+  // hard-failure path is unchanged (a dead block reports
+  // 0xDEAD immediately). Raised to match the drain waits.
+  for (uint64_t i = 0; i < 4000000000ull; i++) {
     uint32_t st = REG(DBST(blk));
     if (st == seq) return 0;
     if (st == 0xDEAD) return -1;
@@ -534,6 +542,9 @@ static int exec4_dispatch(const struct lgpu_submission *sub,
   const struct lgpu_cs_desc *d =
       (const struct lgpu_cs_desc *)GPU(desc_off);
   if (d->magic != LGPU_CS_DESC_MAGIC) { fw_fail(33); return -1; }
+  // M5 evidence: count every DISPATCH packet EXEC runs (the AS
+  // build's twelve land here; M4 runs count too, harmlessly).
+  ((struct lgpu_m5_stat *)GPU(LGPU_GPU_OFF_M5STAT))->build_dispatches++;
   if (!cs_watermark_done) {
     cs_watermark_done = 1;
     const uint32_t wm = sub->reserved[3];
