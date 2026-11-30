@@ -11,11 +11,13 @@ BINS := bin/lgpu_dma bin/lgpu_submit bin/lgpu_submit_draw \
         bin/lgpu_geom bin/lgpu_rast bin/lgpu_sh bin/lgpu_be \
         bin/lgpu_submit2 bin/lgpu_fe2 bin/lgpu_comp2 bin/lgpu_mem2 \
         bin/lgpu_geom2 bin/lgpu_rast2 bin/lgpu_be2 bin/lgpu_tex bin/lgpu_tex_refd \
-        bin/lgpu_submit3 bin/lgpu_fe3 bin/lgpu_comp3 bin/lgpu_mem3
+        bin/lgpu_submit3 bin/lgpu_fe3 bin/lgpu_comp3 bin/lgpu_mem3 \
+        bin/lgpu_submit4 bin/lgpu_fe4 bin/lgpu_comp4 bin/lgpu_mem4 \
+        bin/lgpu_readback4
 
 all: $(BINS) firmware/firmware.elf
 
-bin/lgpu_dma: dma/lgpu_dma.c common/lgpu_block.h
+bin/lgpu_dma: dma/lgpu_dma.c common/lgpu_block.h common/lgpu_m4.h
 	@mkdir -p bin
 	$(CC) $(CFLAGS) $< -o $@
 
@@ -51,7 +53,7 @@ bin/lgpu_rast: rast/lgpu_rast.c common/lgpu_block.h common/lgpu_m1.h
 	@mkdir -p bin
 	$(CC) $(CFLAGS) $< -o $@
 
-bin/lgpu_sh: sh/lgpu_sh.c sh/lp_lgpu_interp.c sh/lp_lgpu_interp.h sh/lgpu_enc.h common/lgpu_block.h common/lgpu_m1.h common/lgpu_m2.h common/lgpu_m3.h
+bin/lgpu_sh: sh/lgpu_sh.c sh/lp_lgpu_interp.c sh/lp_lgpu_interp.h sh/lgpu_enc.h common/lgpu_block.h common/lgpu_m1.h common/lgpu_m2.h common/lgpu_m3.h common/lgpu_m4.h
 	@mkdir -p bin
 	$(CC) $(CFLAGS) -Ish sh/lgpu_sh.c sh/lp_lgpu_interp.c -o $@ -lm
 
@@ -80,6 +82,10 @@ bin/lgpu_submit3: submission/lgpu_submit3.c common/lgpu_block.h common/lgpu_m2.h
 	$(CC) $(CFLAGS) $< -o $@ -lpthread
 
 bin/lgpu_fe3: host/lgpu_fe3.c common/lgpu_block.h common/lgpu_m2.h common/lgpu_m3.h
+	@mkdir -p bin
+	$(CC) $(CFLAGS) -Icommon $< -o $@
+
+bin/lgpu_fe4: host/lgpu_fe4.c common/lgpu_block.h common/lgpu_m4.h
 	@mkdir -p bin
 	$(CC) $(CFLAGS) $< -o $@
 
@@ -119,3 +125,19 @@ clean:
 	$(MAKE) -C firmware clean
 
 .PHONY: all clean
+
+bin/lgpu_submit4: submission/lgpu_submit4.c common/lgpu_block.h common/lgpu_m4.h
+	@mkdir -p bin
+	$(CC) $(CFLAGS) $< -o $@ -lpthread
+
+bin/lgpu_comp4: host/lgpu_comp4.c common/lgpu_block.h common/lgpu_m4.h
+	@mkdir -p bin
+	$(CC) $(CFLAGS) $< -o $@
+
+bin/lgpu_mem4: host/lgpu_mem4.c common/lgpu_block.h common/lgpu_m4.h
+	@mkdir -p bin
+	$(CC) $(CFLAGS) $< -o $@
+
+bin/lgpu_readback4: host/lgpu_readback4.c common/lgpu_block.h common/lgpu_m4.h
+	@mkdir -p bin
+	$(CC) $(CFLAGS) $< -o $@
