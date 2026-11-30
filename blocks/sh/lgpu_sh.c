@@ -34,6 +34,22 @@
 // array in GPU space; FS results become lgpu_be_req FRAG records on
 // the Q_BE ring.
 //
+// M4 (CS path): a third service, sh4_service, consumes Q4_SH
+// workgroup requests (firmware -> SH dispatch tokens, lgpu_m4.h).
+// One request is one workgroup: SH builds the S9 CS param block
+// (SSBO bases at qwords [0,32), const bases at [32,48); qword 32
+// points at the desc record's push bytes in place, qword 33 at
+// the descriptor heap SH builds in GPU space from the desc's
+// bindings), wires the workgroup's SLM region (GPU space,
+// LGPU_GPU_OFF_CS_SLM) into the interpreter's aperture, and runs
+// the workgroup's warps under the cooperative generation
+// scheduler — the sim CS shim's protocol (S4): a warp runs only
+// when its bar.wg arrival count equals the current generation;
+// when every live warp has arrived or finished, the generation
+// releases. Per-(warp, lane) stacks, as the S4 defect taught.
+// Completion is counted in lgpu_cs_stat (wg_done is the
+// firmware's drain counter).
+//
 // M3 (v2 path): the one-warp-at-a-time runner becomes a resident-
 // warp scheduler. Up to LGPU_SH3_SLOTS dispatches (one warp each on
 // the v2 path) are resident at once; the scheduler runs slices of
@@ -51,6 +67,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/mman.h>
@@ -59,6 +76,7 @@
 #include "../common/lgpu_m1.h"
 #include "../common/lgpu_m2.h"
 #include "../common/lgpu_m3.h"
+#include "../common/lgpu_m4.h"
 #include "lp_lgpu_interp.h"
 #include "lgpu_enc.h"
 
@@ -678,6 +696,213 @@ static int sh3_service(void) {
   return any;
 }
 
+
+// ------------------------------------------------------------ M4: CS path
+static struct lgpu_ring_hdr *sh4_ring;
+static struct lgpu_sh4_req *sh4_slots;
+static struct lgpu_cs_stat *cs_stat;
+
+// Per-warp CS CSR provider state (the sim CS shim's file, S4):
+// tid per lane, uniform wgid/wgsize/gridsize, warpid, slmsize.
+struct sh4_csr {
+  uint32_t tid[32][3];
+  uint32_t wgid[3];
+  uint32_t wgsize[3];
+  uint32_t gridsize[3];
+  uint32_t warpid;
+  uint32_t slmsize;
+};
+
+static bool sh4_csr_read(void *opaque, unsigned lane, uint32_t c,
+                         uint64_t *v) {
+  const struct sh4_csr *s = opaque;
+  switch (c) {
+    case LGPU_CSR_LANEID:     *v = lane; return true;
+    case LGPU_CSR_TID_X:      *v = s->tid[lane][0]; return true;
+    case LGPU_CSR_TID_Y:      *v = s->tid[lane][1]; return true;
+    case LGPU_CSR_TID_Z:      *v = s->tid[lane][2]; return true;
+    case LGPU_CSR_WGID_X:     *v = s->wgid[0]; return true;
+    case LGPU_CSR_WGID_Y:     *v = s->wgid[1]; return true;
+    case LGPU_CSR_WGID_Z:     *v = s->wgid[2]; return true;
+    case LGPU_CSR_WGSIZE_X:   *v = s->wgsize[0]; return true;
+    case LGPU_CSR_WGSIZE_Y:   *v = s->wgsize[1]; return true;
+    case LGPU_CSR_WGSIZE_Z:   *v = s->wgsize[2]; return true;
+    case LGPU_CSR_GRIDSIZE_X: *v = s->gridsize[0]; return true;
+    case LGPU_CSR_GRIDSIZE_Y: *v = s->gridsize[1]; return true;
+    case LGPU_CSR_GRIDSIZE_Z: *v = s->gridsize[2]; return true;
+    case LGPU_CSR_WARPID:     *v = s->warpid; return true;
+    case LGPU_CSR_COREID:     *v = 0; return true;
+    case LGPU_CSR_SLICEID:    *v = 0; return true;
+    case LGPU_CSR_WARPWIDTH:  *v = 32; return true;
+    case LGPU_CSR_STAGE:      *v = 2; return true;  // CS
+    case LGPU_CSR_SLMSIZE:    *v = s->slmsize; return true;
+    default: return false;
+  }
+}
+
+static struct lp_lgpu_warp_state cs_warps[LGPU_M4_MAX_WG_WARPS];
+static struct sh4_csr cs_csrs[LGPU_M4_MAX_WG_WARPS];
+static uint8_t *cs_stack_arena;  // MAX_WARPS x 32 lanes x stack
+
+static void sh4_hard_error(const char *what, uint32_t seq) {
+  fprintf(stderr, "lgpu_sh: HARD ERROR: %s (CS seq %u)\n", what, seq);
+  STAT(LGPU_STAT_ERR)++;
+  DBST_SH = 0xDEAD;
+  exit(1);
+}
+
+// Run one CS workgroup (one Q4_SH request) to completion.
+static void sh4_run_workgroup(const struct lgpu_sh4_req *q) {
+  const struct lgpu_cs_desc *d =
+      (const struct lgpu_cs_desc *)GPU(q->desc_off);
+  if (d->magic != LGPU_CS_DESC_MAGIC)
+    sh4_hard_error("bad cs desc magic", q->seq);
+  const struct lgpu_bundle4_hdr *b =
+      (const struct lgpu_bundle4_hdr *)GPU(d->bundle_off);
+  if (b->magic != LGPU_BUNDLE4_MAGIC)
+    sh4_hard_error("bad bundle4 magic", q->seq);
+  const uint32_t *prog = (const uint32_t *)(GPU(d->bundle_off) + b->cs_off);
+  const uint32_t n_inv = d->wg[0] * d->wg[1] * d->wg[2];
+  if (n_inv == 0 || n_inv > LGPU_M4_MAX_WG_INV)
+    sh4_hard_error("workgroup size out of range", q->seq);
+  if (d->shared_size > LGPU_M4_SLM_MAX)
+    sh4_hard_error("shared size out of range", q->seq);
+  const uint32_t n_warps = (n_inv + 31) / 32;
+
+  // Descriptor heap (launch state, in GPU space): the
+  // lp_jit_buffer shape per SSBO binding, bases translated to
+  // this block's mapping — the kernel dereferences it through
+  // param qword 33 exactly as in the sim (S4).
+  uint64_t *heap = (uint64_t *)GPU(LGPU_GPU_OFF_CS_HEAP);
+  for (uint32_t i = 0; i < 32; i++) {
+    if (i < d->n_ssbo) {
+      heap[2 * i] = (uint64_t)(uintptr_t)GPU(d->ssbo[i].buf_off);
+      heap[2 * i + 1] = d->ssbo[i].num_elements;
+    } else {
+      heap[2 * i] = 0;
+      heap[2 * i + 1] = 0;
+    }
+  }
+  // S9 CS param block: SSBO base VAs at [0,32), const bases at
+  // [32,48). Qword 32 = the push constants, read in place from
+  // the desc record; qword 33 = the descriptor heap.
+  static uint64_t params[48];
+  memset(params, 0, sizeof(params));
+  for (uint32_t i = 0; i < d->n_ssbo && i < 32; i++)
+    params[i] = (uint64_t)(uintptr_t)GPU(d->ssbo[i].buf_off);
+  params[32] = (uint64_t)(uintptr_t)(GPU(q->desc_off) +
+                 offsetof(struct lgpu_cs_desc, push));
+  params[33] = (uint64_t)(uintptr_t)GPU(LGPU_GPU_OFF_CS_HEAP);
+  __sync_synchronize();
+
+  // SLM: the workgroup's GPU-space region, zeroed at launch.
+  if (d->shared_size) memset(GPU(LGPU_GPU_OFF_CS_SLM), 0, d->shared_size);
+
+  uint32_t arrivals[LGPU_M4_MAX_WG_WARPS];
+  for (uint32_t wi = 0; wi < n_warps; wi++) {
+    struct lp_lgpu_warp_state *w = &cs_warps[wi];
+    struct sh4_csr *c = &cs_csrs[wi];
+    memset(w, 0, sizeof(*w));
+    memset(c, 0, sizeof(*c));
+    arrivals[wi] = 0;
+    const uint32_t first = wi * 32;
+    const uint32_t lanes = n_inv - first < 32 ? n_inv - first : 32;
+    c->wgid[0] = q->wgid[0]; c->wgid[1] = q->wgid[1]; c->wgid[2] = q->wgid[2];
+    c->wgsize[0] = d->wg[0]; c->wgsize[1] = d->wg[1]; c->wgsize[2] = d->wg[2];
+    c->gridsize[0] = d->grid[0]; c->gridsize[1] = d->grid[1];
+    c->gridsize[2] = d->grid[2];
+    c->warpid = wi;
+    c->slmsize = d->shared_size;
+    w->initial_mask = lanes == 32 ? 0xFFFFFFFFu : ((1u << lanes) - 1);
+    w->initial_dead = 0;
+    w->slm = GPU(LGPU_GPU_OFF_CS_SLM);
+    w->slm_size = d->shared_size;
+    w->csr_read = sh4_csr_read;
+    w->csr_opaque = c;
+    // tex_op stays NULL: a tex send in a CS warp faults (the sim
+    // gate kernels issue none; tex in compute is not in the
+    // translator's exercised set at M4).
+    for (uint32_t l = 0; l < lanes; l++) {
+      const uint32_t idx = first + l;
+      c->tid[l][0] = idx % d->wg[0];
+      c->tid[l][1] = (idx / d->wg[0]) % d->wg[1];
+      c->tid[l][2] = idx / (d->wg[0] * d->wg[1]);
+      w->x[l][10] = (uint64_t)(uintptr_t)params;   // a0
+      w->x[l][11] = q->wg_linear;                  // a1
+      w->x[l][2] = (uint64_t)(uintptr_t)(cs_stack_arena +
+          ((size_t)(wi * 32 + l) + 1) * LGPU_M4_CS_STACK_PER_LANE);  // sp
+    }
+  }
+
+  // Cooperative generation scheduler (the S4 protocol, verbatim
+  // in structure): a warp runs only when its arrival count equals
+  // the current generation; the generation releases once every
+  // live warp has arrived at it or finished. A pass with no slice
+  // run and no release while warps remain is a barrier mismatch
+  // (bar.wg under non-uniform control flow) — a hard error here,
+  // where the sim abandoned the workgroup.
+  uint32_t released = 0, n_done = 0;
+  while (n_done < n_warps) {
+    int progress = 0;
+    for (uint32_t wi = 0; wi < n_warps; wi++) {
+      struct lp_lgpu_warp_state *w = &cs_warps[wi];
+      if (w->exec_done || arrivals[wi] != released) continue;
+      int rc = lp_lgpu_warp_run_slice(w, prog, b->cs_words);
+      cs_stat->slices++;
+      progress = 1;
+      if (rc == LP_LGPU_RUN_BARRIER) {
+        arrivals[wi]++;
+      } else if (rc == LP_LGPU_RUN_DONE) {
+        n_done++;
+      } else if (rc == LP_LGPU_RUN_TEXWAIT) {
+        fprintf(stderr, "lgpu_sh: CS warp parked on tex (no TEX in CS)\n");
+        sh4_hard_error("CS warp tex park", q->seq);
+      } else {
+        fprintf(stderr, "lgpu_sh: CS fault pc=%u word=0x%08x (wg %u,%u,%u)\n",
+                w->fault_pc, w->fault_word,
+                q->wgid[0], q->wgid[1], q->wgid[2]);
+        sh4_hard_error("CS warp fault", q->seq);
+      }
+    }
+    if (n_done == n_warps) break;
+    int can_release = 1;
+    for (uint32_t wi = 0; wi < n_warps; wi++)
+      if (!cs_warps[wi].exec_done && arrivals[wi] < released + 1)
+        can_release = 0;
+    if (can_release) {
+      released++;
+      cs_stat->barriers++;
+      progress = 1;
+    }
+    if (!progress) {
+      fprintf(stderr, "lgpu_sh: CS barrier mismatch (wg %u,%u,%u): "
+              "%u of %u warps unfinished at generation %u\n",
+              q->wgid[0], q->wgid[1], q->wgid[2],
+              n_warps - n_done, n_warps, released);
+      sh4_hard_error("CS barrier mismatch", q->seq);
+    }
+  }
+  cs_stat->warps += n_warps;
+  STAT(LGPU_STAT_WARPS) += n_warps;
+  __sync_synchronize();
+  cs_stat->wg_done++;   // the firmware's drain counter: last
+  DBST_SH = q->seq;
+}
+
+// One CS service step: run one queued workgroup, if any. Returns
+// 1 when a workgroup ran (the caller then skips the v1 path, as
+// with the v2 scheduler).
+static int sh4_service(void) {
+  uint32_t tail = sh4_ring->tail;
+  if (tail == sh4_ring->head) return 0;
+  struct lgpu_sh4_req q = sh4_slots[tail % sh4_ring->n_entries];
+  __sync_synchronize();
+  sh4_ring->tail = tail + 1;
+  if (q.type != LGPU_SH4_CS_WG) sh4_hard_error("bad sh4 type", q.seq);
+  sh4_run_workgroup(&q);
+  return 1;
+}
+
 int main(int argc, char **argv) {
   if (argc != 3) {
     fprintf(stderr, "usage: lgpu_sh <gpu_space> <regfile>\n");
@@ -689,6 +914,10 @@ int main(int argc, char **argv) {
                                    128 * LGPU_BLK_SH);
   stack_base = aligned_alloc(16, 32 * (size_t)STACK_PER_LANE);
   if (!stack_base) { perror("stack"); return 1; }
+  cs_stack_arena = aligned_alloc(16, (size_t)LGPU_M4_MAX_WG_WARPS * 32 *
+                                 LGPU_M4_CS_STACK_PER_LANE);
+  if (!cs_stack_arena) { perror("cs stack"); return 1; }
+  cs_stat = (struct lgpu_cs_stat *)GPU(LGPU_GPU_OFF_CS_STAT);
   for (unsigned i = 0; i < LGPU_SH3_SLOTS; i++) {
     slots[i].stack = aligned_alloc(16, 32 * (size_t)STACK_PER_LANE);
     if (!slots[i].stack) { perror("stack"); return 1; }
@@ -709,6 +938,9 @@ int main(int argc, char **argv) {
   tex_req_ring = (struct lgpu_ring_hdr *)GPU(LGPU_GPU_OFF_Q2_TEXREQ);
   tex_req_slots = (struct lgpu_tex_req *)(GPU(LGPU_GPU_OFF_Q2_TEXREQ) +
                                           sizeof(*tex_req_ring));
+  sh4_ring = (struct lgpu_ring_hdr *)GPU(LGPU_GPU_OFF_Q4_SH);
+  sh4_slots = (struct lgpu_sh4_req *)(GPU(LGPU_GPU_OFF_Q4_SH) +
+                                      sizeof(*sh4_ring));
   tex_resp_ring = (struct lgpu_ring_hdr *)GPU(LGPU_GPU_OFF_Q2_TEXRESP);
   tex_resp_slots = (struct lgpu_tex_resp *)(GPU(LGPU_GPU_OFF_Q2_TEXRESP) +
                                             sizeof(*tex_resp_ring));
@@ -718,6 +950,7 @@ int main(int argc, char **argv) {
 
   for (;;) {
     if (sh3_service()) continue;
+    if (sh4_service()) continue;
     uint32_t tail = ring->tail;
     if (tail == ring->head) { usleep(100); continue; }
     struct lgpu_sh_req q = slots_v1[tail % ring->n_entries];
