@@ -77,6 +77,7 @@
 #include "../common/lgpu_m2.h"
 #include "../common/lgpu_m3.h"
 #include "../common/lgpu_m4.h"
+#include "../common/lgpu_m5.h"
 #include "lp_lgpu_interp.h"
 #include "lgpu_enc.h"
 
@@ -333,6 +334,14 @@ struct sh3_slot {
   int wake;                    // a response landed since the park
   struct sh3_texent tq[LGPU_TEXQ_DEPTH];
   unsigned tq_count;
+  /* M5: trace (RT) outstanding queue + the v5 draw-state ext. */
+  struct sh5_trent {
+    uint64_t id;
+    uint32_t base;   // f-group base of the query group
+    uint32_t part;   // participating lanes at issue
+  } trq[LGPU_RTQ_DEPTH];
+  unsigned trq_count;
+  const struct lgpu_draw_state5_ext *ds5;
 };
 
 static struct sh3_slot slots[LGPU_SH3_SLOTS];
@@ -501,6 +510,131 @@ static int sh3_poll_responses(void) {
   return n;
 }
 
+// ------------------------------------------------------------ M5: RT client
+static struct lgpu_ring_hdr *rt_req_ring;
+static struct lgpu_rt_req *rt_req_slots;
+static struct lgpu_ring_hdr *rt_resp_ring;
+static struct lgpu_rt_resp *rt_resp_slots;
+static uint64_t rt_next_id = 1;
+static struct lgpu_m5_stat *m5_stat;
+
+// The interpreter's trace callback, M5 async form (mirrors
+// sh3_tex_op): marshal the warp's query group into the pinned
+// lgpu_rt_req, post it to RTREQ, and return at once — the
+// interpreter pends f[B..B+7] in the shared scoreboard and the
+// scheduler installs the response when it arrives, matched by
+// request_id. FULL (nothing posted) when the warp's trace queue
+// or the RTREQ ring has no room.
+static int sh5_trace_op(void *opaque, struct lp_lgpu_warp_state *w,
+                        const struct lp_lgpu_trace_op *op) {
+  struct sh3_slot *s = (struct sh3_slot *)opaque;
+  if (!s->ds5) return LP_LGPU_TEXCB_FAULT;
+  const unsigned B = op->group_base;
+  if (B + 7 > 31) return LP_LGPU_TEXCB_FAULT;
+  if (s->trq_count >= LGPU_RTQ_DEPTH) {
+    m5_stat->trace_full_parks++;
+    return LP_LGPU_TEXCB_FULL;
+  }
+  {
+    uint32_t head = rt_req_ring->head;
+    if (head - rt_req_ring->tail >= rt_req_ring->n_entries - 1) {
+      m5_stat->trace_full_parks++;
+      return LP_LGPU_TEXCB_FULL;
+    }
+  }
+  const uint32_t part = op->active & ~op->exited;
+  // The TLAS handle and the packed query word are warp-uniform
+  // (param-block loads); take them from the first live lane.
+  unsigned l0 = 0;
+  while (l0 < 32 && !(part & (1u << l0))) l0++;
+  if (l0 == 32) return LP_LGPU_TEXCB_FAULT;
+  const uint64_t handle = w->x[l0][op->rs1];
+  const uint64_t qw = w->x[l0][op->rs2];
+  if (handle != (uint64_t)(uintptr_t)GPU(s->ds5->tlas_off))
+    return LP_LGPU_TEXCB_FAULT;
+  struct lgpu_rt_req rq;
+  memset(&rq, 0, sizeof(rq));
+  rq.magic = LGPU_RT_REQ_MAGIC;
+  rq.request_id = (uint32_t)rt_next_id++;
+  rq.tlas_off = s->ds5->tlas_off;
+  rq.flags = (uint32_t)(qw & 0xFFFFu);
+  rq.cull_mask = (uint32_t)((qw >> 16) & 0xFFu);
+  rq.active_mask = part;
+  for (unsigned l = 0; l < 32; l++) {
+    uint32_t bits[8];
+    for (unsigned c = 0; c < 8; c++)
+      bits[c] = (uint32_t)w->f[l][B + c];
+    memcpy(rq.lanes[l].origin, bits + 0, 12);
+    memcpy(rq.lanes[l].dir, bits + 3, 12);
+    memcpy(&rq.lanes[l].tmin, bits + 6, 4);
+    memcpy(&rq.lanes[l].tmax, bits + 7, 4);
+  }
+  uint32_t head = rt_req_ring->head;
+  rt_req_slots[head % rt_req_ring->n_entries] = rq;
+  __sync_synchronize();
+  rt_req_ring->head = head + 1;
+  regs[(LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_RT) / 4] = rq.request_id;
+  m5_stat->trace_sends++;
+  {
+    uint64_t cur = (uint64_t)w->trace_out + 1;
+    if (cur > m5_stat->trace_hwm) m5_stat->trace_hwm = cur;
+  }
+  struct sh5_trent *e = &s->trq[s->trq_count++];
+  e->id = rq.request_id;
+  e->base = B;
+  e->part = part;
+  return LP_LGPU_TEXCB_ASYNC;
+}
+
+// Install one RT response into its owning warp (mirrors
+// sh3_install_response): the 8 summary words land in f[B..B+7],
+// NaN-boxed; lanes killed or exited since issue are dropped.
+static void sh5_install_response(const struct lgpu_rt_resp *rp) {
+  struct sh3_slot *owner = NULL;
+  unsigned ei = 0;
+  for (unsigned i = 0; i < LGPU_SH3_SLOTS && !owner; i++) {
+    if (slots[i].state == SH3_FREE) continue;
+    for (unsigned k = 0; k < slots[i].trq_count; k++)
+      if (slots[i].trq[k].id == rp->request_id) {
+        owner = &slots[i];
+        ei = k;
+        break;
+      }
+  }
+  if (!owner) sh3_hard_error("rt response with no owner", NULL);
+  struct sh5_trent e = owner->trq[ei];
+  owner->trq[ei] = owner->trq[--owner->trq_count];
+  struct lp_lgpu_warp_state *w = &owner->w;
+  if (rp->status != LGPU_RT_STATUS_OK)
+    sh3_hard_error("rt candidate/fault response (outside the "
+                   "pinned opaque subset)", owner);
+  const uint32_t gone = e.part & (w->exec_killed | w->exec_exited);
+  for (unsigned l = 0; l < 32; l++) {
+    if (!(e.part & (1u << l)) || (gone & (1u << l))) continue;
+    const uint32_t *words = (const uint32_t *)&rp->lanes[l];
+    for (unsigned c = 0; c < 8; c++)
+      w->f[l][e.base + c] = sh_box_f32_bits(words[c]);
+  }
+  for (unsigned c = 0; c < 8; c++)
+    w->pend_f &= ~(1u << (e.base + c));
+  w->trace_out--;
+  owner->wake = 1;
+}
+
+static int sh5_poll_responses(void) {
+  int n = 0;
+  for (;;) {
+    uint32_t t = rt_resp_ring->tail;
+    if (t == rt_resp_ring->head) break;
+    struct lgpu_rt_resp rp = rt_resp_slots[t % rt_resp_ring->n_entries];
+    __sync_synchronize();
+    rt_resp_ring->tail = t + 1;
+    sh5_install_response(&rp);
+    n++;
+  }
+  return n;
+}
+
 // Launch one v2 dispatch into a free slot (the M2 run_vs2/run_fs2
 // setup, made per-slot: CSR file, param block, stack arena).
 static void sh3_launch(struct sh3_slot *s, const struct lgpu_sh2_req *q) {
@@ -512,6 +646,8 @@ static void sh3_launch(struct sh3_slot *s, const struct lgpu_sh2_req *q) {
   s->parked = 0;
   s->wake = 1;
   s->tq_count = 0;
+  s->trq_count = 0;
+  s->ds5 = NULL;
   s->state = SH3_ACTIVE;
   struct lp_lgpu_warp_state *w = &s->w;
   if (q->stage == LGPU_SH_VS) {
@@ -553,6 +689,25 @@ static void sh3_launch(struct sh3_slot *s, const struct lgpu_sh2_req *q) {
       s->params[LGPU_PARAM_FS_CONST_BASE_QW] =
           (uint64_t)(uintptr_t)GPU(ext->const_off);
     }
+    if (ds->reserved[2] & LGPU_M5_DS_RT) {
+      // M5: the v5 ext stacks after the M3 const ext (milestone
+      // order). Publish the FS SSBO bases (param qwords 52+) and
+      // the TLAS handle (param qword 4 + as_slot, a device
+      // address like every other memory base).
+      const uint8_t *extp = GPU(q->draw_state_off) +
+          sizeof(struct lgpu_draw_state) +
+          ((ds->reserved[2] & LGPU_M3_DS_CONST)
+               ? sizeof(struct lgpu_draw_state3_ext) : 0);
+      const struct lgpu_draw_state5_ext *ext5 =
+          (const struct lgpu_draw_state5_ext *)extp;
+      s->ds5 = ext5;
+      for (unsigned b = 0; b < 8; b++)
+        if (ext5->ssbo_off[b])
+          s->params[LGPU_PARAM_FS_SSBO_BASE_QW + b] =
+              (uint64_t)(uintptr_t)GPU(ext5->ssbo_off[b]);
+      s->params[4 + ext5->as_slot] =
+          (uint64_t)(uintptr_t)GPU(ext5->tlas_off);
+    }
     float *pos = (float *)&s->params[LGPU_PARAM_FS_POS_QW];
     for (int i = 0; i < 6; i++) pos[i] = q->pos_a0[i];
     s->csr.stage = 1;
@@ -580,6 +735,8 @@ static void sh3_launch(struct sh3_slot *s, const struct lgpu_sh2_req *q) {
     w->interp_w_dady = q->w_dady;
     w->tex_op = sh3_tex_op;
     w->tex_opaque = s;
+    w->trace_op = sh5_trace_op;
+    w->trace_opaque = s;
     w->tex_img_table = GPU(ds->img_table_off);
     w->tex_img_table_bytes = ds->img_table_bytes;
     w->tex_samp_table = GPU(ds->samp_table_off);
@@ -615,6 +772,7 @@ static int sh3_service(void) {
   int any = 0;
   int progress = 0;
   if (sh3_poll_responses()) progress = 1;
+  if (sh5_poll_responses()) progress = 1;
   for (unsigned i = 0; i < LGPU_SH3_SLOTS; i++)
     if (slots[i].state != SH3_FREE) any = 1;
   // Launch.
@@ -648,6 +806,12 @@ static int sh3_service(void) {
         STAT(14)++;
         break;
       }
+    for (unsigned j = 0; j < LGPU_SH3_SLOTS; j++)
+      if (j != i && slots[j].state == SH3_ACTIVE && slots[j].parked &&
+          slots[j].w.trace_out > 0) {
+        m5_stat->slices_while_parked++;
+        break;
+      }
     const uint32_t *prog = (const uint32_t *)(GPU(s->q.bundle_off) +
         (s->q.stage == LGPU_SH_VS ? s->b->vs_off : s->b->fs_off));
     const unsigned words = s->q.stage == LGPU_SH_VS ? s->b->vs_words
@@ -663,7 +827,14 @@ static int sh3_service(void) {
     } else if (rc == LP_LGPU_RUN_TEXWAIT) {
       s->parked = 1;
       switch (s->w.exec_park_cause) {
-        case LP_LGPU_PARK_SCORE: STAT(9)++; break;
+        case LP_LGPU_PARK_SCORE:
+          STAT(9)++;
+          // A scoreboard park on a warp with trace queries
+          // outstanding counts as a trace park (the pend bits are
+          // shared; the M5 workloads never mix tex and trace in
+          // one warp, so the attribution is exact there).
+          if (s->w.trace_out > 0) m5_stat->trace_parks++;
+          break;
         case LP_LGPU_PARK_DRAIN: STAT(11)++; break;
         case LP_LGPU_PARK_FULL:  STAT(12)++; break;
         default: break;
@@ -790,8 +961,17 @@ static void sh4_run_workgroup(const struct lgpu_sh4_req *q) {
   memset(params, 0, sizeof(params));
   for (uint32_t i = 0; i < d->n_ssbo && i < 32; i++)
     params[i] = (uint64_t)(uintptr_t)GPU(d->ssbo[i].buf_off);
-  params[32] = (uint64_t)(uintptr_t)(GPU(q->desc_off) +
-                 offsetof(struct lgpu_cs_desc, push));
+  if (d->reserved0 & LGPU_M5_DESC_PUSH_EXT) {
+    // M5: the push bytes live in GPU space (the BVH build kernels'
+    // argument blocks exceed the 16-byte inline push); the desc's
+    // reserved[0..1] carry their GPU offset (lgpu_m5.h).
+    uint64_t poff;
+    memcpy(&poff, d->reserved, sizeof(poff));
+    params[32] = (uint64_t)(uintptr_t)GPU(poff);
+  } else {
+    params[32] = (uint64_t)(uintptr_t)(GPU(q->desc_off) +
+                   offsetof(struct lgpu_cs_desc, push));
+  }
   params[33] = (uint64_t)(uintptr_t)GPU(LGPU_GPU_OFF_CS_HEAP);
   __sync_synchronize();
 
@@ -942,6 +1122,13 @@ int main(int argc, char **argv) {
   sh4_slots = (struct lgpu_sh4_req *)(GPU(LGPU_GPU_OFF_Q4_SH) +
                                       sizeof(*sh4_ring));
   tex_resp_ring = (struct lgpu_ring_hdr *)GPU(LGPU_GPU_OFF_Q2_TEXRESP);
+  rt_req_ring = (struct lgpu_ring_hdr *)GPU(LGPU_GPU_OFF_RTREQ);
+  rt_req_slots = (struct lgpu_rt_req *)(GPU(LGPU_GPU_OFF_RTREQ) +
+                                        sizeof(*rt_req_ring));
+  rt_resp_ring = (struct lgpu_ring_hdr *)GPU(LGPU_GPU_OFF_RTRESP);
+  rt_resp_slots = (struct lgpu_rt_resp *)(GPU(LGPU_GPU_OFF_RTRESP) +
+                                          sizeof(*rt_resp_ring));
+  m5_stat = (struct lgpu_m5_stat *)GPU(LGPU_GPU_OFF_M5STAT);
   tex_resp_slots = (struct lgpu_tex_resp *)(GPU(LGPU_GPU_OFF_Q2_TEXRESP) +
                                             sizeof(*tex_resp_ring));
 
