@@ -26,6 +26,7 @@
 #include <stddef.h>
 #include "../common/lgpu_m1.h"
 #include "../common/lgpu_m2.h"
+#include "../common/lgpu_m4.h"
 #include "hal.h"
 
 // No libc in the bare-metal build; the two helpers we need.
@@ -506,6 +507,168 @@ static uint32_t exec_submission(const struct lgpu_submission *sub) {
   return draws ? LGPU_DONE_OK : LGPU_DONE_BAD_MAGIC;
 }
 
+
+// ------------------------------------------------------------ M4 compute
+// DISPATCH submissions (LGPU_SUBMIT_OP_DISPATCH): the v2 packet
+// set plus LGPU_PKT4_DISPATCH. A DISPATCH names a lgpu_cs_desc
+// control record in GPU DRAM (built by MEM4, fetched in place);
+// EXEC issues the dispatch's workgroups to SH over Q4_SH in
+// batches of LGPU_M4_BATCH — the D3 quantum. Draw packets and
+// DISPATCH packets interleave at packet boundaries in one stream:
+// the geometry/tile machinery above runs exactly as at M2 between
+// dispatches, and each dispatch drains fully before the next
+// packet is decoded.
+//
+// Ordering (G2 + the plan's M4 sentence): the bulk buffers the
+// dispatch reads start in host space and migrate via Copy Engine
+// jobs MEM4 posts AFTER this submission. The submission carries
+// the DMA watermark (reserved[3]): the LGPU_REG_DMA_STATUS value
+// that must be reached before the first DISPATCH executes. EXEC
+// waits for it here — the firmware is the ordering authority —
+// and records the observed counts in lgpu_cs_stat as evidence.
+static uint32_t cs_seq = 7000;
+static int cs_watermark_done;
+
+static int exec4_dispatch(const struct lgpu_submission *sub,
+                          uint64_t desc_off) {
+  const struct lgpu_cs_desc *d =
+      (const struct lgpu_cs_desc *)GPU(desc_off);
+  if (d->magic != LGPU_CS_DESC_MAGIC) { fw_fail(33); return -1; }
+  if (!cs_watermark_done) {
+    cs_watermark_done = 1;
+    const uint32_t wm = sub->reserved[3];
+    struct lgpu_cs_stat *cs =
+        (struct lgpu_cs_stat *)GPU(LGPU_GPU_OFF_CS_STAT);
+    cs->fw_watermark = wm;
+    if (wm) {
+      uint32_t polls = 0;
+      for (uint64_t i = 0; i < 4000000000ull; i++) {
+        if (hal_reg_read(LGPU_REG_DMA_STATUS) >= wm) break;
+        polls++;
+        if (i == 3999999999ull) { fw_fail(31); return -1; }
+      }
+      cs->fw_wait_polls = polls;
+      cs->fw_status_dispatch = hal_reg_read(LGPU_REG_DMA_STATUS);
+      hal_fence();
+    }
+  }
+  const uint32_t gx = d->grid[0], gy = d->grid[1], gz = d->grid[2];
+  const uint64_t total = (uint64_t)gx * gy * gz;
+  if (total == 0 || total > (1ull << 22)) { fw_fail(34); return -1; }
+  struct lgpu_cs_stat *cs =
+      (struct lgpu_cs_stat *)GPU(LGPU_GPU_OFF_CS_STAT);
+  volatile uint64_t *wg_done = &cs->wg_done;
+  const uint64_t base = *wg_done;
+  uint64_t pushed = 0;
+  while (pushed < total) {
+    uint64_t batch = total - pushed;
+    if (batch > LGPU_M4_BATCH) batch = LGPU_M4_BATCH;
+    for (uint64_t i = 0; i < batch; i++) {
+      const uint64_t lin = pushed + i;
+      struct lgpu_sh4_req r;
+      memset(&r, 0, sizeof(r));
+      r.type = LGPU_SH4_CS_WG;
+      r.seq = ++cs_seq;
+      r.desc_off = desc_off;
+      r.wgid[0] = (uint32_t)(lin % gx);
+      r.wgid[1] = (uint32_t)((lin / gx) % gy);
+      r.wgid[2] = (uint32_t)(lin / ((uint64_t)gx * gy));
+      r.wg_linear = (uint32_t)lin;
+      ring_push(LGPU_GPU_OFF_Q4_SH, &r, sizeof(r));
+      hal_reg_write(DB(LGPU_BLK_SH), r.seq);
+    }
+    pushed += batch;
+    // Drain the batch before issuing the next (the batch is the
+    // D3 quantum; the ring can never hold more than one batch).
+    for (uint64_t i = 0; i < 4000000000ull; i++) {
+      if (*wg_done >= base + pushed) break;
+      if (REG(DBST(LGPU_BLK_SH)) == 0xDEAD) { fw_fail(32); return -1; }
+      if (i == 3999999999ull) { fw_fail(32); return -1; }
+    }
+  }
+  return 0;
+}
+
+static uint32_t exec_submission4(const struct lgpu_submission *sub) {
+  uint64_t cmd_off = (uint64_t)sub->reserved[0] |
+                     ((uint64_t)sub->reserved[1] << 32);
+  uint32_t cmd_len = sub->reserved[2];
+  const struct lgpu_packet *pkts = (const struct lgpu_packet *)GPU(cmd_off);
+  struct exec2_state st;
+  memset(&st, 0, sizeof(st));
+  cs_watermark_done = 0;
+  uint32_t draws = 0, dispatches = 0;
+  for (uint32_t i = 0; i * sizeof(struct lgpu_packet) < cmd_len; i++) {
+    const struct lgpu_packet *p = &pkts[i];
+    switch (p->opcode) {
+      case LGPU_PKT_END:
+        if (exec2_drain_d2() != 0) { fw_fail(21); return LGPU_DONE_BAD_MAGIC; }
+        if (draws + dispatches != sub->n_draws) { fw_fail(35); return LGPU_DONE_BAD_MAGIC; }
+        return (draws + dispatches) ? LGPU_DONE_OK : LGPU_DONE_BAD_MAGIC;
+      case LGPU_PKT_SET_BUNDLE:
+        st.bundle_off = p->a;
+        break;
+      case LGPU_PKT_SET_VBUF:
+        st.vbuf_off = p->a;
+        st.vbuf_bytes = (uint32_t)p->b;
+        st.vstride = (uint32_t)p->c;
+        break;
+      case LGPU_PKT2_SET_IBUF:
+        st.ibuf_off = p->a;
+        break;
+      case LGPU_PKT2_SET_DRAWSTATE:
+        st.draw_state_off = p->a;
+        break;
+      case LGPU_PKT2_SET_PASS:
+        st.pass_depth = (uint32_t)p->a & 1u;
+        memcpy(&st.pass_depth_clear, &p->b, 4);
+        break;
+      case LGPU_PKT2_SET_ELEMS: {
+        const uint32_t ea = (uint32_t)p->a, eb = (uint32_t)(p->a >> 32);
+        const uint32_t ec = (uint32_t)p->b, ed = (uint32_t)(p->b >> 32);
+        memcpy(&st.elems[0], &ea, 4);
+        memcpy(&st.elems[1], &eb, 4);
+        memcpy(&st.elems[2], &ec, 4);
+        memcpy(&st.elems[3], &ed, 4);
+        st.n_elems = (uint32_t)p->c;
+        break;
+      }
+      case LGPU_PKT_SET_VIEWPORT: {
+        const uint32_t *fa = (const uint32_t *)&p->a;
+        const uint32_t *fb = (const uint32_t *)&p->b;
+        const uint32_t *fc = (const uint32_t *)&p->c;
+        float *sc = st.vp_scale, *tr = st.vp_translate;
+        memcpy(&sc[0], &fa[0], 4); memcpy(&sc[1], &fa[1], 4);
+        memcpy(&sc[2], &fb[0], 4); memcpy(&tr[0], &fb[1], 4);
+        memcpy(&tr[1], &fc[0], 4); memcpy(&tr[2], &fc[1], 4);
+        break;
+      }
+      case LGPU_PKT_CLEAR:
+        if (exec2_drain_d2() != 0) { fw_fail(22); return LGPU_DONE_BAD_MAGIC; }
+        if (exec2_clear(&st, p->a, p->b) != 0) { fw_fail(23); return LGPU_DONE_BAD_MAGIC; }
+        break;
+      case LGPU_PKT2_DRAW_INDEXED:
+        if (exec2_geom(&st, p, 1) != 0) { fw_fail(24); return LGPU_DONE_BAD_MAGIC; }
+        draws++;
+        break;
+      case LGPU_PKT2_DRAW:
+        if (exec2_geom(&st, p, 0) != 0) { fw_fail(24); return LGPU_DONE_BAD_MAGIC; }
+        draws++;
+        break;
+      case LGPU_PKT4_DISPATCH:
+        if (exec4_dispatch(sub, p->a) != 0) return LGPU_DONE_BAD_MAGIC;
+        dispatches++;
+        break;
+      default:
+        fw_fail(25);
+        return LGPU_DONE_BAD_MAGIC;
+    }
+  }
+  if (exec2_drain_d2() != 0) { fw_fail(26); return LGPU_DONE_BAD_MAGIC; }
+  if (draws + dispatches != sub->n_draws) { fw_fail(35); return LGPU_DONE_BAD_MAGIC; }
+  return (draws + dispatches) ? LGPU_DONE_OK : LGPU_DONE_BAD_MAGIC;
+}
+
 static void consume(const struct lgpu_ct_msg *m) {
   struct lgpu_completion comp;
   memset(&comp, 0, sizeof(comp));
@@ -521,6 +684,14 @@ static void consume(const struct lgpu_ct_msg *m) {
       comp.status = LGPU_DONE_BAD_MAGIC;
     } else if (sub->opcode == LGPU_SUBMIT_OP_DRAW2) {
       comp.status = exec_submission2(sub);
+      comp.n_draws_executed = (comp.status == LGPU_DONE_OK)
+                                  ? sub->n_draws : 0;
+    } else if (sub->opcode == LGPU_SUBMIT_OP_DISPATCH) {
+      struct lgpu_cs_stat *cs =
+          (struct lgpu_cs_stat *)GPU(LGPU_GPU_OFF_CS_STAT);
+      cs->fw_status_consume = hal_reg_read(LGPU_REG_DMA_STATUS);
+      hal_fence();
+      comp.status = exec_submission4(sub);
       comp.n_draws_executed = (comp.status == LGPU_DONE_OK)
                                   ? sub->n_draws : 0;
     } else {
