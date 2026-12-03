@@ -44,24 +44,13 @@
 #include <sys/mman.h>
 
 #include "../common/lgpu_m2.h"
+#define LGPU_BUS_GLOBALS
+#include "../common/lgpu_bus.h"
 
-static uint8_t *gpu_sp;
-static volatile uint32_t *regs;
 static struct lgpu_stats *stats;
 
-static uint8_t *map_file(const char *path, size_t size) {
-  int fd = open(path, O_RDWR);
-  if (fd < 0) { perror(path); exit(1); }
-  void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-  if (p == MAP_FAILED) { perror("mmap"); exit(1); }
-  close(fd);
-  return (uint8_t *)p;
-}
 
-#define GPU(off) (gpu_sp + (off))
 #define STAT(i) (stats->c[i])
-#define DB(b) (regs[(LGPU_REG_BLOCK_DB + 8 * (b)) / 4])
-#define DBST(b) (regs[(LGPU_REG_BLOCK_DB + 8 * (b) + 4) / 4])
 
 // VS scratch lives in the arena2 tail past the prim slots:
 // HDR_SIZE + MAX_PRIMS * PRIM_SIZE = 0x3C1000; two 64 KiB record
@@ -210,7 +199,7 @@ static void setup_tri(uint32_t prim_id, const struct cvert v_in[3],
   }
   uint64_t slot_off = q->arena_off + LGPU_ARENA2_HDR_SIZE +
                       (uint64_t)prim_id * LGPU_ARENA2_PRIM_SIZE;
-  struct lgpu_setup_rec2 *s = (struct lgpu_setup_rec2 *)GPU(slot_off);
+  struct lgpu_setup_rec2 *s = (struct lgpu_setup_rec2 *)lgpu_bus_ptr(LGPU_BUS_GPU, slot_off, sizeof(struct lgpu_setup_rec2));
   memset(s, 0, sizeof(*s));
   s->draw_state_off = q->draw_state_off;
   s->depth_mode = ds->depth_mode;
@@ -322,7 +311,7 @@ static void setup_tri(uint32_t prim_id, const struct cvert v_in[3],
   if (s->bbox[3] >= (int)LGPU_FB_H) s->bbox[3] = LGPU_FB_H - 1;
 
   struct lgpu_tile_entry *tiles =
-      (struct lgpu_tile_entry *)GPU(slot_off + LGPU_ARENA2_TILES_OFF);
+      (struct lgpu_tile_entry *)lgpu_bus_ptr(LGPU_BUS_GPU, slot_off + LGPU_ARENA2_TILES_OFF, sizeof(struct lgpu_tile_entry));
   uint32_t n = 0;
   for (uint32_t ty = (uint32_t)s->bbox[1] / LGPU_TILE;
        ty <= (uint32_t)s->bbox[3] / LGPU_TILE; ty++)
@@ -358,9 +347,9 @@ static int run_vs_warp(const struct lgpu_geom2_req *q, uint32_t voff,
   sr->count = count;
   __sync_synchronize();
   sh2_ring->head = head + 1;
-  DB(LGPU_BLK_SH) = seq;
-  for (int i = 0; i < 60000 && DBST(LGPU_BLK_SH) != seq; i++) usleep(100);
-  if (DBST(LGPU_BLK_SH) != seq) {
+  lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_SH), seq);
+  for (int i = 0; i < 60000 && lgpu_bus_reg_rd(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_SH) + 4) != seq; i++) usleep(100);
+  if (lgpu_bus_reg_rd(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_SH) + 4) != seq) {
     fprintf(stderr, "lgpu_geom2: SH VS dispatch timed out / faulted\n");
     return -1;
   }
@@ -369,7 +358,7 @@ static int run_vs_warp(const struct lgpu_geom2_req *q, uint32_t voff,
 
 static int do_draw(const struct lgpu_geom2_req *q) {
   const struct lgpu_bundle_hdr *b =
-      (const struct lgpu_bundle_hdr *)GPU(q->bundle_off);
+      (const struct lgpu_bundle_hdr *)lgpu_bus_ptr(LGPU_BUS_GPU, q->bundle_off, sizeof(const struct lgpu_bundle_hdr));
   if (b->magic != LGPU_BUNDLE_MAGIC) return -1;
   const int n_channels = (int)b->interp_channels;
   if (n_channels < 0 || n_channels > 4) return -1;
@@ -384,15 +373,15 @@ static int do_draw(const struct lgpu_geom2_req *q) {
     return -1;
   }
   const struct lgpu_draw_state *ds =
-      (const struct lgpu_draw_state *)GPU(q->draw_state_off);
-  struct lgpu_arena2_hdr *ah = (struct lgpu_arena2_hdr *)GPU(q->arena_off);
+      (const struct lgpu_draw_state *)lgpu_bus_ptr(LGPU_BUS_GPU, q->draw_state_off, sizeof(const struct lgpu_draw_state));
+  struct lgpu_arena2_hdr *ah = (struct lgpu_arena2_hdr *)lgpu_bus_ptr(LGPU_BUS_GPU, q->arena_off, sizeof(struct lgpu_arena2_hdr));
   if (ah->magic != LGPU_ARENA2_MAGIC) return -1;
   uint32_t prim_id = ah->n_prims;
   const uint32_t prim_base = prim_id;
 
   // ---- VF: the whole vertex buffer -> S9 records.
-  float *rec = (float *)GPU(VSIN2_OFF);
-  const uint8_t *vb = GPU(q->vbuf_off);
+  float *rec = (float *)lgpu_bus_ptr(LGPU_BUS_GPU, VSIN2_OFF, sizeof(float));
+  const uint8_t *vb = lgpu_bus_ptr(LGPU_BUS_GPU, q->vbuf_off, 1);
   for (uint32_t i = 0; i < q->vcount; i++) {
     const uint8_t *v = vb + (size_t)i * q->vstride;
     float *r = rec + i * 8;
@@ -410,9 +399,9 @@ static int do_draw(const struct lgpu_geom2_req *q) {
     const uint32_t chunk = q->vcount - base < 32 ? q->vcount - base : 32;
     if (run_vs_warp(q, base, chunk, geom_seq++) != 0) return -1;
   }
-  const float *outs = (const float *)GPU(VSOUT2_OFF);
+  const float *outs = (const float *)lgpu_bus_ptr(LGPU_BUS_GPU, VSOUT2_OFF, sizeof(const float));
   const uint32_t *ib = q->icount
-      ? (const uint32_t *)GPU(q->ibuf_off) : NULL;
+      ? (const uint32_t *)lgpu_bus_ptr(LGPU_BUS_GPU, q->ibuf_off, sizeof(const uint32_t)) : NULL;
   // Assembly stream length: indexed draws consume icount indices;
   // non-indexed draws consume (vcount - first_vertex) vertices --
   // vcount is the buffer-space end (first_vertex + count) so the
@@ -452,7 +441,7 @@ static int do_draw(const struct lgpu_geom2_req *q) {
       // trivially outside one plane: zero-tile prim slot
       uint64_t slot_off = q->arena_off + LGPU_ARENA2_HDR_SIZE +
                           (uint64_t)prim_id * LGPU_ARENA2_PRIM_SIZE;
-      struct lgpu_setup_rec2 *s = (struct lgpu_setup_rec2 *)GPU(slot_off);
+      struct lgpu_setup_rec2 *s = (struct lgpu_setup_rec2 *)lgpu_bus_ptr(LGPU_BUS_GPU, slot_off, sizeof(struct lgpu_setup_rec2));
       memset(s, 0, sizeof(*s));
       s->draw_state_off = q->draw_state_off;
       s->n_tiles = 0;
@@ -493,19 +482,19 @@ int main(int argc, char **argv) {
     fprintf(stderr, "usage: lgpu_geom2 <gpu_space> <regfile>\n");
     return 2;
   }
-  gpu_sp = map_file(argv[1], LGPU_GPU_SPACE_SIZE);
-  regs = (volatile uint32_t *)map_file(argv[2], LGPU_REGFILE_SIZE);
-  stats = (struct lgpu_stats *)GPU(LGPU_GPU_OFF_STATS +
-                                   128 * LGPU_BLK_GEOM);
+  lgpu_bus_init(LGPU_BUS_MAP_GPU | LGPU_BUS_MAP_REG,
+                  NULL, argv[1], argv[2]);
+  stats = (struct lgpu_stats *)lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_STATS +
+                                   128 * LGPU_BLK_GEOM, sizeof(struct lgpu_stats));
   struct lgpu_ring_hdr *ring =
-      (struct lgpu_ring_hdr *)GPU(LGPU_GPU_OFF_Q2_GEOM);
+      (struct lgpu_ring_hdr *)lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_Q2_GEOM, sizeof(struct lgpu_ring_hdr));
   struct lgpu_geom2_req *slots =
-      (struct lgpu_geom2_req *)(GPU(LGPU_GPU_OFF_Q2_GEOM) + sizeof(*ring));
-  sh2_ring = (struct lgpu_ring_hdr *)GPU(LGPU_GPU_OFF_Q2_SH);
-  sh2_slots = (struct lgpu_sh2_req *)(GPU(LGPU_GPU_OFF_Q2_SH) +
+      (struct lgpu_geom2_req *)(lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_Q2_GEOM, sizeof(struct lgpu_geom2_req)) + sizeof(*ring));
+  sh2_ring = (struct lgpu_ring_hdr *)lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_Q2_SH, sizeof(struct lgpu_ring_hdr));
+  sh2_slots = (struct lgpu_sh2_req *)(lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_Q2_SH, sizeof(struct lgpu_sh2_req)) +
                                      sizeof(*sh2_ring));
 
-  DBST(LGPU_BLK_GEOM) = 1;
+  lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_GEOM) + 4, 1);
   fprintf(stderr, "lgpu_geom2: ready\n");
   for (;;) {
     uint32_t tail = ring->tail;
@@ -516,11 +505,11 @@ int main(int argc, char **argv) {
     if (q.type != 2 || do_draw(&q) != 0) {
       fprintf(stderr, "lgpu_geom2: HARD ERROR on draw seq %u\n", q.seq);
       STAT(LGPU_STAT_ERR)++;
-      DBST(LGPU_BLK_GEOM) = 0xDEAD;
+      lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_GEOM) + 4, 0xDEAD);
       return 1;
     }
     STAT(LGPU_STAT_REQ)++;
-    DBST(LGPU_BLK_GEOM) = q.seq;
+    lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_GEOM) + 4, q.seq);
   }
   return 0;
 }

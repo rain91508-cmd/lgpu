@@ -21,27 +21,22 @@
 #include <sys/stat.h>
 
 #include "../common/lgpu_block.h"
+#define LGPU_BUS_GLOBALS
+#include "../common/lgpu_bus.h"
 #include "../common/lgpu_m4.h"
 
-static uint8_t *map_file(const char *path, size_t size, int *fd_out) {
-  int fd = open(path, O_RDWR);
-  if (fd < 0) { perror(path); exit(1); }
-  void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-  if (p == MAP_FAILED) { perror("mmap"); exit(1); }
-  *fd_out = fd;
-  return (uint8_t *)p;
-}
 
-static uint8_t *host_sp, *gpu_sp;
-static volatile uint32_t *regs;
 static FILE *audit;
 
+/* Job descriptors are untrusted input: a bad space or range
+ * faults the JOB (LGPU_JOB_ERROR), never the engine — so
+ * job-driven accesses use the bus's non-faulting form. The space
+ * check stays explicit: a job may name the host or GPU space
+ * only, never the register page. */
 static uint8_t *space_ptr(uint32_t space, uint64_t off, uint64_t len) {
-  if (space == LGPU_SPACE_HOST && off + len <= LGPU_HOST_SPACE_SIZE)
-    return host_sp + off;
-  if (space == LGPU_SPACE_GPU && off + len <= LGPU_GPU_SPACE_SIZE)
-    return gpu_sp + off;
-  return NULL;
+  if (space != LGPU_SPACE_HOST && space != LGPU_SPACE_GPU)
+    return NULL;
+  return lgpu_bus_try_ptr(space, off, len);
 }
 
 static void audit_line(const struct lgpu_dma_job *j, const char *result) {
@@ -79,10 +74,10 @@ static uint32_t run_job(struct lgpu_dma_job *j) {
       // Post the message into the H2G ring (single producer: this
       // block is the only writer of the H2G head).
       struct lgpu_ct_header *h =
-          (struct lgpu_ct_header *)(gpu_sp + LGPU_GPU_OFF_CT_H2G);
+          (struct lgpu_ct_header *)(lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_CT_H2G, sizeof(struct lgpu_ct_header)));
       struct lgpu_ct_msg *slots =
-          (struct lgpu_ct_msg *)(gpu_sp + LGPU_GPU_OFF_CT_H2G +
-                                 sizeof(struct lgpu_ct_header));
+          (struct lgpu_ct_msg *)(lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_CT_H2G +
+                                 sizeof(struct lgpu_ct_header), sizeof(struct lgpu_ct_msg)));
       uint32_t head = h->head;
       if (head - h->tail >= LGPU_CT_N) return LGPU_JOB_ERROR;
       slots[head % LGPU_CT_N] = j->ct_msg;
@@ -110,7 +105,7 @@ static uint32_t run_job(struct lgpu_dma_job *j) {
     }
     case LGPU_DMA_CT_ACK: {
       struct lgpu_ct_header *h =
-          (struct lgpu_ct_header *)(gpu_sp + LGPU_GPU_OFF_CT_G2H);
+          (struct lgpu_ct_header *)(lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_CT_G2H, sizeof(struct lgpu_ct_header)));
       h->tail = h->head;
       return LGPU_JOB_DONE;
     }
@@ -124,21 +119,20 @@ int main(int argc, char **argv) {
     fprintf(stderr, "usage: lgpu_dma <host_space> <gpu_space> <regfile> <audit_log>\n");
     return 2;
   }
-  int fd;
-  host_sp = map_file(argv[1], LGPU_HOST_SPACE_SIZE, &fd);
-  gpu_sp = map_file(argv[2], LGPU_GPU_SPACE_SIZE, &fd);
-  regs = (volatile uint32_t *)map_file(argv[3], LGPU_REGFILE_SIZE, &fd);
+  lgpu_bus_init(LGPU_BUS_MAP_HOST | LGPU_BUS_MAP_GPU |
+                    LGPU_BUS_MAP_REG,
+                  argv[1], argv[2], argv[3]);
   audit = fopen(argv[4], "a");
   if (!audit) { perror("audit log"); return 1; }
 
   struct lgpu_dma_header *ring =
-      (struct lgpu_dma_header *)(host_sp + LGPU_HOST_OFF_DMA_RING);
+      (struct lgpu_dma_header *)(lgpu_bus_ptr(LGPU_BUS_HOST, LGPU_HOST_OFF_DMA_RING, sizeof(struct lgpu_dma_header)));
   struct lgpu_dma_job *jobs =
-      (struct lgpu_dma_job *)(host_sp + LGPU_HOST_OFF_DMA_RING +
-                              sizeof(struct lgpu_dma_header));
+      (struct lgpu_dma_job *)(lgpu_bus_ptr(LGPU_BUS_HOST, LGPU_HOST_OFF_DMA_RING +
+                              sizeof(struct lgpu_dma_header), sizeof(struct lgpu_dma_job)));
 
   // Signal readiness in our per-block status slot.
-  regs[(LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_DMA + 4) / 4] = 1;
+  lgpu_bus_reg_wr((LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_DMA + 4), 1);
   fprintf(stderr, "lgpu_dma: ready\n");
 
   uint32_t completed = 0;
@@ -151,9 +145,9 @@ int main(int argc, char **argv) {
     __sync_synchronize();
     ring->tail = tail + 1;
     completed++;
-    regs[LGPU_REG_DMA_STATUS / 4] = completed;
-    regs[LGPU_REG_DMA_SEQ_ACK / 4] = j->seq;
-    regs[LGPU_REG_IRQ_PENDING / 4] |= LGPU_IRQ_DMA;
+    lgpu_bus_reg_wr(LGPU_REG_DMA_STATUS, completed);
+    lgpu_bus_reg_wr(LGPU_REG_DMA_SEQ_ACK, j->seq);
+    lgpu_bus_reg_wr(LGPU_REG_IRQ_PENDING, lgpu_bus_reg_rd(LGPU_REG_IRQ_PENDING) | (LGPU_IRQ_DMA));
     audit_line(j, st == LGPU_JOB_DONE ? "done" : "error");
   }
   return 0;

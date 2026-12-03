@@ -7,6 +7,7 @@
  */
 
 #include "lgpu_trav.h"
+#include "../common/lgpu_bus.h"
 
 #include <float.h>
 #include <math.h>
@@ -42,27 +43,26 @@
 
 #define TRAV_STACK_MAX 64
 
+/* All AS memory reads go through the unified bus API (GPU
+ * space); the addresses are GPU-space offsets throughout. */
 static uint32_t
-rd32(const uint8_t *space, uint64_t addr)
+rd32(uint64_t addr)
 {
-   uint32_t v;
-   memcpy(&v, space + addr, 4);
-   return v;
+   return lgpu_bus_rd32(LGPU_BUS_GPU, addr);
 }
 
 static uint64_t
-rd64(const uint8_t *space, uint64_t addr)
+rd64(uint64_t addr)
 {
-   uint64_t v;
-   memcpy(&v, space + addr, 8);
-   return v;
+   return lgpu_bus_rd64(LGPU_BUS_GPU, addr);
 }
 
 static float
-rdf(const uint8_t *space, uint64_t addr)
+rdf(uint64_t addr)
 {
    float v;
-   memcpy(&v, space + addr, 4);
+   uint32_t bits = lgpu_bus_rd32(LGPU_BUS_GPU, addr);
+   memcpy(&v, &bits, 4);
    return v;
 }
 
@@ -87,7 +87,7 @@ mul_vec3_mat(const float vec[3], const float m[3][4], int translation,
  * Returns the (nearer-first) child refs; unaccepted children are
  * BVH_INVALID_NODE. */
 static void
-intersect_ray_box(const uint8_t *space, uint64_t node_addr,
+intersect_ray_box(uint64_t node_addr,
                   const float origin[3], const float dir[3],
                   const float inv_dir_in[3], float ray_tmax,
                   uint32_t out_idx[2])
@@ -99,11 +99,11 @@ intersect_ray_box(const uint8_t *space, uint64_t node_addr,
       inv_dir[c] = (dir[c] == 0.0f) ? FLT_MAX : inv_dir_in[c];
 
    for (int i = 0; i < 2; i++) {
-      uint32_t child = rd32(space, node_addr + 48 + 4 * i);
+      uint32_t child = rd32(node_addr + 48 + 4 * i);
       float mn[3], mx[3];
       for (int c = 0; c < 3; c++) {
-         mn[c] = rdf(space, node_addr + i * 24 + c * 4);
-         mx[c] = rdf(space, node_addr + i * 24 + 12 + c * 4);
+         mn[c] = rdf(node_addr + i * 24 + c * 4);
+         mx[c] = rdf(node_addr + i * 24 + 12 + c * 4);
       }
       int min_x_not_nan = !(mn[0] != mn[0]);
       float bound0[3], bound1[3];
@@ -151,14 +151,14 @@ intersect_vertex(float v0_x, float v1_x, float v2_x)
 /* lvp_build_intersect_ray_tri (watertight). Result = (t, det, v, w)
  * with t = INFINITY when there is no intersection. */
 static void
-intersect_ray_tri(const uint8_t *space, uint64_t node_addr,
+intersect_ray_tri(uint64_t node_addr,
                   const float origin[3], const float dir[3],
                   float result[4])
 {
    float coords[3][3];
    for (int v = 0; v < 3; v++)
       for (int c = 0; c < 3; c++)
-         coords[v][c] = rdf(space, node_addr + v * 12 + c * 4);
+         coords[v][c] = rdf(node_addr + v * 12 + c * 4);
 
    result[0] = INFINITY;
    result[1] = 1.0f;
@@ -257,7 +257,7 @@ hit_is_opaque(uint32_t geometry_id_and_flags, uint32_t sbt_offset_and_flags,
 }
 
 int
-lgpu_trav_query(const uint8_t *space, uint64_t tlas,
+lgpu_trav_query(uint64_t tlas,
                 const float origin_in[3], const float dir_in[3],
                 float tmin, float tmax_in, uint32_t flags,
                 uint32_t cull_mask, struct lgpu_trav_hit *out,
@@ -326,7 +326,7 @@ lgpu_trav_query(const uint8_t *space, uint64_t tlas,
          uint32_t res[2];
          if (stats)
             stats->box_tests++;
-         intersect_ray_box(space, node_addr, origin, dir, inv_dir,
+         intersect_ray_box(node_addr, origin, dir, inv_dir,
                            closest_t, res);
          current_node = res[0];
          if (res[1] != BVH_INVALID_NODE) {
@@ -336,20 +336,20 @@ lgpu_trav_query(const uint8_t *space, uint64_t tlas,
          }
       } else if (node_type == BVH_NODE_INSTANCE) {
          cand_instance_addr = node_addr;
-         uint32_t cam = rd32(space, node_addr + 8);
-         uint32_t sbt = rd32(space, node_addr + 12);
+         uint32_t cam = rd32(node_addr + 8);
+         uint32_t sbt = rd32(node_addr + 12);
          sbt_offset_and_flags = sbt;
          if ((cam & (cull_mask << 24)) < (1u << 24))
             continue;
          if (stats)
             stats->instance_nodes++;
-         bvh_base = rd64(space, node_addr);
+         bvh_base = rd64(node_addr);
          stack_base = stack_ptr;
          current_node = BVH_ROOT_NODE;
          float wto[3][4];
          for (int i = 0; i < 3; i++)
             for (int j = 0; j < 4; j++)
-               wto[i][j] = rdf(space, node_addr + 16 + i * 16 + j * 4);
+               wto[i][j] = rdf(node_addr + 16 + i * 16 + j * 4);
          float o2[3], d2[3];
          mul_vec3_mat(origin_in, wto, 1, o2);
          mul_vec3_mat(dir_in, wto, 0, d2);
@@ -359,7 +359,7 @@ lgpu_trav_query(const uint8_t *space, uint64_t tlas,
             inv_dir[c] = 1.0f / d2[c];
          }
       } else if (node_type == BVH_NODE_AABB) {
-         uint32_t gflags = rd32(space, node_addr + 28);
+         uint32_t gflags = rd32(node_addr + 28);
          int opaque = hit_is_opaque(gflags, sbt_offset_and_flags, flags);
          int not_cull = (opaque ? no_cull_opaque : no_cull_no_opaque) &&
                         no_skip_aabbs;
@@ -369,20 +369,20 @@ lgpu_trav_query(const uint8_t *space, uint64_t tlas,
           * semantics (the shader would generate the intersection);
           * outside the pinned one-shot subset. */
          out->hit_word = 2;
-         out->primitive_id = rd32(space, node_addr + 24);
+         out->primitive_id = rd32(node_addr + 24);
          out->geometry_id = gflags & 0xFFFFFFu;
          out->instance_node_off =
             cand_instance_addr ? (uint32_t)(cand_instance_addr - tlas) : 0;
          out->instance_custom_index =
             cand_instance_addr
-               ? (rd32(space, cand_instance_addr + 8) & 0xFFFFFFu)
+               ? (rd32(cand_instance_addr + 8) & 0xFFFFFFu)
                : 0;
          return LGPU_TRAV_CANDIDATE;
       } else {  /* BVH_NODE_TRIANGLE */
          float result[4];
          if (stats)
             stats->tri_tests++;
-         intersect_ray_tri(space, node_addr, origin, dir, result);
+         intersect_ray_tri(node_addr, origin, dir, result);
          float t = result[0];
          if (!(t < closest_t))
             continue;
@@ -395,7 +395,7 @@ lgpu_trav_query(const uint8_t *space, uint64_t tlas,
                          (sbt_offset_and_flags & INST_CULL_DISABLE));
          if (!(tmin < t) || !not_cull)
             continue;
-         uint32_t gflags = rd32(space, node_addr + 44);
+         uint32_t gflags = rd32(node_addr + 44);
          int opaque = hit_is_opaque(gflags, sbt_offset_and_flags, flags);
          int class_ok = opaque ? no_cull_opaque : no_cull_no_opaque;
          if (!class_ok)
@@ -407,14 +407,14 @@ lgpu_trav_query(const uint8_t *space, uint64_t tlas,
             out->t = t;
             out->bary_u = result[2];
             out->bary_v = result[3];
-            out->primitive_id = rd32(space, node_addr + 40);
+            out->primitive_id = rd32(node_addr + 40);
             out->geometry_id = gflags & 0xFFFFFFu;
             out->instance_node_off =
                cand_instance_addr ? (uint32_t)(cand_instance_addr - tlas)
                                   : 0;
             out->instance_custom_index =
                cand_instance_addr
-                  ? (rd32(space, cand_instance_addr + 8) & 0xFFFFFFu)
+                  ? (rd32(cand_instance_addr + 8) & 0xFFFFFFu)
                   : 0;
             if (frontface)
                out->hit_word |= 0x100u;
@@ -425,7 +425,7 @@ lgpu_trav_query(const uint8_t *space, uint64_t tlas,
          closest_t = t;
          closest_u = result[2];
          closest_v = result[3];
-         closest_prim = rd32(space, node_addr + 40);
+         closest_prim = rd32(node_addr + 40);
          closest_geom_flags = gflags;
          closest_front = frontface;
          closest_instance_addr = cand_instance_addr;
@@ -447,7 +447,7 @@ lgpu_trav_query(const uint8_t *space, uint64_t tlas,
             : 0;
       out->instance_custom_index =
          closest_instance_addr
-            ? (rd32(space, closest_instance_addr + 8) & 0xFFFFFFu)
+            ? (rd32(closest_instance_addr + 8) & 0xFFFFFFu)
             : 0;
    }
    return LGPU_TRAV_OK;

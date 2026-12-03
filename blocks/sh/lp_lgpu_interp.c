@@ -11,7 +11,16 @@
  * scoped fences / syncwarp / endpgm park while tex stores are
  * outstanding (the implicit drains). The fork's sim copy is
  * unchanged; the divergence is deliberate — the block copy is the
- * SH execution engine, and its scheduler lives in lgpu_sh.c. */
+ * SH execution engine, and its scheduler lives in lgpu_sh.c.
+ *
+ * Bus conversion: this block copy diverges from the fork copy by
+ * the bus seam — guest loads/stores no longer translate through an
+ * identity map. SLM-aperture accesses stay direct (core-local
+ * SRAM), the shell's declared local windows (param block, stack
+ * arena) stay direct (core-local launch state), and every other
+ * guest address is a GPU-space offset served through the shell's
+ * lgpu_bus accessors (lp_lgpu_bus_load/store). The identity-map
+ * fallback is gone: an address in none of those classes faults. */
 /*
  * lp_lgpu_interp.c — LGPU Xlgpu warp interpreter (Mesa LGPU sim,
  * S1 + S2). See lp_lgpu_interp.h for the execution model. Encodings
@@ -88,15 +97,39 @@ sext(uint64_t v, unsigned bits)
    return (int64_t)((v ^ sign) - sign);
 }
 
-static uint8_t *
-translate(struct lp_lgpu_warp_state *w, uint64_t addr)
+/* Address classes, in order: the SLM aperture (core-local SRAM,
+ * served from the shim's scratch buffer); a declared local window
+ * (core-local launch state — the param block or the stack arena —
+ * whose guest address is the shell's own address for it); and
+ * everything else, which is a GPU-space offset served through the
+ * bus. in_local() returns the direct pointer for the first two
+ * classes and NULL for a bus address. There is no identity-map
+ * fallback: an address that fits no class is offered to the bus
+ * and faults there if it is outside the GPU space. */
+static bool
+in_local(struct lp_lgpu_warp_state *w, uint64_t addr, unsigned size,
+         uint8_t **out)
 {
    if (addr >= LP_LGPU_SLM_APERTURE_BASE &&
-       addr < LP_LGPU_SLM_APERTURE_BASE + w->slm_size && w->slm)
-      return w->slm + (addr - LP_LGPU_SLM_APERTURE_BASE);
-   if (w->mem_window && addr < (64ull << 20))
-      return w->mem_window + addr;
-   return (uint8_t *)(uintptr_t)addr;
+       addr < LP_LGPU_SLM_APERTURE_BASE + w->slm_size && w->slm) {
+      *out = w->slm + (addr - LP_LGPU_SLM_APERTURE_BASE);
+      return true;
+   }
+   if (w->local_param_size &&
+       addr >= w->local_param_addr &&
+       addr - w->local_param_addr < w->local_param_size &&
+       size <= w->local_param_size - (addr - w->local_param_addr)) {
+      *out = (uint8_t *)(uintptr_t)addr;
+      return true;
+   }
+   if (w->local_stack_size &&
+       addr >= w->local_stack_addr &&
+       addr - w->local_stack_addr < w->local_stack_size &&
+       size <= w->local_stack_size - (addr - w->local_stack_addr)) {
+      *out = (uint8_t *)(uintptr_t)addr;
+      return true;
+   }
+   return false;
 }
 
 static uint64_t
@@ -104,7 +137,11 @@ load_mem(struct lp_lgpu_warp_state *w, uint64_t addr, unsigned size,
          bool sign_extend)
 {
    uint64_t v = 0;
-   memcpy(&v, translate(w, addr), size);
+   uint8_t *p;
+   if (in_local(w, addr, size, &p))
+      memcpy(&v, p, size);
+   else
+      v = lp_lgpu_bus_load(addr, size);
    if (sign_extend) {
       if (size == 1)
          v = (uint64_t)(int64_t)(int8_t)v;
@@ -120,7 +157,11 @@ static void
 store_mem(struct lp_lgpu_warp_state *w, uint64_t addr, uint64_t v,
           unsigned size)
 {
-   memcpy(translate(w, addr), &v, size);
+   uint8_t *p;
+   if (in_local(w, addr, size, &p))
+      memcpy(p, &v, size);
+   else
+      lp_lgpu_bus_store(addr, v, size);
 }
 
 /* FP register helpers. f[] holds FLEN=64 values; 32-bit floats are

@@ -12,9 +12,12 @@
  * warp-uniform PC, an active mask, a hardware mask stack implementing
  * the spec's two-arrival reconvergence at setrecon points, a deferred
  * kill mask (dead lanes lose side effects but keep data flow), and an
- * exited mask (endpgm). Memory is identity-addressed host memory, with
- * the SLM aperture [0xFFFE_0000_0000, +slmsize) redirected to a
- * shim-provided scratch buffer.
+ * exited mask (endpgm). Memory: the SLM aperture
+ * [0xFFFE_0000_0000, +slmsize) redirects to a shim-provided scratch
+ * buffer; the shim's declared local windows (param block, stack
+ * arena — core-local launch state) are served directly; every other
+ * guest address is a GPU-space offset served through the bus
+ * accessors declared below (block copy only — see lp_lgpu_interp.c).
  */
 
 #ifndef LP_LGPU_INTERP_H
@@ -132,16 +135,18 @@ struct lp_lgpu_warp_state {
 
    uint8_t *slm;                   /**< SLM scratch (may be NULL) */
    uint32_t slm_size;
-   uint8_t *mem_window;            /**< M5: when non-NULL, guest
-                                    * addresses below the GPU space
-                                    * size are GPU-space OFFSETS
-                                    * into this base (the BVH build
-                                    * kernels' push arguments carry
-                                    * offsets — a host process cannot
-                                    * know SH's mapping VA, G1);
-                                    * larger addresses pass through
-                                    * (SH-published pointers). CS
-                                    * warps only; NULL elsewhere. */
+
+   /* Bus seam (block copy only): guest addresses that are neither
+    * SLM nor inside one of these two declared local windows are
+    * GPU-space offsets, served by the shell-bound bus accessors
+    * below. The windows name core-local launch state — the param
+    * block and the per-lane stack arena — whose guest addresses
+    * are the shell's own addresses for them; an address outside
+    * every window and outside the GPU space faults in the bus. */
+   uint64_t local_param_addr;      /**< param block host address */
+   uint32_t local_param_size;
+   uint64_t local_stack_addr;      /**< stack arena host address */
+   uint32_t local_stack_size;
 
    /* Outputs captured from rtwrite / zwrite, indexed [rt][lane]. */
    float rt_color[LP_LGPU_MAX_OUTPUTS][LP_LGPU_WARP_WIDTH][4];
@@ -243,6 +248,15 @@ int lp_lgpu_warp_run_slice(struct lp_lgpu_warp_state *w,
  * lp_lgpu_warp_run_slice under the CS shim's scheduler. */
 int lp_lgpu_warp_run(struct lp_lgpu_warp_state *w,
                      const uint32_t *prog, unsigned prog_words);
+
+/* Bus accessors (block copy only): implemented by the SH shell
+ * over the unified bus API (blocks/common/lgpu_bus.h). The
+ * interpreter routes every guest load/store that is neither SLM
+ * nor a declared local window through these, with the guest
+ * address taken as a GPU-space offset; an out-of-range offset
+ * hard-faults inside the shell's bus access. */
+uint64_t lp_lgpu_bus_load(uint64_t addr, unsigned size);
+void lp_lgpu_bus_store(uint64_t addr, uint64_t value, unsigned size);
 
 #endif
 

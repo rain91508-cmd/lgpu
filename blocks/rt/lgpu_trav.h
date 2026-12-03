@@ -6,17 +6,13 @@
  * builder (src/gallium/frontends/lavapipe/nir/
  * lvp_nir_ray_tracing.c + the candidate handling of
  * lvp_nir_lower_ray_queries.c) into scalar C, operation by
- * operation, in the builder's order. It is shared verbatim between:
- *
- *   - the RT block process (blocks/rt/), where `space` is the GPU
- *     space mapping and all addresses are GPU-space offsets, and
- *   - the fork's capture-time trace service (lp_lgpu_fs.c), where
- *     `space` is NULL and all addresses are process addresses (the
- *     lvp form: node refs are offsets within an AS buffer whose
- *     base is passed in, the instance bvh_ptr is absolute).
- *
- * The block copy in blocks/rt/ is authoritative; the fork carries
- * an identical copy (the M2 TEX pattern).
+ * operation, in the builder's order. It was shared verbatim with
+ * the fork's capture-time trace service; the block copy is
+ * authoritative, and it now diverges from the fork copy by the
+ * bus seam: where the fork form reads through a caller-supplied
+ * `space` base pointer, the block copy reads the acceleration
+ * structure through the unified bus API (blocks/common/
+ * lgpu_bus.h), with all addresses as GPU-space offsets.
  *
  * Function list (the RT block's whole contract): BVH node fetch,
  * box (dual-AABB) test, watertight triangle test, instance
@@ -61,12 +57,11 @@ struct lgpu_trav_stats {
                                   unreachable for valid bounded-depth
                                   BVHs) */
 
-/* Run one query. `space` is the base such that space[addr] reads
- * the byte at address `addr` for every address the AS uses (GPU
- * space base for the block; NULL for process addresses in the
- * fork). `tlas` is the TLAS buffer's base address in the same
- * space. flags/cull_mask are the SPIR-V ray-query values. */
-int lgpu_trav_query(const uint8_t *space, uint64_t tlas,
+/* Run one query. All AS addresses are GPU-space offsets, read
+ * through the unified bus API. `tlas` is the TLAS buffer's base
+ * offset in GPU space. flags/cull_mask are the SPIR-V ray-query
+ * values. */
+int lgpu_trav_query(uint64_t tlas,
                     const float origin[3], const float dir[3],
                     float tmin, float tmax, uint32_t flags,
                     uint32_t cull_mask, struct lgpu_trav_hit *out,

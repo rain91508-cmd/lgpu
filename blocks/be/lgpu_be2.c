@@ -31,23 +31,13 @@
 #include <sys/mman.h>
 
 #include "../common/lgpu_m2.h"
+#define LGPU_BUS_GLOBALS
+#include "../common/lgpu_bus.h"
 
-static uint8_t *gpu_sp;
-static volatile uint32_t *regs;
 static struct lgpu_stats *stats;
 
-static uint8_t *map_file(const char *path, size_t size) {
-  int fd = open(path, O_RDWR);
-  if (fd < 0) { perror(path); exit(1); }
-  void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-  if (p == MAP_FAILED) { perror("mmap"); exit(1); }
-  close(fd);
-  return (uint8_t *)p;
-}
 
-#define GPU(off) (gpu_sp + (off))
 #define STAT(i) (stats->c[i])
-#define DBST(b) (regs[(LGPU_REG_BLOCK_DB + 8 * (b) + 4) / 4])
 
 static uint8_t pack_unorm(float f) {
   if (!(f > 0.0f)) return 0;
@@ -67,8 +57,8 @@ static int resident_depth = 0;  // depth tile holds this tile's depth
 
 static void tile_load(uint32_t tile_id, int with_depth) {
   const uint32_t tx = tile_id % LGPU_TILES_X, ty = tile_id / LGPU_TILES_X;
-  uint8_t *fb = GPU(LGPU_GPU_OFF_FB);
-  uint8_t *tc = GPU(LGPU_GPU_OFF_TILEC);
+  uint8_t *fb = lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_FB, 1);
+  uint8_t *tc = lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_TILEC, 1);
   for (uint32_t y = 0; y < LGPU_TILE; y++) {
     uint32_t gy = ty * LGPU_TILE + y;
     if (gy >= LGPU_FB_H) break;
@@ -77,8 +67,8 @@ static void tile_load(uint32_t tile_id, int with_depth) {
            LGPU_TILE * 4);
   }
   if (with_depth) {
-    float *di = (float *)GPU(LGPU_GPU_OFF_DEPTHIMG);
-    float *td = (float *)GPU(LGPU_GPU_OFF_TILED);
+    float *di = (float *)lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_DEPTHIMG, sizeof(float));
+    float *td = (float *)lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_TILED, sizeof(float));
     const uint32_t w = (tx + 1) * LGPU_TILE <= LGPU_FB_W
                            ? LGPU_TILE : LGPU_FB_W - tx * LGPU_TILE;
     for (uint32_t y = 0; y < LGPU_TILE; y++) {
@@ -97,8 +87,8 @@ static void tile_flush(void) {
   if (resident_tile < 0) return;
   const uint32_t tx = (uint32_t)resident_tile % LGPU_TILES_X;
   const uint32_t ty = (uint32_t)resident_tile / LGPU_TILES_X;
-  uint8_t *fb = GPU(LGPU_GPU_OFF_FB);
-  uint8_t *tc = GPU(LGPU_GPU_OFF_TILEC);
+  uint8_t *fb = lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_FB, 1);
+  uint8_t *tc = lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_TILEC, 1);
   const uint32_t w = (tx + 1) * LGPU_TILE <= LGPU_FB_W
                          ? LGPU_TILE : LGPU_FB_W - tx * LGPU_TILE;
   for (uint32_t y = 0; y < LGPU_TILE; y++) {
@@ -108,8 +98,8 @@ static void tile_flush(void) {
            tc + y * LGPU_TILE * 4, w * 4);
   }
   if (resident_depth) {
-    float *di = (float *)GPU(LGPU_GPU_OFF_DEPTHIMG);
-    float *td = (float *)GPU(LGPU_GPU_OFF_TILED);
+    float *di = (float *)lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_DEPTHIMG, sizeof(float));
+    float *td = (float *)lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_TILED, sizeof(float));
     for (uint32_t y = 0; y < LGPU_TILE; y++) {
       uint32_t gy = ty * LGPU_TILE + y;
       if (gy >= LGPU_FB_H) break;
@@ -128,12 +118,12 @@ static void do_clear(const struct lgpu_be2_req *r) {
     memcpy(&f, &r->colors[0][c], 4);
     px[c] = pack_unorm(f);
   }
-  uint32_t *fb = (uint32_t *)GPU(LGPU_GPU_OFF_FB);
+  uint32_t *fb = (uint32_t *)lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_FB, sizeof(uint32_t));
   uint32_t word;
   memcpy(&word, px, 4);
   for (size_t i = 0; i < (size_t)LGPU_FB_W * LGPU_FB_H; i++) fb[i] = word;
   if (LGPU_DEPTH_ON(r->depth_mode)) {
-    float *di = (float *)GPU(LGPU_GPU_OFF_DEPTHIMG);
+    float *di = (float *)lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_DEPTHIMG, sizeof(float));
     const float dc = r->depth[0];
     for (size_t i = 0; i < (size_t)LGPU_FB_W * LGPU_FB_H; i++) di[i] = dc;
   }
@@ -168,8 +158,8 @@ static void do_frag(const struct lgpu_be2_req *r) {
   }
   const uint32_t tx = r->tile_id % LGPU_TILES_X;
   const uint32_t ty = r->tile_id / LGPU_TILES_X;
-  uint8_t *tc = GPU(LGPU_GPU_OFF_TILEC);
-  float *td = (float *)GPU(LGPU_GPU_OFF_TILED);
+  uint8_t *tc = lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_TILEC, 1);
+  float *td = (float *)lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_TILED, sizeof(float));
   const uint32_t func = LGPU_DEPTH_FUNC(r->depth_mode);
   const int dwrite = LGPU_DEPTH_WRITE(r->depth_mode) != 0;
   uint32_t committed = 0;
@@ -209,16 +199,16 @@ int main(int argc, char **argv) {
     fprintf(stderr, "usage: lgpu_be2 <gpu_space> <regfile>\n");
     return 2;
   }
-  gpu_sp = map_file(argv[1], LGPU_GPU_SPACE_SIZE);
-  regs = (volatile uint32_t *)map_file(argv[2], LGPU_REGFILE_SIZE);
-  stats = (struct lgpu_stats *)GPU(LGPU_GPU_OFF_STATS +
-                                   128 * LGPU_BLK_BE);
+  lgpu_bus_init(LGPU_BUS_MAP_GPU | LGPU_BUS_MAP_REG,
+                  NULL, argv[1], argv[2]);
+  stats = (struct lgpu_stats *)lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_STATS +
+                                   128 * LGPU_BLK_BE, sizeof(struct lgpu_stats));
   struct lgpu_ring_hdr *ring =
-      (struct lgpu_ring_hdr *)GPU(LGPU_GPU_OFF_Q2_BE);
+      (struct lgpu_ring_hdr *)lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_Q2_BE, sizeof(struct lgpu_ring_hdr));
   struct lgpu_be2_req *slots =
-      (struct lgpu_be2_req *)(GPU(LGPU_GPU_OFF_Q2_BE) + sizeof(*ring));
+      (struct lgpu_be2_req *)(lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_Q2_BE, sizeof(struct lgpu_be2_req)) + sizeof(*ring));
 
-  DBST(LGPU_BLK_BE) = 1;
+  lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_BE) + 4, 1);
   fprintf(stderr, "lgpu_be2: ready\n");
   for (;;) {
     uint32_t tail = ring->tail;
@@ -228,7 +218,7 @@ int main(int argc, char **argv) {
     ring->tail = tail + 1;
     if (r.type == LGPU_BE2_CLEAR) {
       do_clear(&r);
-      DBST(LGPU_BLK_BE) = 55;  // CLEAR dispatch seq (firmware-side)
+      lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_BE) + 4, 55);  // CLEAR dispatch seq (firmware-side)
     } else if (r.type == LGPU_BE2_FRAG) {
       do_frag(&r);
     } else if (r.type == LGPU_BE2_FLUSH) {
@@ -237,7 +227,7 @@ int main(int argc, char **argv) {
       fprintf(stderr, "lgpu_be2: HARD ERROR: unknown req type %u\n",
               r.type);
       STAT(LGPU_STAT_ERR)++;
-      DBST(LGPU_BLK_BE) = 0xDEAD;
+      lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_BE) + 4, 0xDEAD);
       return 1;
     }
   }

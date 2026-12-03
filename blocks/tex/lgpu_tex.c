@@ -47,6 +47,8 @@
 #include <sys/mman.h>
 
 #include "../common/lgpu_m2.h"
+#define LGPU_BUS_GLOBALS
+#include "../common/lgpu_bus.h"
 #include "../common/lgpu_m3.h"
 #include "../sh/lgpu_enc.h"
 #include <math.h>
@@ -59,22 +61,10 @@
 #include "lp_jit.h"
 #include "lp_lgpu_tex.h"
 
-static uint8_t *gpu_sp;
-static volatile uint32_t *regs;
 static struct lgpu_stats *stats;
 
-static uint8_t *map_file(const char *path, size_t size) {
-  int fd = open(path, O_RDWR);
-  if (fd < 0) { perror(path); exit(1); }
-  void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-  if (p == MAP_FAILED) { perror("mmap"); exit(1); }
-  close(fd);
-  return (uint8_t *)p;
-}
 
-#define GPU(off) (gpu_sp + (off))
 #define STAT(i) (stats->c[i])
-#define DBST(b) (regs[(LGPU_REG_BLOCK_DB + 8 * (b) + 4) / 4])
 
 // ------------------------------------------------------------ synthesis
 static enum pipe_format desc_format_pipe(uint8_t f) {
@@ -129,7 +119,7 @@ static struct tex_entry *tex_synthesize(const struct lgpu_tex_req *rq,
                                         uint64_t samp_handle,
                                         int is_fetch) {
   const struct lgpu_img_desc *img0 =
-      (const struct lgpu_img_desc *)(GPU(rq->img_table_off) + img_handle);
+      (const struct lgpu_img_desc *)(lgpu_bus_ptr(LGPU_BUS_GPU, rq->img_table_off, sizeof(const struct lgpu_img_desc)) + img_handle);
   if (img0->levels == 0 || img0->levels > 16) return NULL;
   const enum pipe_format pfmt = desc_format_pipe(img0->format);
   if (pfmt == PIPE_FORMAT_NONE) return NULL;
@@ -139,7 +129,7 @@ static struct tex_entry *tex_synthesize(const struct lgpu_tex_req *rq,
     return NULL;
   const struct lgpu_samp_desc *sd = is_fetch
       ? NULL
-      : (const struct lgpu_samp_desc *)(GPU(rq->samp_table_off) +
+      : (const struct lgpu_samp_desc *)(lgpu_bus_ptr(LGPU_BUS_GPU, rq->samp_table_off, sizeof(const struct lgpu_samp_desc)) +
                                         samp_handle);
 
   for (unsigned i = 0; i < nr_tex_cache; i++) {
@@ -159,7 +149,7 @@ static struct tex_entry *tex_synthesize(const struct lgpu_tex_req *rq,
   if (sd) memcpy(e->samp, sd, 16);
   for (uint32_t l = 0; l < img0->levels; l++) {
     const struct lgpu_img_desc *d =
-        (const struct lgpu_img_desc *)(GPU(rq->img_table_off) +
+        (const struct lgpu_img_desc *)(lgpu_bus_ptr(LGPU_BUS_GPU, rq->img_table_off, sizeof(const struct lgpu_img_desc)) +
                                        img_handle + l * 32);
     if (d->format != img0->format || d->levels != img0->levels)
       return NULL;
@@ -196,7 +186,7 @@ static struct tex_entry *tex_synthesize(const struct lgpu_tex_req *rq,
   // Dynamic texture state (lp_jit_texture_from_pipe's field recipe,
   // with our GPU-space layout in place of llvmpipe's allocation).
   memset(&e->jit_tex, 0, sizeof(e->jit_tex));
-  e->jit_tex.base = GPU(img0->base_va);
+  e->jit_tex.base = lgpu_bus_ptr(LGPU_BUS_GPU, img0->base_va, 1);
   e->jit_tex.width = img0->width;
   e->jit_tex.height = (uint16_t)img0->height;
   e->jit_tex.depth = (uint16_t)img0->depth;
@@ -258,7 +248,7 @@ static int tex_exec(const struct lgpu_tex_req *rq,
       if (img_h % 32 != 0 || img_h + 32 > rq->img_table_bytes)
         return LGPU_TEX_FAULT;
       const struct lgpu_img_desc *d =
-          (const struct lgpu_img_desc *)(GPU(rq->img_table_off) + img_h);
+          (const struct lgpu_img_desc *)(lgpu_bus_ptr(LGPU_BUS_GPU, rq->img_table_off, sizeof(const struct lgpu_img_desc)) + img_h);
       if (d->format != 1 || d->target != 2 || d->tiling != 0)
         return LGPU_TEX_FAULT;
       int32_t x, y;
@@ -267,7 +257,7 @@ static int tex_exec(const struct lgpu_tex_req *rq,
       if (x < 0 || y < 0 || (uint32_t)x >= d->width ||
           (uint32_t)y >= d->height)
         continue;
-      uint8_t *px = GPU(d->base_va) + (size_t)y * d->row_stride +
+      uint8_t *px = lgpu_bus_ptr(LGPU_BUS_GPU, d->base_va, 1) + (size_t)y * d->row_stride +
                     (size_t)x * 4;
       if (f3 == LGPU_TEX_F3_LOAD) {
         for (unsigned c = 0; c < 4; c++) {
@@ -300,7 +290,7 @@ static int tex_exec(const struct lgpu_tex_req *rq,
       if (img_h % 32 != 0 || img_h + 32 > rq->img_table_bytes)
         return LGPU_TEX_FAULT;
       const struct lgpu_img_desc *desc =
-          (const struct lgpu_img_desc *)(GPU(rq->img_table_off) + img_h);
+          (const struct lgpu_img_desc *)(lgpu_bus_ptr(LGPU_BUS_GPU, rq->img_table_off, sizeof(const struct lgpu_img_desc)) + img_h);
       if (rq->aux == LGPU_TEX_AUX_LEVELS) {
         rp->size_result[l] = desc->levels;
       } else if (rq->aux == LGPU_TEX_AUX_SIZE) {
@@ -310,7 +300,7 @@ static int tex_exec(const struct lgpu_tex_req *rq,
           const uint64_t off = img_h + level * 32;
           if (off + 32 > rq->img_table_bytes) return LGPU_TEX_FAULT;
           const struct lgpu_img_desc *e =
-              (const struct lgpu_img_desc *)(GPU(rq->img_table_off) + off);
+              (const struct lgpu_img_desc *)(lgpu_bus_ptr(LGPU_BUS_GPU, rq->img_table_off, sizeof(const struct lgpu_img_desc)) + off);
           result = (uint64_t)(e->width & 0xFFFF) |
                    ((uint64_t)(e->height & 0xFFFF) << 16) |
                    ((uint64_t)(e->depth & 0xFFFF) << 32) |
@@ -451,10 +441,10 @@ int main(int argc, char **argv) {
     fprintf(stderr, "usage: lgpu_tex <gpu_space> <regfile>\n");
     return 2;
   }
-  gpu_sp = map_file(argv[1], LGPU_GPU_SPACE_SIZE);
-  regs = (volatile uint32_t *)map_file(argv[2], LGPU_REGFILE_SIZE);
-  stats = (struct lgpu_stats *)GPU(LGPU_GPU_OFF_STATS +
-                                   128 * LGPU_BLK_TEX);
+  lgpu_bus_init(LGPU_BUS_MAP_GPU | LGPU_BUS_MAP_REG,
+                  NULL, argv[1], argv[2]);
+  stats = (struct lgpu_stats *)lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_STATS +
+                                   128 * LGPU_BLK_TEX, sizeof(struct lgpu_stats));
   // gallivm one-time init (the sim got this from llvmpipe's screen
   // creation): sets lp_native_vector_width, which the sampling
   // service's vector length depends on.
@@ -463,16 +453,16 @@ int main(int argc, char **argv) {
   TDBG("tex: vector length %u\n", lp_lgpu_tex_vector_length());
 
   struct lgpu_ring_hdr *req_ring =
-      (struct lgpu_ring_hdr *)GPU(LGPU_GPU_OFF_Q2_TEXREQ);
+      (struct lgpu_ring_hdr *)lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_Q2_TEXREQ, sizeof(struct lgpu_ring_hdr));
   struct lgpu_tex_req *req_slots =
-      (struct lgpu_tex_req *)(GPU(LGPU_GPU_OFF_Q2_TEXREQ) + sizeof(*req_ring));
+      (struct lgpu_tex_req *)(lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_Q2_TEXREQ, sizeof(struct lgpu_tex_req)) + sizeof(*req_ring));
   struct lgpu_ring_hdr *resp_ring =
-      (struct lgpu_ring_hdr *)GPU(LGPU_GPU_OFF_Q2_TEXRESP);
+      (struct lgpu_ring_hdr *)lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_Q2_TEXRESP, sizeof(struct lgpu_ring_hdr));
   struct lgpu_tex_resp *resp_slots =
-      (struct lgpu_tex_resp *)(GPU(LGPU_GPU_OFF_Q2_TEXRESP) +
+      (struct lgpu_tex_resp *)(lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_Q2_TEXRESP, sizeof(struct lgpu_tex_resp)) +
                                sizeof(*resp_ring));
 
-  DBST(LGPU_BLK_TEX) = 1;
+  lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_TEX) + 4, 1);
   fprintf(stderr, "lgpu_tex: ready\n");
 
   // M3 async service (G7): an in-flight table between the rings.
@@ -506,12 +496,12 @@ int main(int argc, char **argv) {
         resp_slots[head % resp_ring->n_entries] = e->rp;
         __sync_synchronize();
         resp_ring->head = head + 1;
-        regs[(LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_TEX) / 4] = head + 1;
+        lgpu_bus_reg_wr((LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_TEX), head + 1);
         STAT(LGPU_STAT_REQ)++;
         STAT(LGPU_STAT_ITEMS)++;
         STAT(7)++;
         if (e->rq.funct3 < 8) STAT(8 + e->rq.funct3)++;
-        DBST(LGPU_BLK_TEX) = (uint32_t)e->rq.request_id;
+        lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_TEX) + 4, (uint32_t)e->rq.request_id);
         e->used = 0;
         nr_inflight--;
         pending_post = -1;

@@ -25,33 +25,22 @@
 #include <sys/mman.h>
 
 #include "../common/lgpu_m1.h"
+#define LGPU_BUS_GLOBALS
+#include "../common/lgpu_bus.h"
 
-static uint8_t *gpu_sp;
-static volatile uint32_t *regs;
 static struct lgpu_stats *stats;
 
-static uint8_t *map_file(const char *path, size_t size) {
-  int fd = open(path, O_RDWR);
-  if (fd < 0) { perror(path); exit(1); }
-  void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-  if (p == MAP_FAILED) { perror("mmap"); exit(1); }
-  close(fd);
-  return (uint8_t *)p;
-}
 
-#define GPU(off) (gpu_sp + (off))
 #define STAT(i) (stats->c[i])
-#define DB(b) (regs[(LGPU_REG_BLOCK_DB + 8 * (b)) / 4])
-#define DBST(b) (regs[(LGPU_REG_BLOCK_DB + 8 * (b) + 4) / 4])
 
 struct stamp_rec { uint32_t x, y, mask; };
 
 static int do_tile(const struct lgpu_rast_req *q) {
   const struct lgpu_setup_rec *s =
-      (const struct lgpu_setup_rec *)GPU(q->setup_off);
+      (const struct lgpu_setup_rec *)lgpu_bus_ptr(LGPU_BUS_GPU, q->setup_off, sizeof(const struct lgpu_setup_rec));
   const uint64_t arena = q->setup_off;  // setup rec sits at arena base
   struct stamp_rec *scratch =
-      (struct stamp_rec *)GPU(arena + LGPU_ARENA_STAMPS_OFF);
+      (struct stamp_rec *)lgpu_bus_ptr(LGPU_BUS_GPU, arena + LGPU_ARENA_STAMPS_OFF, sizeof(struct stamp_rec));
 
   const int tx0 = (int)q->tx * (int)LGPU_TILE, ty0 = (int)q->ty * (int)LGPU_TILE;
   const int bx0 = s->bbox[0] > tx0 ? s->bbox[0] : tx0;
@@ -95,7 +84,7 @@ static int do_tile(const struct lgpu_rast_req *q) {
 
   // Publish the tile (final stamp count) before fragments flow.
   struct lgpu_tileinfo *ti =
-      (struct lgpu_tileinfo *)GPU(LGPU_GPU_OFF_TILEINFO) + q->tile_id;
+      (struct lgpu_tileinfo *)lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_TILEINFO, sizeof(struct lgpu_tileinfo)) + q->tile_id;
   ti->tx = q->tx;
   ti->ty = q->ty;
   ti->n_stamps = n;
@@ -105,9 +94,9 @@ static int do_tile(const struct lgpu_rast_req *q) {
   __sync_synchronize();
 
   // Emit fragment records to SH.
-  struct lgpu_ring_hdr *sh_ring = (struct lgpu_ring_hdr *)GPU(LGPU_GPU_OFF_Q_SH);
+  struct lgpu_ring_hdr *sh_ring = (struct lgpu_ring_hdr *)lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_Q_SH, sizeof(struct lgpu_ring_hdr));
   struct lgpu_sh_req *sh_slots =
-      (struct lgpu_sh_req *)(GPU(LGPU_GPU_OFF_Q_SH) + sizeof(*sh_ring));
+      (struct lgpu_sh_req *)(lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_Q_SH, sizeof(struct lgpu_sh_req)) + sizeof(*sh_ring));
   for (uint32_t i = 0; i < n; i++) {
     uint32_t head = sh_ring->head;
     struct lgpu_sh_req *r = &sh_slots[head % sh_ring->n_entries];
@@ -137,7 +126,7 @@ static int do_tile(const struct lgpu_rast_req *q) {
     __sync_synchronize();
     sh_ring->head = head + 1;
   }
-  if (n) DB(LGPU_BLK_SH) = 100 + q->tile_id;
+  if (n) lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_SH), 100 + q->tile_id);
   STAT(LGPU_STAT_REQ)++;
   STAT(LGPU_STAT_STAMPS) += n;
   STAT(LGPU_STAT_ITEMS) += n;
@@ -149,15 +138,15 @@ int main(int argc, char **argv) {
     fprintf(stderr, "usage: lgpu_rast <gpu_space> <regfile>\n");
     return 2;
   }
-  gpu_sp = map_file(argv[1], LGPU_GPU_SPACE_SIZE);
-  regs = (volatile uint32_t *)map_file(argv[2], LGPU_REGFILE_SIZE);
-  stats = (struct lgpu_stats *)GPU(LGPU_GPU_OFF_STATS + 128 * LGPU_BLK_RAST);
+  lgpu_bus_init(LGPU_BUS_MAP_GPU | LGPU_BUS_MAP_REG,
+                  NULL, argv[1], argv[2]);
+  stats = (struct lgpu_stats *)lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_STATS + 128 * LGPU_BLK_RAST, sizeof(struct lgpu_stats));
 
-  struct lgpu_ring_hdr *ring = (struct lgpu_ring_hdr *)GPU(LGPU_GPU_OFF_Q_RAST);
+  struct lgpu_ring_hdr *ring = (struct lgpu_ring_hdr *)lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_Q_RAST, sizeof(struct lgpu_ring_hdr));
   struct lgpu_rast_req *slots =
-      (struct lgpu_rast_req *)(GPU(LGPU_GPU_OFF_Q_RAST) + sizeof(*ring));
+      (struct lgpu_rast_req *)(lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_Q_RAST, sizeof(struct lgpu_rast_req)) + sizeof(*ring));
 
-  DBST(LGPU_BLK_RAST) = 1;
+  lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_RAST) + 4, 1);
   fprintf(stderr, "lgpu_rast: ready\n");
   for (;;) {
     uint32_t tail = ring->tail;
@@ -168,10 +157,10 @@ int main(int argc, char **argv) {
     if (q.type != 1 || do_tile(&q) != 0) {
       fprintf(stderr, "lgpu_rast: HARD ERROR on tile seq %u\n", q.seq);
       STAT(LGPU_STAT_ERR)++;
-      DBST(LGPU_BLK_RAST) = 0xDEAD;
+      lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_RAST) + 4, 0xDEAD);
       return 1;
     }
-    DBST(LGPU_BLK_RAST) = q.seq;
+    lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_RAST) + 4, q.seq);
   }
   return 0;
 }

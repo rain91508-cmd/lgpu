@@ -33,28 +33,18 @@
 #include <sys/mman.h>
 
 #include "../common/lgpu_m5.h"
+#define LGPU_BUS_GLOBALS
+#include "../common/lgpu_bus.h"
 #include "lgpu_trav.h"
 
 /* The traversal core's hit record is the pinned response record. */
 _Static_assert(sizeof(struct lgpu_trav_hit) == sizeof(struct lgpu_rt_hit),
                "trav hit layout");
 
-static uint8_t *gpu_sp;
-static volatile uint32_t *regs;
 static struct lgpu_stats *stats;
 
-static uint8_t *map_file(const char *path, size_t size) {
-  int fd = open(path, O_RDWR);
-  if (fd < 0) { perror(path); exit(1); }
-  void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-  if (p == MAP_FAILED) { perror("mmap"); exit(1); }
-  close(fd);
-  return (uint8_t *)p;
-}
 
-#define GPU(off) (gpu_sp + (off))
 #define STAT(i) (stats->c[i])
-#define DBST(b) (regs[(LGPU_REG_BLOCK_DB + 8 * (b) + 4) / 4])
 
 static void rt_exec(const struct lgpu_rt_req *rq, struct lgpu_rt_resp *rp) {
   rp->magic = LGPU_RT_RESP_MAGIC;
@@ -77,7 +67,7 @@ static void rt_exec(const struct lgpu_rt_req *rq, struct lgpu_rt_resp *rp) {
     STAT(LGPU_STAT_ITEMS)++;
     struct lgpu_trav_stats ts = {0, 0, 0};
     struct lgpu_trav_hit th;
-    int rc = lgpu_trav_query(gpu_sp, rq->tlas_off, rq->lanes[l].origin,
+    int rc = lgpu_trav_query(rq->tlas_off, rq->lanes[l].origin,
                              rq->lanes[l].dir, rq->lanes[l].tmin,
                              rq->lanes[l].tmax, rq->flags, rq->cull_mask,
                              &th, &ts);
@@ -104,20 +94,20 @@ int main(int argc, char **argv) {
     fprintf(stderr, "usage: lgpu_rt <gpu_space> <regfile>\n");
     return 2;
   }
-  gpu_sp = map_file(argv[1], LGPU_GPU_SPACE_SIZE);
-  regs = (volatile uint32_t *)map_file(argv[2], LGPU_REGFILE_SIZE);
-  stats = (struct lgpu_stats *)GPU(LGPU_GPU_OFF_STATS + 128 * LGPU_BLK_RT);
+  lgpu_bus_init(LGPU_BUS_MAP_GPU | LGPU_BUS_MAP_REG,
+                  NULL, argv[1], argv[2]);
+  stats = (struct lgpu_stats *)lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_STATS + 128 * LGPU_BLK_RT, sizeof(struct lgpu_stats));
 
   struct lgpu_ring_hdr *req_ring =
-      (struct lgpu_ring_hdr *)GPU(LGPU_GPU_OFF_RTREQ);
+      (struct lgpu_ring_hdr *)lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_RTREQ, sizeof(struct lgpu_ring_hdr));
   struct lgpu_rt_req *req_slots =
-      (struct lgpu_rt_req *)(GPU(LGPU_GPU_OFF_RTREQ) + sizeof(*req_ring));
+      (struct lgpu_rt_req *)(lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_RTREQ, sizeof(struct lgpu_rt_req)) + sizeof(*req_ring));
   struct lgpu_ring_hdr *resp_ring =
-      (struct lgpu_ring_hdr *)GPU(LGPU_GPU_OFF_RTRESP);
+      (struct lgpu_ring_hdr *)lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_RTRESP, sizeof(struct lgpu_ring_hdr));
   struct lgpu_rt_resp *resp_slots =
-      (struct lgpu_rt_resp *)(GPU(LGPU_GPU_OFF_RTRESP) + sizeof(*resp_ring));
+      (struct lgpu_rt_resp *)(lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_RTRESP, sizeof(struct lgpu_rt_resp)) + sizeof(*resp_ring));
 
-  DBST(LGPU_BLK_RT) = 1;
+  lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_RT) + 4, 1);
   fprintf(stderr, "lgpu_rt: ready\n");
 
   // Async service (mirrors the TEX block, M3): an in-flight table
@@ -144,9 +134,9 @@ int main(int argc, char **argv) {
         resp_slots[head % resp_ring->n_entries] = e->rp;
         __sync_synchronize();
         resp_ring->head = head + 1;
-        regs[(LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_RT) / 4] = head + 1;
+        lgpu_bus_reg_wr((LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_RT), head + 1);
         STAT(LGPU_STAT_REQ)++;
-        DBST(LGPU_BLK_RT) = (uint32_t)e->rq.request_id;
+        lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_RT) + 4, (uint32_t)e->rq.request_id);
         e->used = 0;
         nr_inflight--;
         pending_post = -1;
