@@ -1,19 +1,22 @@
 # LGPU Bus Interface
 
 The unified bus-access API for the LGPU block model:
-`blocks/common/lgpu_bus.h`. Every access a hardware block process
+`blocks/common/lgpu_bus.h`, with its logging companion
+`blocks/common/lgpu_log.h`. Every access a hardware block process
 makes to modeled memory — the host space, the GPU space, or the
-MMIO register page — goes through this one header.
+MMIO register page — goes through this one header, as a
+**transaction**: the bus hands out no raw data pointers.
 
-Before this conversion there was no unified access path: each
-block process carried its own `map_file()` (34 copies across the
-tree), its own `GPU(off)` macro as raw pointer arithmetic, and
-per-file volatile register dereferences. Nothing validated an
-access, and there was no single point where bus behavior could be
-observed. The conversion replaced all of that in the hardware
-block processes with the API below, with block semantics —
-offsets, polling behavior, statistics, output bytes — unchanged
-(the full M5 gate chain passes: see the conversion commit).
+History: v1 of this API (the 2026-12-03 conversion) replaced 34
+per-block `map_file()` copies and raw `GPU(off)` pointer
+arithmetic with a checked pointer accessor (`lgpu_bus_ptr`), typed
+scalar helpers, and register helpers. **v2** (this document)
+removes the pointer form entirely: all data movement is
+transactional and burst-limited like AXI/CHI, ordering goes
+through a bus fence transaction, and diagnostics move to
+gem5-style per-module debug flags. Block semantics — offsets,
+polling behavior, statistics, output bytes — are unchanged (the
+full M5 gate chain passes: see the v2 commit).
 
 ## The API
 
@@ -30,11 +33,13 @@ LGPU_BUS_REG   (the register page)   LGPU_BUS_MAP_REG
 void lgpu_bus_init(unsigned mask, const char *host_path,
                    const char *gpu_path, const char *reg_path);
 
-/* structures */
-uint8_t *lgpu_bus_ptr(int space, uint64_t off, uint64_t len);
-uint8_t *lgpu_bus_try_ptr(int space, uint64_t off, uint64_t len);
+/* the unified primitives */
+void lgpu_bus_read (int space, uint64_t off, void *buf, uint64_t len);
+void lgpu_bus_write(int space, uint64_t off, const void *buf, uint64_t len);
+void lgpu_bus_copy(int dst_space, uint64_t dst_off,
+                   int src_space, uint64_t src_off, uint64_t len);
 
-/* scalars and bulk */
+/* typed scalars, built on the primitives */
 uint8_t  lgpu_bus_rd8 (int space, uint64_t off);
 uint16_t lgpu_bus_rd16(int space, uint64_t off);
 uint32_t lgpu_bus_rd32(int space, uint64_t off);
@@ -43,31 +48,128 @@ void lgpu_bus_wr8 (int space, uint64_t off, uint8_t v);
 void lgpu_bus_wr16(int space, uint64_t off, uint16_t v);
 void lgpu_bus_wr32(int space, uint64_t off, uint32_t v);
 void lgpu_bus_wr64(int space, uint64_t off, uint64_t v);
-void lgpu_bus_read (int space, uint64_t off, void *dst, uint64_t len);
-void lgpu_bus_write(int space, uint64_t off, const void *src, uint64_t len);
 
-/* register page */
+/* register page (REG is a space like the others) */
 uint32_t lgpu_bus_reg_rd(uint32_t off);
 void     lgpu_bus_reg_wr(uint32_t off, uint32_t v);
+
+/* ordering, validation, and the window exception */
+void lgpu_bus_fence(void);
+bool lgpu_bus_range_ok(int space, uint64_t off, uint64_t len);
+uint8_t *lgpu_bus_window(int space, uint64_t off, uint64_t len);
 ```
 
 `lgpu_bus_init` maps exactly the spaces named in the mask (the
-other paths are ignored and may be NULL) and records the bases.
-`lgpu_bus_ptr` validates that the space is mapped and that
-`[off, off+len)` lies inside it, and returns the pointer to
-dereference; a failed check is a hard fault (message + abort),
-the codebase's style for a model bug. `lgpu_bus_try_ptr` is the
-non-faulting form returning NULL, reserved for descriptor-driven
-accesses whose contract is to fault the *request*, not the
-process (today: the Copy Engine's job descriptors only — and even
-there the space id is checked explicitly first, so a job can
-never name the register page).
+other paths are ignored and may be NULL) and records the bases;
+it also runs the one-time debug-flag parse (see Logging).
 
-Trace: with `LGPU_BUS_TRACE` set in the environment, every typed,
-bulk, and register access prints one line to stderr (program,
-direction, space, offset, length, and the value for scalar and
-register accesses). Off by default; checked-pointer acquisitions
-are not traced.
+### The burst rule
+
+`LGPU_BUS_MAX_BURST` (bytes, `#ifndef`-guarded, **default 256**)
+caps a single bus transaction. `lgpu_bus_read` / `lgpu_bus_write`
+validate the whole `[off, off+len)` range once, then execute any
+length as a sequence of transactions of at most
+`LGPU_BUS_MAX_BURST` bytes each, in order; every burst is
+individually traceable under the BUS flag. `lgpu_bus_copy` moves
+data between spaces burst-by-burst through a bounded staging
+buffer of `LGPU_BUS_MAX_BURST` bytes — no unbounded intermediate
+storage anywhere. A failed bounds check is a hard fault (message
++ abort), the codebase's style for a model bug.
+
+Register accesses are 4-byte transactions on the REG space
+through the same primitives (with the v1 alignment check kept);
+inside the bus, REG bursts move byte-by-byte through a volatile
+loop so doorbell/status polling semantics are preserved exactly.
+Typed scalar accesses are single small transactions.
+
+### Ordering: the bus fence
+
+`lgpu_bus_fence()` is a full-barrier transaction: its
+implementation (in the bus) performs the barrier and emits a
+trace event under the BUS flag. It replaces every direct
+`__sync_synchronize` in the hardware blocks one-for-one at the
+same sites — ring publication (record write → fence → head
+advance) and consumption (head read → fence → record read) keep
+exactly the v1 ordering. No block calls `__sync_synchronize`
+itself.
+
+### Validation without data movement: `lgpu_bus_range_ok`
+
+`lgpu_bus_range_ok(space, off, len)` answers whether
+`[off, off+len)` lies inside a mapped space. It touches no
+memory. It exists for the Copy Engine's untrusted job
+descriptors: DMA pre-validates every job-driven range with it
+(exactly where v1 used the non-faulting `try_ptr`), keeping the
+`LGPU_JOB_ERROR` contract — a bad job faults the *request*, not
+the process. DMA additionally enforces its standing rule that
+jobs may name the HOST and GPU spaces only, never REG.
+
+### The window exception: `lgpu_bus_window`
+
+Two compiled-code paths cannot transact per access and are the
+**only** permitted uses of a checked raw pointer, granted once at
+setup time by `lgpu_bus_window(space, off, len)` (bounds-checked;
+a failed check is a hard fault):
+
+1. **TEX shell → JIT sampler.** The gallivm-compiled sampler
+   dereferences texel memory through base pointers the TEX shell
+   programs into its pipe texture state at request setup.
+2. **SH shell → interpreter fetch.** The shell resolves the
+   shader program pointer once at launch; the interpreter's
+   instruction fetch reads through it. Fetch is compiled-code
+   execution, not a guest memory access.
+
+No other call site may use `lgpu_bus_window`; the header comment
+says so, and the v2 landing's grep proof lists exactly these two
+classes (one TEX site, four SH sites — VS, FS, and the two
+compute launch paths).
+
+## Logging: module debug flags
+
+`blocks/common/lgpu_log.h` provides the model's only diagnostic
+channels:
+
+```c
+LGPU_LOG(MODULE, fmt, ...)   /* flag-gated module diagnostics */
+LGPU_ERR(fmt, ...)           /* hard-error lines: always on    */
+LGPU_PERROR(msg)             /* perror, excludable              */
+LGPU_AUDIT(stream, fmt, ...) /* DMA audit log: not flag-gated   */
+```
+
+Modules are **BUS, TEX, SH, GEOM, RAST, BE, RT, DMA** (gem5
+style). `LGPU_LOG(MODULE, ...)` prints to stderr only when
+MODULE's flag is enabled. The enabled set is parsed **once**,
+inside `lgpu_bus_init`, from `getenv("LGPU_DEBUG")`:
+comma-separated module names, case-insensitive, `all` enables
+everything. That getenv is the only one in the model (v1's
+`LGPU_BUS_TRACE` and TEX's `LGPU_TEX_DEBUG` are gone; bus
+transaction tracing is the BUS module's `LGPU_LOG` output, in the
+v1 trace line format).
+
+**Default state** (LGPU_DEBUG unset): every block module enabled,
+BUS disabled. The blocks' ready/info lines were unconditional in
+v1 and are part of the model's observable behavior, so they stay
+visible unless the operator opts into selectivity; the bus trace
+is firehose-class (one line per transaction) and stays opt-in,
+as it was under `LGPU_BUS_TRACE`. Setting LGPU_DEBUG to any list
+replaces the default wholesale (e.g. `LGPU_DEBUG=Sh,Tex`);
+setting it empty silences all `LGPU_LOG` output.
+
+`LGPU_ERR` is the always-on sibling for hard-error lines (usage
+errors, bus faults, per-request faults): visible in every normal
+build regardless of flags. `LGPU_PERROR(msg)` is `perror(msg)`
+normally. DMA's audit-log writes are an always-on observability
+stream, not diagnostics: they go through `LGPU_AUDIT`, are not
+flag-gated, and keep their file-open/write structure from the
+audit-log landing.
+
+`LGPU_NO_LOG` remains the compile-time total exclusion for the
+formal-equivalence build: under it, `LGPU_LOG` / `LGPU_ERR` /
+`LGPU_PERROR` / `LGPU_AUDIT` all compile away **and** the
+LGPU_DEBUG parse (the model's only getenv) is compiled out.
+Verified by nm: no `fprintf`, `perror`, or `getenv` undefined
+symbols in any hardware-block object built with
+`-DLGPU_NO_LOG`.
 
 ## Space and permission model
 
@@ -87,16 +189,24 @@ the accessor.
 
 ## Conversion rules
 
-- **Structures** (rings, records, descriptor tables, stats) are
-  reached through `lgpu_bus_ptr()` with the object's size as the
-  checked length, at the same points where the code previously
-  computed a `GPU(off)` / `host_sp + off` pointer. A pointer so
-  acquired is then dereferenced as before — shared-memory polls
-  through it re-read memory exactly as they did.
+- **Structures** (rings, records, descriptor tables) are never
+  dereferenced in place. Ring headers are accessed field-wise
+  through the typed helpers at `offsetof` positions; records are
+  read into block-local copies with `lgpu_bus_read`, processed
+  locally, and published with `lgpu_bus_write`, with
+  `lgpu_bus_fence()` at exactly the points the v1 code fenced.
+- **Statistics** counters (`struct lgpu_stats`, u64 lanes) are
+  maintained by typed 64-bit read-modify-write at
+  `stats_base + offsetof(struct lgpu_stats, c) + 8*i`.
 - **Scalars and registers** go through the typed helpers, never
   raw dereferences. Register polls (doorbells, status) call
   `lgpu_bus_reg_rd()` on every iteration; nothing caches a
   register value across a poll boundary.
+- **memcpy/memset** remain only on block-internal memory — local
+  structs, warp state, staging buffers (including the DMA fill
+  stage and the bus's own copy staging). No modeled-space operand
+  is ever a memcpy/memset argument; modeled data moves only
+  through the primitives.
 - **Guest-visible values are offsets.** Where SH marshals values
   a shader will dereference — vertex in/out bases, constant and
   SSBO bases, the TLAS handle, CS descriptor-heap entries and
@@ -114,25 +224,28 @@ in the shell to `lgpu_bus_read` / `lgpu_bus_write` on the GPU
 space. Address classes, in order:
 
 1. **SLM aperture** — core-local SRAM; served directly from the
-   shell's scratch buffer, as before. Not bus memory.
+   shell's SLM buffer, as before. Not bus memory. (In v2 the
+   buffer is a shell-local array; the GPU-space CS-SLM region has
+   no remaining consumer and is unused backing.)
 2. **Declared local windows** — the param block and the per-lane
    stack arena are core-local launch state (the SLM class): the
    shell declares each warp's two windows in the warp state, and
-   accesses inside them are served directly. These are the only
-   pointer-form guest values left, and they name SH-private
-   memory, never GPU-space data.
+   accesses inside them are served directly. These name
+   SH-private memory, never GPU-space data.
 3. **Everything else** is a GPU-space offset and goes through the
    bus. The old identity-map fallback (a guest address
    reinterpreted as a host pointer) is gone; an address in none
    of these classes faults in the bus.
 
+Instruction fetch is the window exception (ii) above: the shell
+grants the program pointer via `lgpu_bus_window` at launch.
+
 The block copy of the interpreter therefore diverges from the
 Mesa fork's sim copy by this seam (as it already did by the M3
 tex scoreboard); the divergence is noted in the file banner. The
 RT traversal core (`blocks/rt/lgpu_trav.c`) diverges from its
-fork copy the same way: its private read helpers are now bus
-reads on the GPU space and its interface no longer takes a base
-pointer.
+fork copy the same way: its private read helpers are bus typed
+reads on the GPU space and its interface takes no base pointer.
 
 ## Exclusions and residuals
 
@@ -151,11 +264,7 @@ pointer.
 - **The gallivm sampling service** (`blocks/tex/lp_lgpu_tex.c`,
   the fork-mirrored file) — not converted. Its JIT-compiled
   sampler dereferences texel memory through base pointers the
-  TEX shell programs into it; the shell resolves those pointers
-  through the bus. Compiled code is the Spike class, not a block
-  process.
-- **Instruction fetch** in SH reads the shader words through the
-  `prog` pointer the shell resolved through `lgpu_bus_ptr` at
-  launch; fetch itself is not a guest memory access.
+  TEX shell programs into it via window exception (i). Compiled
+  code is the Spike class, not a block process.
 - **Process-private heap memory** (malloc'd buffers inside the
   blocks) is not modeled space and stays native.
