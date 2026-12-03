@@ -1,0 +1,887 @@
+# LGPU HW Block Interface + External-Call Audit
+
+Date: 2026-12-03. Tree: lgpu master @ `0e06193` (the unified bus API
+landing). Audit only — no code was modified for this report.
+
+Governing framing (the user's): a HW block's interface must be
+clearly defined — as call arguments, return data structures, or
+external function calls. An external function call is **embedded**
+into the HW implementation (it becomes internal logic) unless it is
+(a) the memory API (`lgpu_bus_*`) or (b) an API that streams data in
+or out to another block. This audit identifies, per HW block: its
+interfaces, and every external function call, classified against
+that rule.
+
+Byte formats and per-block function lists are already documented in
+`docs/LGPU_Interface_Formats.md` and
+`docs/LGPU_Block_Function_Lists.md`; the bus API itself in
+`docs/LGPU_Bus_Interface.md`. This audit's new material is the
+**call-level** interface: process contracts, cross-TU signatures,
+callback surfaces, and the classified call inventory.
+
+## Scope
+
+In scope (HW blocks only, `blocks/`): GEOM (`geom/lgpu_geom.c`,
+`geom/lgpu_geom2.c`), RAST (`rast/lgpu_rast.c`, `rast/lgpu_rast2.c`),
+BE (`be/lgpu_be.c`, `be/lgpu_be2.c`), TEX (`tex/lgpu_tex.c` shell +
+`tex/lp_lgpu_tex.{c,h}` sampling service), RT (`rt/lgpu_rt.c` +
+`rt/lgpu_trav.{c,h}`), SH (`sh/lgpu_sh.c` + `sh/lp_lgpu_interp.{c,h}`),
+DMA (`dma/lgpu_dma.c`), and `blocks/common/*.h` as the format/API
+source. Excluded: `blocks/host/`, `blocks/submission/`,
+`blocks/firmware/`, `blocks/checker/`, `blocks/harness/` (the TEX
+service's second consumer, `checker/tex_refd.c`, is noted where
+relevant; the service is audited once, under TEX).
+
+## Method
+
+Ground truth first: undefined symbols (`nm -u`) per translation
+unit — the block objects compiled to a scratch directory with the
+`blocks/Makefile` flags (`gcc -O2 -Wall -Wextra -Icommon
+-ffp-contract=off`, `-Ish` / `-Irt` where the Makefile uses them),
+plus the retained TEX objects in `blocks/build/`
+(`lgpu_tex_main.o`, `lgpu_tex_service.o`). Cross-checked against a
+source scan of every in-scope file, so function-pointer calls,
+macro/builtin calls, and compiler-inlined calls (which leave no
+symbol) are not missed. Every call listed below traces to a symbol
+or a source line.
+
+Counting rules for the summary: the unit is a **distinct external
+function name at source level, per block process** (union over its
+TUs). Fortify aliases are normalized (`__fprintf_chk` → `fprintf`,
+`__memcpy_chk` → `memcpy`; `open64`/`mmap64` in the TEX build →
+`open`/`mmap`). Compiler runtime residue is excluded from the
+counts: `__libc_start_main`, `__cxa_finalize`, `__gmon_start__`,
+`_ITM_registerTMCloneTable`, `_ITM_deregisterTMCloneTable`,
+`__stack_chk_fail`, and pure data objects (`stderr`,
+`program_invocation_short_name` — the latter is a data dependency
+of the bus header's fault/trace path, noted in §1). Compiler
+builtins that carry datapath or ordering semantics
+(`__builtin_ffs`, `__builtin_ctz`, `__builtin_popcount`,
+`__sync_synchronize`) are counted, traced to source lines.
+
+## Classification legend
+
+- **MEM-API** — an `lgpu_bus_*` call: the memory interface. Stays
+  an interface.
+- **STREAM** — a call whose purpose is streaming data into or out
+  of another block. (Headline result: there are **no** direct
+  streaming calls between block processes — all inter-block data
+  moves through bus-written rings. The only STREAM calls in the
+  model are the two interpreter callbacks that *originate* streams,
+  §8.)
+- **EMBED** — becomes internal HW logic (datapath, internal data
+  movement, internal cross-TU entries).
+- **CONFIG** — exists only to build/configure the datapath at
+  setup time; its *output* is embedded logic, but the mechanism
+  itself has no HW form. The HW equivalent is named in each case.
+- **SCAFFOLD** — no HW counterpart at all (logging, process setup,
+  poll delays, env switches, threading primitives): model
+  scaffolding, neither embedded nor interface.
+
+A universal SCAFFOLD set recurs in every block's main TU and is
+listed once per block table in compressed form: `open`, `mmap`,
+`close`, `getenv`, `perror`, `exit`, `abort` (these enter through
+`lgpu_bus_init` / `lgpu_bus_fault` inlining in `lgpu_bus.h` — the
+bus's own mapping and fault plumbing — plus the block's fatal
+paths), `fprintf` (stderr logging), `usleep` (poll-loop delay),
+and `__sync_synchronize` (shared-memory ordering fence; flagged
+separately as F11).
+
+## 1. The common memory interface: `blocks/common/lgpu_bus.h`
+
+Every HW block's memory interface is the bus header (landed at
+`0e06193`; full description in `docs/LGPU_Bus_Interface.md`).
+Entry points, and which blocks call them:
+
+| Entry point | Signature (abridged) | Used by |
+|---|---|---|
+| `lgpu_bus_init` | `(unsigned mask, const char *host_path, const char *gpu_path, const char *reg_path)` | all block main TUs |
+| `lgpu_bus_ptr` | `(int space, uint64_t off, uint64_t len) -> uint8_t *` (checked, faulting) | all |
+| `lgpu_bus_try_ptr` | same, returns NULL instead of faulting | DMA only |
+| `lgpu_bus_rd32` / `lgpu_bus_rd64` | `(int space, uint64_t off) -> uint32_t / uint64_t` | RT traveller only |
+| `lgpu_bus_read` / `lgpu_bus_write` | `(int space, uint64_t off, void *, uint64_t len)` | SH shell (as the interpreter seam) |
+| `lgpu_bus_reg_rd` / `lgpu_bus_reg_wr` | `(uint32_t off) -> uint32_t` / `(uint32_t off, uint32_t v)` | GEOM, DMA (rd+wr); all others wr only |
+
+Spaces are `LGPU_BUS_HOST` / `LGPU_BUS_GPU` / `LGPU_BUS_REG`
+(`lgpu_bus.h`); `lgpu_bus_init` maps exactly the spaces in its
+mask, so the per-process permission set (G1) is enforced at map
+time and re-checked per access. The header's own external calls
+(`open`, `mmap`, `close`, `getenv`, `perror`, `exit`, `fprintf`,
+`abort`, `memcpy` inside the typed helpers) are the interface's
+implementation plumbing — SCAFFOLD-class libc calls in service of
+the MEM-API, counted in each block's SCAFFOLD row per the method
+above. The header also reads the data object
+`program_invocation_short_name` for fault/trace lines.
+
+Two register conventions are used by every block and are part of
+the de-facto interface (see F5 for their documentation status):
+the per-block pair at `LGPU_REG_BLOCK_DB + 8*id` (doorbell,
+written by *producers*) and `+ 4` (status, written by the block
+itself: `1` = ready, the request's seq / request_id = last
+completed, `0xDEAD` = hard fault).
+
+## 2. DMA — Copy Engine (`dma/lgpu_dma.c`, single TU)
+
+### Process interface
+
+- argv: `lgpu_dma <host_space> <gpu_space> <regfile> <audit_log>`
+  (the only HW block that takes a fourth argument, and the only
+  one mapping all three spaces).
+- Bus init mask: `MAP_HOST | MAP_GPU | MAP_REG` — the only process
+  permitted both memory spaces (G1).
+- Consumes: the DMA job ring in host space
+  (`LGPU_HOST_OFF_DMA_RING`, `struct lgpu_dma_header` +
+  `LGPU_DMA_N` × `struct lgpu_dma_job`, `lgpu_block.h`). Job ops:
+  `COPY`, `FILL`, `CT_POST`, `CT_ACK`, and `COPY_PITCH`
+  (`LGPU_DMA_COPY_PITCH`, parameters overlaid on the job's CT
+  payload field as `struct lgpu_dma_pitch`, `lgpu_m4.h`).
+- Produces: the job payloads themselves (copies/fills in either
+  space); CT H2G ring posts in GPU space (this block is the
+  single producer of the H2G head); G2H tail advances (`CT_ACK`).
+- Registers: writes `LGPU_REG_DMA_STATUS` (jobs completed),
+  `LGPU_REG_DMA_SEQ_ACK` (last completed seq), read-modify-writes
+  `LGPU_REG_IRQ_PENDING` (sets `LGPU_IRQ_DMA`), writes its
+  BLOCK_DB status slot = 1 at ready. Note: it never reads
+  `LGPU_REG_DMA_DOORBELL` — the engine polls the ring header in
+  memory; the doorbell register is notification for observers.
+- Stats: none of its own (it writes no `lgpu_stats` slot); its
+  observability channel is the audit log file (argv[4], one line
+  per job) — see F12.
+- Cross-TU interfaces: none (single TU).
+
+### External calls
+
+| Call | Class | Note |
+|---|---|---|
+| `lgpu_bus_init`, `lgpu_bus_ptr`, `lgpu_bus_try_ptr`, `lgpu_bus_reg_rd`, `lgpu_bus_reg_wr` | MEM-API (5) | `try_ptr` + an explicit space check form the job-facing accessor `space_ptr()`: job descriptors are untrusted, a bad space/range errors the *job* (`LGPU_JOB_ERROR`), never the engine; a job can never name the register page |
+| `memcpy`, `memset` | EMBED (2) | the copy/fill datapath itself |
+| `fopen`, `fprintf`, `fflush` | SCAFFOLD (3, flagged F12) | the audit log stream |
+| universal set (9) + `__sync_synchronize` | SCAFFOLD (10) | §Method |
+
+## 3. GEOM — Geometry Front-End (`geom/lgpu_geom.c` v1, `geom/lgpu_geom2.c` v2)
+
+### Process interface (both versions)
+
+- argv: `lgpu_geom[2] <gpu_space> <regfile>`; bus mask
+  `MAP_GPU | MAP_REG`.
+- Registers: own BLOCK_DB status (1 = ready, request seq =
+  completed, `0xDEAD` = fault). As a *consumer of SH*, GEOM is the
+  one in-scope block that reads a peer's status register: it
+  polls `BLOCK_DB + 8*LGPU_BLK_SH + 4` until it equals the
+  dispatch seq (see the rendezvous below).
+- Stats: `struct lgpu_stats` at `LGPU_GPU_OFF_STATS +
+  128*LGPU_BLK_GEOM` (REQ/ITEMS/TILES/ERR per `lgpu_m1.h`).
+- Cross-TU interfaces: none (single TU each).
+
+### v1 (`lgpu_geom.c`, M1 formats, `lgpu_m1.h`)
+
+- Consumes: Q_GEOM ring (`LGPU_GPU_OFF_Q_GEOM`,
+  `struct lgpu_geom_req`, 128 B). Reads the shader bundle
+  (`lgpu_bundle_hdr`) and the raw vertex buffer named by the
+  request.
+- Produces: VS input records at `LGPU_GPU_OFF_VSIN` (VF output);
+  bin-arena output at the request's `arena_off` (`struct
+  lgpu_setup_rec` + `struct lgpu_tile_entry[]`, SETUP/BIN); and a
+  **synchronous VS dispatch to SH**: writes an `lgpu_sh_req`
+  (stage VS) into Q_SH, writes SH's doorbell
+  (`BLOCK_DB + 8*LGPU_BLK_SH` = seq 7), then spin-polls SH's
+  status register for 7 (60000 × `usleep(100)` timeout → hard
+  error). The dispatch is a call in everything but form: ring
+  write (MEM-API) + doorbell (MEM-API) + blocking status poll.
+  Seq 7 is a GEOM-private constant (F13).
+
+### v2 (`lgpu_geom2.c`, M2 formats, `lgpu_m2.h`)
+
+- Consumes: Q2_GEOM ring (`LGPU_GPU_OFF_Q2_GEOM`,
+  `struct lgpu_geom2_req`). Reads the bundle, the draw-state
+  records (`lgpu_draw_state`; the bundle offset arrives in
+  `reserved[0..1]` — F6), vertex/index buffers.
+- Produces: the v2 prim arena (`LGPU_GPU_OFF_ARENA2`):
+  `lgpu_setup_rec2` prim slots with tile lists and stamp-scratch
+  bases, appended at the arena header's `n_prims`; VS dispatches
+  to SH over Q2_SH (`lgpu_sh2_req`) with the same
+  doorbell + status-poll rendezvous as v1, seqs from a local
+  counter starting at 100.
+
+### External calls (per version)
+
+| Call | Class | Note |
+|---|---|---|
+| `lgpu_bus_init`, `lgpu_bus_ptr`, `lgpu_bus_reg_rd`, `lgpu_bus_reg_wr` | MEM-API (4) | rd used only for the SH status poll |
+| `fmaf`, `lrintf` | EMBED (2) | viewport transform + fixed-point snap (FPU datapath) |
+| `memcpy`, `memset` | EMBED (2) | record marshaling (compiler-inlined in v1; `__memcpy_chk` symbol in v2) |
+| `__builtin_ffs` | EMBED (1, v2 only) | clip-plane priority walk in `clip_tri` |
+| universal set (9) + `__sync_synchronize` | SCAFFOLD (10) | |
+
+
+## 4. RAST — Binning + Rasterizer (`rast/lgpu_rast.c` v1, `rast/lgpu_rast2.c` v2)
+
+### Process interface (both versions)
+
+- argv: `lgpu_rast[2] <gpu_space> <regfile>`; bus mask
+  `MAP_GPU | MAP_REG`.
+- Registers: own BLOCK_DB status (1 / seq / `0xDEAD`); writes
+  SH's doorbell (`BLOCK_DB + 8*LGPU_BLK_SH` = `100 + tile_id`,
+  only when the tile produced ≥ 1 stamp) — a pure notification;
+  SH polls its rings, not the doorbell (F5).
+- Stats: slot `LGPU_BLK_RAST` (REQ/STAMPS/ITEMS/ERR).
+- Cross-TU interfaces: none.
+
+### v1 (`lgpu_rast.c`, `lgpu_m1.h`)
+
+- Consumes: Q_RAST ring (`LGPU_GPU_OFF_Q_RAST`,
+  `struct lgpu_rast_req`) — per-tile dispatches from the
+  firmware's D2 queue. Reads the prim's `lgpu_setup_rec` from the
+  M1 bin arena.
+- Produces: the tile's entry in the tileinfo table
+  (`LGPU_GPU_OFF_TILEINFO`, `struct lgpu_tileinfo`: stamp count
+  published, then state = `LGPU_TILE_OPEN`); one `lgpu_sh_req`
+  (stage FS) per covered stamp into Q_SH, carrying the interp
+  coefficient triples and facing — the INTERP data stream of the
+  partition, as ring records.
+
+### v2 (`lgpu_rast2.c`, `lgpu_m2.h`)
+
+- Consumes: Q2_RAST ring (`LGPU_GPU_OFF_Q2_RAST`,
+  `struct lgpu_rast2_req`, per-(prim, tile)). Reads
+  `lgpu_setup_rec2` from the prim slot, the `lgpu_draw_state`
+  (scissor, depth mode), and the bundle header — reached via the
+  bundle offset in the draw state's `reserved[0..1]` (F6).
+- Produces: the stamp list in the prim slot's stamp scratch
+  (`LGPU_ARENA2_STAMPS_OFF`: count word at +0 — the firmware's
+  drain counter — records at +16); one `lgpu_sh2_req` (stage FS)
+  per covered stamp into Q2_SH, with `draw_state_off` forwarded
+  by offset and the depth flag derived from the draw state.
+
+### External calls (each version)
+
+| Call | Class | Note |
+|---|---|---|
+| `lgpu_bus_init`, `lgpu_bus_ptr`, `lgpu_bus_reg_wr` | MEM-API (3) | no register reads |
+| `memset` | EMBED (1) | request-record zeroing (compiler-inlined; source-traced) |
+| universal set (9) + `__sync_synchronize` | SCAFFOLD (10) | |
+
+## 5. BE — Render Backends (`be/lgpu_be.c` v1, `be/lgpu_be2.c` v2)
+
+### Process interface (both versions)
+
+- argv: `lgpu_be[2] <gpu_space> <regfile>`; bus mask
+  `MAP_GPU | MAP_REG`.
+- Registers: own BLOCK_DB status (1 = ready; the magic value 55
+  acknowledges a CLEAR dispatch — a firmware-side convention,
+  F5/F13; `0xDEAD` on bad request type).
+- Stats: slot `LGPU_BLK_BE` (REQ/ITEMS/STAMPS/ERR; TILES in v2
+  via FLUSH).
+- Cross-TU interfaces: none.
+
+### v1 (`lgpu_be.c`, `lgpu_m1.h`)
+
+- Consumes: Q_BE ring (`LGPU_GPU_OFF_Q_BE`, `struct lgpu_be_req`,
+  384 B): `LGPU_BE_CLEAR` (from the firmware) and `LGPU_BE_FRAG`
+  (from SH, one 4×4 stamp of rtwrite results).
+- Reads/writes: the resident tile buffers (`LGPU_GPU_OFF_TILEC`
+  color, `LGPU_GPU_OFF_TILED` depth) and the framebuffer image
+  (`LGPU_GPU_OFF_FB`); reads the tileinfo table (tile state,
+  stamp counts) to decide flush: when `frags_seen` reaches
+  `n_stamps`, WB flushes the tile to the framebuffer and marks
+  the tile `LGPU_TILE_DONE`. ZS is pass-through at v1 (no depth
+  attachment in the M1 pipeline).
+
+### v2 (`lgpu_be2.c`, `lgpu_m2.h`)
+
+- Consumes: Q2_BE ring (`LGPU_GPU_OFF_Q2_BE`,
+  `struct lgpu_be2_req`, 512 B): `LGPU_BE2_CLEAR`, `LGPU_BE2_FRAG`
+  (with per-lane depth + `depth_mode`), `LGPU_BE2_FLUSH` (the
+  firmware's per-tile completion token).
+- Reads/writes: tile color/depth buffers, framebuffer, and the
+  depth image (`LGPU_GPU_OFF_DEPTHIMG`); ZS depth test + write
+  runs in the resident tile. No tileinfo table at v2 — completion
+  is the FLUSH record + stats counters.
+
+### External calls (each version)
+
+| Call | Class | Note |
+|---|---|---|
+| `lgpu_bus_init`, `lgpu_bus_ptr`, `lgpu_bus_reg_wr` | MEM-API (3) | |
+| `memcpy` | EMBED (1) | tile load/flush row movement (symbol in v1, inlined in v2) |
+| `rintf` | EMBED (1) | UNORM pack rounding in `pack_unorm` — gallivm's nearest-even conversion; compiler-inlined in both, source-traced |
+| universal set (9) + `__sync_synchronize` | SCAFFOLD (10) | the fence appears in both versions (3 sites in v1, 1 in v2) |
+
+## 6. TEX — Texture Samplers (`tex/lgpu_tex.c` shell + `tex/lp_lgpu_tex.{c,h}` service)
+
+Two TUs: the block shell (`lgpu_tex.c`, built by
+`tex/build_tex.sh` with Mesa-tree flags) and the sampling service
+(`lp_lgpu_tex.c`, re-homed verbatim from the Mesa fork at M2).
+The service is also consumed, unchanged, by
+`checker/tex_refd.c` (out of scope; second consumer of the same
+interface).
+
+### Process interface (shell)
+
+- argv: `lgpu_tex <gpu_space> <regfile>`; bus mask
+  `MAP_GPU | MAP_REG`.
+- Consumes: Q2_TEXREQ ring (`LGPU_GPU_OFF_Q2_TEXREQ`,
+  `struct lgpu_tex_req`, 1408 B, `lgpu_m2.h` + the M3 LOAD/STORE
+  marshaling in `lgpu_m3.h`). Requests are ingested into an
+  in-flight table (`LGPU_TEX3_INFLIGHT` = 16) and served
+  newest-first-then-round-robin; responses may complete out of
+  order and are matched by `request_id`.
+- Produces: Q2_TEXRESP ring (`LGPU_GPU_OFF_Q2_TEXRESP`,
+  `struct lgpu_tex_resp`, 1024 B).
+- Reads: the image/sampler descriptor tables named per request
+  (`lgpu_img_desc` 32 B, `lgpu_samp_desc` 16 B; handles are
+  entry-aligned byte offsets, validated D-ISA-13-style before
+  use) and texel data. Writes: texel data for `tex.store`
+  (through `lgpu_bus_ptr`, §Method) — but see F3 for the sampled
+  path.
+- Registers: own doorbell (`BLOCK_DB + 8*LGPU_BLK_TEX` =
+  response-ring head + 1, on each post), own status (1 = ready;
+  then the last posted `request_id`).
+- Stats: slot `LGPU_BLK_TEX`: REQ/ITEMS/ERR named; c[5]
+  in-flight high-water, c[6] out-of-order completions, c[7]
+  responses posted, c[8+funct3] per-op counts (documented across
+  `lgpu_m2.h`/`lgpu_m3.h` — F7).
+
+### Cross-TU interface: shell ↔ sampling service (`lp_lgpu_tex.h`)
+
+```c
+typedef void (*lp_lgpu_sample_fn)(const struct lp_jit_resources *res,
+                                  const float *coords,   // SoA [4][8]
+                                  const float *lod,      // [8], may be NULL
+                                  float *out);           // SoA [4][8]
+
+lp_lgpu_sample_fn lp_lgpu_tex_get_fn(
+    const struct lp_static_texture_state *tex_state,
+    const struct lp_static_sampler_state *samp_state,
+    unsigned sample_key, unsigned tex_unit, unsigned samp_unit);
+    // process-lifetime fixed-size cache (LP_LGPU_TEX_CACHE_SIZE,
+    // default 64); NULL on build failure or full table
+
+unsigned lp_lgpu_tex_vector_length(void);   // == 8 on the reference host
+```
+
+What crosses: **gallium types, not LGPU types.** The shell
+synthesizes `lp_static_texture_state` / `lp_static_sampler_state`
+from the pinned LGPU descriptors by fabricating `pipe_resource` /
+`pipe_sampler_view` / `pipe_sampler_state` values and feeding
+them to gallium's own constructors (below); per group of lanes it
+builds a local `lp_jit_resources` whose `textures[0]` is an
+`lp_jit_texture` it fills field-by-field (base pointer, width,
+height, depth, first/last level, per-level `row_stride[]`,
+`img_stride[]`, `mip_offsets[]`) and whose `samplers[0]` is an
+`lp_jit_sampler`. The returned function is then invoked per
+8-lane block: `fn(&local_res, coords, lod, out)` — a
+function-pointer call into JIT-compiled code. The `sample_key`
+encoding is gallium's `LP_SAMPLER_*` bit packing, composed in the
+shell from the request's funct3/aux.
+
+Data-dependency (not a call): the service reads the global
+`lp_native_vector_width`, which is valid only after the shell's
+`lp_build_init()` call — an implicit ordering dependency between
+the TUs, enforced only by the shell's
+`lp_lgpu_tex_vector_length() != 8` fault check (F10).
+
+### External calls — shell TU (`lgpu_tex_main.o`)
+
+| Call | Class | Note |
+|---|---|---|
+| `lgpu_bus_init`, `lgpu_bus_ptr`, `lgpu_bus_reg_wr` | MEM-API (3) | |
+| `lp_build_init` | CONFIG | one-time gallivm init; also sets `lp_native_vector_width` (F10). HW equivalent: none — the sampler is fixed logic |
+| `lp_sampler_static_texture_state`, `lp_sampler_static_sampler_state` | CONFIG | gallium constructors turning the fabricated pipe state into static sampler state. HW equivalent: the descriptor fields themselves, consumed by fixed logic |
+| `lp_jit_sampler_from_pipe` | CONFIG | builds the dynamic sampler state. HW equivalent: descriptor-parameterized logic |
+| `lp_lgpu_tex_get_fn`, `lp_lgpu_tex_vector_length` | CONFIG (2) | the service interface (§above): retrieval/configuration of the datapath; a miss triggers JIT compilation inside the service |
+| the returned `lp_lgpu_sample_fn` (function-pointer call) | EMBED (1) | the sampling datapath executing — gallivm `lp_build_sample_soa_code` output |
+| `floorf`, `isnan` | EMBED (2) | tex.store UNORM rounding / NaN clamp (FPU datapath) |
+| `memcpy`, `memset`, `memcmp` | EMBED (3) | descriptor marshaling; `memcmp` is the state-cache key compare |
+| `__builtin_ctz` | EMBED (1) | first-lane select in the 8-lane block packing |
+| `getenv` (`LGPU_TEX_DEBUG`) | SCAFFOLD (same name as the universal set's — no additional distinct count) | debug switch; the shell's second use of the universal `getenv` |
+| universal set (9) + `__sync_synchronize` | SCAFFOLD (10) | TEX build maps them to `open64`/`mmap64` |
+
+### External calls — service TU (`lp_lgpu_tex_service.o`, identical in `refd_service.o`)
+
+| Call | Class | Note |
+|---|---|---|
+| `gallivm_create`, `gallivm_verify_function`, `gallivm_compile_module`, `gallivm_jit_function`, `gallivm_free_ir` | CONFIG (5) | the LLVM JIT pipeline that *builds* a sampler function on a cache miss. HW equivalent: none — in HW the sampler is fixed logic parameterized by the descriptor; the "build" is the descriptor decode |
+| `lp_context_create` | CONFIG | LLVM context setup (static-inline in gallium headers; source-traced — its `LLVMContextCreate` is the visible symbol) |
+| `lp_llvm_sampler_soa_create`, `lp_build_sampler_soa_dynamic_state` | CONFIG (2) | sampler codegen objects |
+| `lp_build_sample_soa_code` | CONFIG | the codegen whose *output* is the EMBED datapath above |
+| `lp_build_undef`, `lp_build_vec_type`, `lp_int_type`, `lp_jit_init_cs_types` | CONFIG (4) | IR type/value construction helpers |
+| LLVM C API (18): `LLVMAddFunction`, `LLVMAppendBasicBlockInContext`, `LLVMBuildGEP2`, `LLVMBuildLoad2`, `LLVMBuildRetVoid`, `LLVMBuildStore`, `LLVMConstInt`, `LLVMContextCreate`, `LLVMCreateBuilderInContext`, `LLVMDisposeBuilder`, `LLVMFloatTypeInContext`, `LLVMFunctionType`, `LLVMGetParam`, `LLVMInt32TypeInContext`, `LLVMInt8TypeInContext`, `LLVMPointerType`, `LLVMPositionBuilderAtEnd`, `LLVMVoidTypeInContext` | CONFIG (18) | wrapper-function IR construction |
+| `memset`, `memcmp` | EMBED (2) | combined-state zeroing; cache key compare |
+| `pthread_mutex_lock`, `pthread_mutex_unlock` | SCAFFOLD (2) | cache serialization — the block is single-threaded in service; the lock exists for the fork-shared form |
+| `free` | SCAFFOLD (1) | releases the codegen sampler object after a build (CONFIG-adjacent heap hygiene) |
+
+
+## 7. RT — Ray Tracing Unit (`rt/lgpu_rt.c` shell + `rt/lgpu_trav.{c,h}` traveller)
+
+### Process interface (shell)
+
+- argv: `lgpu_rt <gpu_space> <regfile>`; bus mask
+  `MAP_GPU | MAP_REG`.
+- Consumes: RTREQ ring (`LGPU_GPU_OFF_RTREQ`,
+  `struct lgpu_rt_req`: per-lane origin/dir/tmin/tmax, flags,
+  cull mask, TLAS offset, `request_id`). Ingested into an
+  in-flight table (`LGPU_RT_INFLIGHT` = 16) with the TEX async
+  discipline; responses may complete out of order.
+- Produces: RTRESP ring (`LGPU_GPU_OFF_RTRESP`,
+  `struct lgpu_rt_resp`: per-lane `lgpu_rt_hit` + status —
+  OK / CANDIDATE / BAD_TLAS).
+- Registers: own doorbell = response-ring head + 1 per post;
+  own status (1 = ready; then last posted `request_id`).
+- Stats: slot `LGPU_BLK_RT`: c[0] responses posted, c[1] active
+  lanes, c[2] lane hits, c[3] lane misses, c[4] fault responses,
+  c[5] in-flight high-water, c[6] out-of-order completions,
+  c[7]/c[8]/c[9] cumulative box tests / triangle tests /
+  instance nodes (documented in `lgpu_m5.h` — F7).
+
+### Cross-TU interface: shell ↔ traveller (`lgpu_trav.h`)
+
+```c
+struct lgpu_trav_hit {          // == struct lgpu_rt_hit layout
+  uint32_t hit_word;            // [1:0]: 0 none / 1 triangle / 2 AABB; bit 8: front-face
+  float t, bary_u, bary_v;
+  uint32_t primitive_id, geometry_id, instance_custom_index,
+           instance_node_off;
+};
+struct lgpu_trav_stats { uint64_t box_tests, tri_tests, instance_nodes; };
+
+int lgpu_trav_query(uint64_t tlas,                 // GPU-space offset
+                    const float origin[3], const float dir[3],
+                    float tmin, float tmax,
+                    uint32_t flags, uint32_t cull_mask,   // SPIR-V ray-query values
+                    struct lgpu_trav_hit *out,
+                    struct lgpu_trav_stats *stats);
+    // returns LGPU_TRAV_OK / LGPU_TRAV_CANDIDATE / LGPU_TRAV_BAD_STACK
+```
+
+The shell enforces the layout identity with
+`_Static_assert(sizeof(struct lgpu_trav_hit) ==
+sizeof(struct lgpu_rt_hit))` and `memcpy`s the traveller's
+record into the response. The traveller is a pure function of
+its arguments plus GPU-space reads: every AS read goes through
+its internal `rd32`/`rd64`/`rdf` wrappers over
+`lgpu_bus_rd32` / `lgpu_bus_rd64` (`LGPU_BUS_GPU`) — the
+traveller TU is the one block TU that calls the typed bus
+accessors directly and touches no other bus entry point (its
+only undefined bus references are the `lgpu_bus_base` /
+`lgpu_bus_len` / `lgpu_bus_trace` globals behind the inlines).
+One format duplication lives here: the BVH node-type constants
+are re-defined in `lgpu_trav.c` instead of taken from
+`lgpu_m5.h`, deliberately, to keep the file self-contained for
+the fork copy (F9).
+
+### External calls
+
+| Call | TU | Class | Note |
+|---|---|---|---|
+| `lgpu_bus_init`, `lgpu_bus_ptr`, `lgpu_bus_reg_wr` | shell | MEM-API (3) | |
+| `lgpu_bus_rd32`, `lgpu_bus_rd64` | traveller | MEM-API (2) | all AS fetch |
+| `lgpu_trav_query` | shell→trav | EMBED (1) | internal cross-TU entry; the traveller core is the RT datapath |
+| `fmaxf`, `fminf` | traveller | EMBED (2) | slab-test datapath |
+| `memcpy`, `memset` | both | EMBED (2) | hit-record copy; request/response zeroing |
+| universal set (9) + `__sync_synchronize` | shell | SCAFFOLD (10) | the traveller's `abort`/`fprintf` undefineds are the bus fault path inlined in its TU |
+
+## 8. SH — Shader Array (`sh/lgpu_sh.c` shell + `sh/lp_lgpu_interp.{c,h}` interpreter)
+
+Two TUs: the block shell and the Xlgpu warp interpreter
+(extracted from the Mesa fork at M1; the block copy has since
+diverged by the M3 scoreboard and the bus seam). This is the
+only HW block whose internal interface is a callback surface,
+and the only one with STREAM-class calls.
+
+### Process interface (shell)
+
+- argv: `lgpu_sh <gpu_space> <regfile>`; bus mask
+  `MAP_GPU | MAP_REG`.
+- Consumes three rings: Q_SH (`LGPU_GPU_OFF_Q_SH`,
+  `struct lgpu_sh_req` — v1 VS/FS dispatches from GEOM/RAST),
+  Q2_SH (`LGPU_GPU_OFF_Q2_SH`, `struct lgpu_sh2_req` — v2
+  dispatches), Q4_SH (`LGPU_GPU_OFF_Q4_SH`,
+  `struct lgpu_sh4_req` — CS workgroups from the firmware).
+  Service priority per pass: v2 scheduler, then CS, then v1.
+- Produces: Q_BE (`lgpu_be_req` FRAG, v1) and Q2_BE
+  (`lgpu_be2_req` FRAG, v2) — fragment results to BE; Q2_TEXREQ
+  (tex requests, as TEX's client) and RTREQ (trace requests, as
+  RT's client); VS output records at the dispatch's `out_off`;
+  the SHDBG directed-stamp dump (`LGPU_GPU_OFF_SHDBG`); the CS
+  descriptor heap (`LGPU_GPU_OFF_CS_HEAP`) and zeroed CS SLM
+  region at workgroup launch.
+- Consumes (as client): Q2_TEXRESP and RTRESP rings; responses
+  are matched to resident warps by `request_id` and installed
+  into the warp state between interpreter slices.
+- Registers: own BLOCK_DB status (1 = ready; last completed
+  dispatch seq; `0xDEAD` = hard error); doorbell writes to BE
+  (head + 1 per FRAG post), TEX (request_id per tex post), RT
+  (request_id per trace post).
+- Stats: slot `LGPU_BLK_SH` — named REQ/ITEMS/WARPS/ERR plus
+  c[8] tex sends, c[9] scoreboard parks, c[10] tex outstanding
+  high-water, c[11] drain parks, c[12] queue-full parks, c[13]
+  slices, c[14] slices-while-parked, c[15] dropped response
+  lanes (documented in `lgpu_m3.h`); plus two dedicated
+  structures written in GPU space: `struct lgpu_cs_stat`
+  (`LGPU_GPU_OFF_CS_STAT`: warps/slices/barriers/wg_done — the
+  firmware's CS drain counter is `wg_done`) and
+  `struct lgpu_m5_stat` (`LGPU_GPU_OFF_M5STAT`: trace sends /
+  parks / high-water / full parks / slices-while-parked).
+
+### Cross-TU interface: shell ↔ interpreter (`lp_lgpu_interp.h`)
+
+Run entry points (the interpreter owns no state between calls
+except what `lp_lgpu_warp_state` carries):
+
+```c
+int lp_lgpu_warp_run(struct lp_lgpu_warp_state *w,
+                     const uint32_t *prog, unsigned prog_words);
+    // to completion; bar.wg counts as immediately complete;
+    // 0 ok, -1 fault (fault_pc/fault_word in the state)
+
+int lp_lgpu_warp_run_slice(struct lp_lgpu_warp_state *w,
+                           const uint32_t *prog, unsigned prog_words);
+    // resumable: LP_LGPU_RUN_DONE / LP_LGPU_RUN_BARRIER /
+    // LP_LGPU_RUN_TEXWAIT (+ exec_park_cause: SCORE / DRAIN / FULL)
+```
+
+The state structure (`struct lp_lgpu_warp_state`, ~the whole
+interface) carries in: both register files, initial masks, the
+callback table below, SLM pointer + size, the two declared local
+windows (param block, stack arena — address + size), interp
+coefficient pointers + channel count, pixel coordinates; and
+carries out: `rt_color[8][32][4]` + `rt_written[]` masks,
+`depth_value[]` + `depth_written`, scoreboard state
+(`pend_f`/`pend_x`, `tex_out_loads`/`tex_out_stores`,
+`trace_out`), saved execution state for resumption, and fault
+reporting. The shell reads the outputs directly from the
+structure after/between runs — the structure *is* the return
+data structure.
+
+Callback surface provided by the shell (function pointers +
+opaque, installed per launch):
+
+```c
+typedef bool (*lp_lgpu_csr_read_fn)(void *opaque, unsigned lane,
+                                    uint32_t csr, uint64_t *value);
+    // shell: sh_csr_read (graphics) / sh4_csr_read (CS);
+    // false = unimplemented CSR, interpreter faults
+
+typedef int (*lp_lgpu_tex_fn)(void *opaque,
+                              struct lp_lgpu_warp_state *w,
+                              const struct lp_lgpu_tex_op *op);
+    // op: funct3, aux, group_base, rs1, rs2, rd, active/dead/exited
+    // returns LP_LGPU_TEXCB_FAULT / SYNC / ASYNC / FULL
+    // shell: sh3_tex_op (v2 path); NULL on v1 and CS paths
+    // (a tex send then faults the warp — deliberate)
+
+typedef int (*lp_lgpu_trace_fn)(void *opaque,
+                                struct lp_lgpu_warp_state *w,
+                                const struct lp_lgpu_trace_op *op);
+    // op: group_base, rs1 (TLAS handle), rs2 (packed flags/cull),
+    // active/dead/exited; same TEXCB_* return codes
+    // shell: sh5_trace_op
+
+uint64_t lp_lgpu_bus_load(uint64_t addr, unsigned size);
+void     lp_lgpu_bus_store(uint64_t addr, uint64_t value, unsigned size);
+    // the interpreter's memory seam, implemented by the shell
+    // over lgpu_bus_read / lgpu_bus_write (GPU space)
+```
+
+How the interpreter routes a guest access (`load_mem` /
+`store_mem` in `lp_lgpu_interp.c`): (1) the SLM aperture
+(`0xFFFE_0000_0000 + [0, slm_size)`) → direct pointer into the
+shell-provided SLM buffer; (2) an address inside a declared
+local window (param block / stack arena) → the address *is* the
+shell's host pointer, dereferenced directly; (3) anything else
+→ a GPU-space offset through `lp_lgpu_bus_load` /
+`lp_lgpu_bus_store`. Classes (1) and (2) are the documented
+core-local classes (see F4); class (3) is MEM-API. Instruction
+fetch is *not* routed: the run loop dereferences
+`prog[pc / 4]` through the raw pointer the shell resolved at
+launch (F2).
+
+The tex/trace callbacks are the model's only STREAM calls:
+each marshals the warp's op into the pinned request record
+(`lgpu_tex_req` / `lgpu_rt_req`), writes it to the target
+block's ring through the bus, rings the doorbell, and returns
+ASYNC; the response stream returns through the response rings
+and the shell's install functions (`sh3_install_response`,
+`sh5_install_response`), which write results into the warp
+state's register files and clear scoreboard bits. The callback
+is the stream's *origin*; the transport itself is MEM-API ring
+writes.
+
+### External calls
+
+| Call | TU | Class | Note |
+|---|---|---|---|
+| `lgpu_bus_init`, `lgpu_bus_ptr`, `lgpu_bus_reg_wr`, `lgpu_bus_read`, `lgpu_bus_write` | shell | MEM-API (5) | read/write appear as the `lp_lgpu_bus_load`/`store` definitions |
+| `lp_lgpu_bus_load`, `lp_lgpu_bus_store` | interp (undefined) → shell (definition) | MEM-API (the seam) | counted at block level in the 5 above |
+| tex callback (`sh3_tex_op` via `lp_lgpu_tex_fn`) | interp→shell | STREAM (1) | originates the SH→TEX request stream |
+| trace callback (`sh5_trace_op` via `lp_lgpu_trace_fn`) | interp→shell | STREAM (1) | originates the SH→RT request stream |
+| `lp_lgpu_warp_run`, `lp_lgpu_warp_run_slice` | shell→interp | EMBED (2) | internal cross-TU entries; the interpreter core is the SH datapath |
+| CSR provider (`sh_csr_read` / `sh4_csr_read` via `lp_lgpu_csr_read_fn`) | interp→shell | EMBED (1) | SH-internal state (identity/position CSRs), not a stream to another block |
+| `fma`, `fmaf`, `sqrt`, `sqrtf`, `nearbyint`, `nearbyintf`, `ceil`, `floor` | interp | EMBED (8) | FPU/SFU datapath: FMA and fsqrt instructions; the `lgpu_sfu_*` D-ISA-12 algorithms are built from `fmaf`/`nearbyintf`; `ceil`/`floor`/`nearbyint` implement fcvt rounding modes (`floor` source-traced, compiler-inlined) |
+| `memcpy`, `memset` | both | EMBED (2) | marshaling, state zeroing |
+| `__builtin_popcount` | shell | EMBED (1) | dropped-lane accounting at response install (`__popcountdi2` is its runtime form in the object) |
+| `aligned_alloc` | shell | SCAFFOLD (1) | per-lane stack arenas (host allocation of core-local launch state) |
+| universal set (9) + `__sync_synchronize` | shell | SCAFFOLD (10) | |
+
+
+## 9. Consolidated classification summary
+
+Distinct external call names per block process, by class
+(counting rules in §Method). Per-block detail in §§2–8.
+
+| Block process | MEM-API | STREAM | EMBED | CONFIG | SCAFFOLD | Total |
+|---|---:|---:|---:|---:|---:|---:|
+| DMA (`lgpu_dma`) | 5 | 0 | 2 | 0 | 12 | 19 |
+| GEOM v1 (`lgpu_geom`) | 4 | 0 | 4 | 0 | 10 | 18 |
+| GEOM v2 (`lgpu_geom2`) | 4 | 0 | 5 | 0 | 10 | 19 |
+| RAST v1 (`lgpu_rast`) | 3 | 0 | 1 | 0 | 10 | 14 |
+| RAST v2 (`lgpu_rast2`) | 3 | 0 | 1 | 0 | 10 | 14 |
+| BE v1 (`lgpu_be`) | 3 | 0 | 2 | 0 | 10 | 15 |
+| BE v2 (`lgpu_be2`) | 3 | 0 | 2 | 0 | 10 | 15 |
+| TEX (`lgpu_tex`: shell + service) | 3 | 0 | 7 | 37 | 13 | 60 |
+| RT (`lgpu_rt`: shell + traveller) | 5 | 0 | 5 | 0 | 10 | 20 |
+| SH (`lgpu_sh`: shell + interpreter) | 5 | 2 | 14 | 0 | 11 | 32 |
+| **Total** | **38** | **2** | **43** | **37** | **106** | **226** |
+
+Reading of the table:
+
+- The memory interface is genuinely unified: every block's
+  modeled-memory traffic goes through `lgpu_bus_*`, and the
+  per-block MEM-API sets are small (3–5 entry points).
+- STREAM is nearly empty *by construction*: inter-block
+  streaming is ring records in GPU space (MEM-API writes), so
+  the only calls that originate a stream are SH's two
+  interpreter callbacks. No block process calls another block
+  process.
+- CONFIG is entirely concentrated in TEX (37 of 37): the
+  gallivm/LLVM JIT machinery that manufactures sampler
+  functions. Everywhere else, what a block computes is already
+  in its source (EMBED).
+- SCAFFOLD is the largest class and is dominated by the
+  10-name universal set repeated in every process — the cost of
+  the one-process-per-block host realization, not of the HW
+  design.
+
+## 10. Findings
+
+### Bus bypasses (data crossing a boundary without `lgpu_bus_*`)
+
+- **F3 — JIT sampler texel reads (known, documented).** The TEX
+  shell programs `lp_jit_texture.base =
+  lgpu_bus_ptr(LGPU_BUS_GPU, img0->base_va, 1)` (plus per-level
+  strides/offsets) into the resources struct; the JIT-compiled
+  sampler then dereferences that raw host pointer for every
+  texel fetch. The pointer is *minted* through the bus's checked
+  accessor (so the base is validated once), but no sampled read
+  or its address arithmetic passes through the bus. This is the
+  residual recorded in `docs/LGPU_Bus_Interface.md`; it is
+  unavoidable while the datapath is JIT-compiled gallivm code,
+  and it disappears when the sampler becomes fixed logic
+  reading through the bus (or its CL/RTL equivalent).
+- **F2 — SH instruction fetch.** The interpreter's run loop
+  fetches `prog[pc / 4]` through the raw `const uint32_t *prog`
+  the shell resolved via `lgpu_bus_ptr` at launch (all three
+  launch paths: v1, v2 scheduler, CS). Data loads/stores from
+  the same warp go through the bus; fetch does not. The bus doc
+  takes the position that "fetch itself is not a guest memory
+  access"; under this audit's framing it is still a
+  boundary-crossing read that no interface defines — the
+  program-window concept exists only as the `prog` parameter of
+  the run entry points. Flagged as an implicit interface, not a
+  defect.
+- **F4 — interpreter local classes.** SLM-aperture accesses and
+  accesses inside the two declared local windows (param block,
+  stack arena) are served by direct pointer dereference inside
+  the interpreter, by design (core-local state, documented in
+  `lp_lgpu_interp.h` and the bus doc). Two consequences worth
+  recording: (a) for CS workgroups the "SLM buffer" is a
+  GPU-space region (`LGPU_GPU_OFF_CS_SLM`) whose bus-minted
+  pointer is handed to the interpreter as `w->slm`, so CS SLM
+  traffic bypasses the bus per access even though the region
+  lives in GPU space; (b) guest registers a0/sp carry *host
+  pointers* for the param block and stack arena — the only
+  pointer-form guest values left in the model (F14).
+
+### Implicit / undocumented interfaces
+
+- **F1 — dead interface surface in the warp state.** The shell
+  sets `w->tex_img_table`, `w->tex_img_table_bytes`,
+  `w->tex_samp_table`, `w->tex_samp_table_bytes` at every FS
+  launch (`lgpu_sh.c`), and `lp_lgpu_interp.h` documents them
+  as "resident descriptor tables the callback validates handles
+  against" — but the block-copy interpreter never reads them
+  (grep-verified: no use in `lp_lgpu_interp.c`). Handle
+  validation in fact happens in TEX. The fields are vestigial
+  from the sim form, where the in-process callback did
+  validate. An interface field that is written, documented,
+  and unused is worse than an absent one: a CL/RTL porter
+  would implement validation in the wrong block.
+- **F5 — doorbell payload semantics are unpinned.**
+  `lgpu_block.h` defines the per-block register pair only as
+  "{doorbell, status} u32 pairs". The payload conventions live
+  in producer code and differ per pair: GEOM→SH doorbell =
+  dispatch seq (constant 7 at v1; a counter from 100 at v2);
+  RAST→SH = `100 + tile_id`, written only for non-empty tiles;
+  SH→BE = FRAG-ring head + 1; TEX→own = response
+  head + 1; SH→TEX / SH→RT = the request_id; TEX/RT status =
+  last posted request_id; BE status = 55 to acknowledge CLEAR.
+  No in-scope block ever *reads* a doorbell (GEOM reads SH's
+  *status*); the doorbells are notifications whose only
+  consumers are the firmware and the harness. The status side
+  is better behaved (1 / seq / 0xDEAD everywhere) but equally
+  unpinned.
+- **F6 — interfaces smuggled through `reserved` fields.** Four
+  live payloads ride fields named `reserved` in pinned structs:
+  (1) `lgpu_draw_state.reserved[0..1]` = the bundle GPU offset
+  (consumed by GEOM2, RAST2, SH; documented in an `lgpu_m2.h`
+  comment); (2) `lgpu_bundle_hdr.reserved[0..1]` = tex-slot
+  record count / byte offset (with accessor macros
+  `LGPU_BUNDLE_NTEXSLOTS` / `LGPU_BUNDLE_TEXSLOTS_OFF` — the
+  most formal of the four); (3) `lgpu_cs_desc.reserved[0..1]` =
+  the M5 push-extension GPU offset (read by SH via
+  `memcpy(&poff, d->reserved, 8)` when `reserved0`'s
+  `LGPU_M5_DESC_PUSH_EXT` bit is set); (4)
+  `lgpu_draw_state.reserved[2]` = flag bits (`LGPU_M3_DS_CONST`,
+  `LGPU_M5_DS_RT`) that gate two extension records stacked
+  after the draw state in milestone order — the record layout
+  at `draw_state_off` is determined by flag bits plus a
+  stacking convention stated in SH's code comments and the
+  m3/m5 headers. Each is documented *somewhere*; none is a
+  named field in the pinned format.
+- **F7 — stats indices are a fragmented convention.** The
+  shared `struct lgpu_stats { uint64_t c[16]; }` gets named
+  slots 0–5 in `lgpu_m1.h` (REQ/ITEMS/WARPS/TILES/ERR/STAMPS),
+  but the names are per-block in effect and are silently
+  overridden: RT's c[2]/c[3] are lane hits/misses (not
+  WARPS/TILES), TEX's and RT's c[5] are in-flight high-waters
+  (not STAMPS). The full dictionary is spread across four
+  headers (m1 names; m2's c[8+funct3]; m3's SH c[8..15] and TEX
+  c[5..7]; m5's RT c[0..9]) and must be assembled by the
+  reader. The M5 additions (`lgpu_cs_stat`, `lgpu_m5_stat`)
+  show the better pattern: named structs.
+- **F8 — TEX op encodings live in SH's directory.** The
+  `LGPU_TEX_F3_*` / `LGPU_TEX_AUX_*` constants that define the
+  TEX request funct3 space are defined in `sh/lgpu_enc.h` (the
+  Xlgpu encoding header), and the TEX shell includes
+  `../sh/lgpu_enc.h`. The encodings are ISA-level constants;
+  the dependency direction (TEX → SH's header) is an artifact
+  of where they were first pinned.
+- **F9 — duplicated BVH format constants.** `lgpu_trav.c`
+  re-defines the Lavapipe BVH node-type constants that
+  `lgpu_m5.h` also pins, deliberately, to stay self-contained
+  for the fork copy (stated in the traveller's header). Two
+  definitions of one format, kept in agreement by hand.
+- **F10 — TEX service ordering dependency via a global.**
+  `lp_lgpu_tex_vector_length()` (and every JIT build) depends
+  on the gallivm global `lp_native_vector_width`, valid only
+  after the shell's one `lp_build_init()` call. Nothing in
+  `lp_lgpu_tex.h` states the precondition; the shell enforces
+  it only by faulting when the length reads ≠ 8.
+- **F13 — the GEOM→SH rendezvous is an unpinned protocol.**
+  GEOM's VS dispatch is a blocking remote call assembled from a
+  ring write, a doorbell write, and a status poll with a
+  6-second timeout and magic seq values (7 at v1; ≥ 100 at
+  v2; RAST's doorbells live in the same 100+ namespace as
+  `100 + tile_id`). The seq namespaces (1 = ready, 7 = v1 VS,
+  100+ = v2/tile) are conventions distributed across three
+  blocks' sources. It works because there is exactly one
+  producer per ring; the protocol itself is defined nowhere.
+- **F14 — local windows are host pointers.** The interpreter's
+  param-block and stack-arena windows are identified by the
+  shell's host addresses, and those addresses are loaded into
+  guest registers (a0, sp). Documented and deliberate (the bus
+  doc's core-local class), but the interface is stated in
+  host-process terms; a CL/RTL stage needs the windows as
+  address *ranges in a defined space* (param SRAM, stack SRAM),
+  not as pointer identity.
+
+### Non-fitting calls
+
+- **F11 — `__sync_synchronize` (every block; 1–12 sites each).**
+  Classified SCAFFOLD, but it fits nowhere cleanly: it is not
+  logging or setup — it is the ordering primitive that makes
+  the shared-memory ring protocol correct (publish payload,
+  fence, advance head). It has no HW counterpart because in HW
+  the ordering *is* the interconnect's contract. Its presence
+  marks exactly the places where the model's transport
+  (shared memory + polling) substitutes for a bus protocol;
+  the CL stage will have to replace each site with an explicit
+  ordering/visibility rule.
+- **F12 — DMA's audit log.** `fopen`/`fprintf`/`fflush` to a
+  file are SCAFFOLD by the letter (no HW counterpart), but the
+  log is a *stream out of the block* that the harness gate
+  consumes as the cross-space traffic proof — functionally an
+  interface to the testbench. It is the DMA block's only
+  observability channel (it has no stats slot). Flagged so the
+  CL/RTL stage decides consciously whether an audit/trace
+  stream is a defined observability interface or remains
+  testbench scaffolding.
+- The TEX service's `free` sits between CONFIG and SCAFFOLD
+  (it disposes of a CONFIG artifact); counted SCAFFOLD, noted
+  here.
+
+## 11. Recommendations — interfaces to formally define before CL/RTL
+
+In priority order:
+
+1. **Pin the doorbell/status protocol** (F5, F13): per
+   block-pair payload semantics for the doorbell word, the
+   status values (ready / seq / 0xDEAD), and the seq
+   namespaces — one section in the interface-formats doc,
+   sourced from the producer code inventoried here. The
+   GEOM→SH blocking rendezvous should be named as the
+   synchronous-dispatch pattern it is.
+2. **Promote the four reserved-field payloads to named
+   fields** (F6) in `lgpu_m2.h` / `lgpu_m5.h` at the next
+   format revision: draw-state bundle offset, bundle tex-slot
+   count/offset, CS-desc push-extension offset, and the
+   draw-state extension-record stacking rule.
+3. **Re-pin the TEX shell↔service boundary on LGPU types**
+   (F3, F10, §6): the de-facto sampler parameter set is the
+   fields of `lp_static_texture_state` /
+   `lp_static_sampler_state` / `lp_jit_texture` that the shell
+   actually fills. Extract that list as the pinned "sampler
+   state" interface (the HW sampler's descriptor-parameter
+   set), state the `lp_build_init` precondition or eliminate
+   it, and define how texel fetch reaches memory once the JIT
+   is gone.
+4. **Define the SH internal interface as a spec** (§8, F1,
+   F2, F14): `lp_lgpu_interp.h` already is the de-facto
+   contract — promote it: remove or use the dead descriptor
+   table fields (F1); decide the fetch interface (a bus read
+   class, or a formally declared program window beside the
+   SLM/param/stack local classes); restate the local windows
+   as address ranges in defined core-local spaces rather than
+   host pointers.
+5. **One stats dictionary** (F7): a single table of per-block
+   `lgpu_stats` index assignments (assembled from m1/m2/m3/m5
+   as inventoried here), or migration of the remaining
+   indexed counters to named structs on the `lgpu_m5_stat`
+   pattern.
+6. **Move the TEX funct3/aux encodings** (F8) to
+   `blocks/common/` (or `isa/`) so TEX no longer includes a
+   header from SH's directory.
+7. **Resolve the BVH constant duplication** (F9): either pin
+   the traveller's copy as the shared fork/block form, or
+   include `lgpu_m5.h` — one definition of the node format.
+8. **Decide the DMA audit stream's status** (F12): name it a
+   testbench-only observability interface in the formats doc,
+   so its absence from HW is a decision rather than an
+   omission.
+
+Not recommended to change: the ring-through-bus streaming
+discipline itself (the audit confirms no block bypasses it for
+inter-block data), the traveller's typed-accessor fetch model
+(the cleanest block interface in the tree), and DMA's
+`try_ptr` job-facing accessor (the one place a non-faulting
+bus form is contractually required).
+
+---
+
+*Evidence base: `nm -u` on per-TU objects built with the
+`blocks/Makefile` flags (scratch dir, tree untouched) and on
+`blocks/build/lgpu_tex_{main,service}.o`; source scans of all
+in-scope files at `0e06193`. Counts follow the rules in
+§Method; runtime-residue symbols are excluded from all
+tables.*
