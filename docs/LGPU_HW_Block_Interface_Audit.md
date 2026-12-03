@@ -3,6 +3,14 @@
 Date: 2026-12-03. Tree: lgpu master @ `0e06193` (the unified bus API
 landing). Audit only — no code was modified for this report.
 
+Revision 2026-12-03: per the user's ruling, externals called only
+by the `lgpu_bus_*` implementation itself (the bus header's
+mapping, fault, and trace plumbing) are excluded from SCAFFOLD
+and counted as MEM-API plumbing; SCAFFOLD counts were recomputed
+by per-symbol source attribution (a symbol stays SCAFFOLD for a
+block only if the block's own source calls it directly). See the
+classification legend.
+
 Governing framing (the user's): a HW block's interface must be
 clearly defined — as call arguments, return data structures, or
 external function calls. An external function call is **embedded**
@@ -74,18 +82,35 @@ builtins that carry datapath or ordering semantics
 - **CONFIG** — exists only to build/configure the datapath at
   setup time; its *output* is embedded logic, but the mechanism
   itself has no HW form. The HW equivalent is named in each case.
-- **SCAFFOLD** — no HW counterpart at all (logging, process setup,
-  poll delays, env switches, threading primitives): model
-  scaffolding, neither embedded nor interface.
+- **SCAFFOLD** — no HW counterpart at all (logging, poll delays,
+  env switches, threading primitives, block-called fatal paths):
+  model scaffolding, neither embedded nor interface. Attribution
+  rule (2026-12-03 revision): a symbol counts as SCAFFOLD for a
+  block only if the block's own source calls it directly.
+  Externals a TU references solely through `lgpu_bus.h` inlining
+  are the memory API's own plumbing: they belong to MEM-API, are
+  excluded from the SCAFFOLD rows, and are *not* added to the
+  per-block MEM-API counts (which count distinct `lgpu_bus_*`
+  entry points only).
 
-A universal SCAFFOLD set recurs in every block's main TU and is
-listed once per block table in compressed form: `open`, `mmap`,
-`close`, `getenv`, `perror`, `exit`, `abort` (these enter through
-`lgpu_bus_init` / `lgpu_bus_fault` inlining in `lgpu_bus.h` — the
-bus's own mapping and fault plumbing — plus the block's fatal
-paths), `fprintf` (stderr logging), `usleep` (poll-loop delay),
-and `__sync_synchronize` (shared-memory ordering fence; flagged
-separately as F11).
+The libc names recurring in every block's main-TU object
+(`open`, `mmap`, `close`, `getenv`, `perror`, `exit`, `abort`,
+`fprintf`, `usleep`) come mostly from `lgpu_bus.h` itself:
+`lgpu_bus_init`'s mapping path (`open`/`mmap`/`close`, with
+`perror`/`exit` on failure), the `lgpu_bus_fault` path
+(`fprintf`/`abort`), and the `LGPU_BUS_TRACE` switch (`getenv`).
+Per-symbol greps of each block's own sources (the attribution
+rule above) found: `open`, `mmap`, `close`, and `abort` are
+bus-only in **every** block — excluded everywhere. `getenv` is
+bus-only except the TEX shell's own `LGPU_TEX_DEBUG` read.
+`perror` is bus-only except DMA (its audit-log open failure) and
+SH (stack-arena allocation failures). `exit` is bus-only except
+SH's own hard-error helpers. `fprintf` (stderr logging and fatal
+messages), `usleep` (poll-loop delays), and
+`__sync_synchronize` (the shared-memory ordering fence; flagged
+separately as F11) are called directly by every block's main TU
+and stay SCAFFOLD everywhere. Each block table below lists only
+its block-called SCAFFOLD names.
 
 ## 1. The common memory interface: `blocks/common/lgpu_bus.h`
 
@@ -105,12 +130,14 @@ Entry points, and which blocks call them:
 Spaces are `LGPU_BUS_HOST` / `LGPU_BUS_GPU` / `LGPU_BUS_REG`
 (`lgpu_bus.h`); `lgpu_bus_init` maps exactly the spaces in its
 mask, so the per-process permission set (G1) is enforced at map
-time and re-checked per access. The header's own external calls
-(`open`, `mmap`, `close`, `getenv`, `perror`, `exit`, `fprintf`,
-`abort`, `memcpy` inside the typed helpers) are the interface's
-implementation plumbing — SCAFFOLD-class libc calls in service of
-the MEM-API, counted in each block's SCAFFOLD row per the method
-above. The header also reads the data object
+time and re-checked per access. The header's own external calls (`open`, `mmap`, `close`,
+`getenv`, `perror`, `exit`, `fprintf`, `abort`, `memcpy` inside
+the typed helpers) are the interface's implementation plumbing:
+under the attribution rule they are counted as MEM-API, not
+SCAFFOLD, and appear in no block's SCAFFOLD row. (Where a block's
+own source also calls one of these names directly, that call is
+the block's and is listed in its SCAFFOLD row; see the legend.)
+The header also reads the data object
 `program_invocation_short_name` for fault/trace lines.
 
 Two register conventions are used by every block and are part of
@@ -155,8 +182,8 @@ completed, `0xDEAD` = hard fault).
 |---|---|---|
 | `lgpu_bus_init`, `lgpu_bus_ptr`, `lgpu_bus_try_ptr`, `lgpu_bus_reg_rd`, `lgpu_bus_reg_wr` | MEM-API (5) | `try_ptr` + an explicit space check form the job-facing accessor `space_ptr()`: job descriptors are untrusted, a bad space/range errors the *job* (`LGPU_JOB_ERROR`), never the engine; a job can never name the register page |
 | `memcpy`, `memset` | EMBED (2) | the copy/fill datapath itself |
-| `fopen`, `fprintf`, `fflush` | SCAFFOLD (3, flagged F12) | the audit log stream |
-| universal set (9) + `__sync_synchronize` | SCAFFOLD (10) | §Method |
+| `fopen`, `fprintf`, `fflush` | SCAFFOLD (3, flagged F12) | the audit log stream; `fprintf` also serves the block's stderr usage/ready lines |
+| `perror`, `usleep`, `__sync_synchronize` | SCAFFOLD (3) | block-called: `perror` = audit-log open failure; `usleep` = job-ring poll delay; the fence = ring ordering (F11) |
 
 ## 3. GEOM — Geometry Front-End (`geom/lgpu_geom.c` v1, `geom/lgpu_geom2.c` v2)
 
@@ -211,7 +238,7 @@ completed, `0xDEAD` = hard fault).
 | `fmaf`, `lrintf` | EMBED (2) | viewport transform + fixed-point snap (FPU datapath) |
 | `memcpy`, `memset` | EMBED (2) | record marshaling (compiler-inlined in v1; `__memcpy_chk` symbol in v2) |
 | `__builtin_ffs` | EMBED (1, v2 only) | clip-plane priority walk in `clip_tri` |
-| universal set (9) + `__sync_synchronize` | SCAFFOLD (10) | |
+| `fprintf`, `usleep`, `__sync_synchronize` | SCAFFOLD (3) | block-called only: stderr logging, poll delays, ring fences (F11) |
 
 
 ## 4. RAST — Binning + Rasterizer (`rast/lgpu_rast.c` v1, `rast/lgpu_rast2.c` v2)
@@ -259,7 +286,7 @@ completed, `0xDEAD` = hard fault).
 |---|---|---|
 | `lgpu_bus_init`, `lgpu_bus_ptr`, `lgpu_bus_reg_wr` | MEM-API (3) | no register reads |
 | `memset` | EMBED (1) | request-record zeroing (compiler-inlined; source-traced) |
-| universal set (9) + `__sync_synchronize` | SCAFFOLD (10) | |
+| `fprintf`, `usleep`, `__sync_synchronize` | SCAFFOLD (3) | block-called only: stderr logging, poll delays, ring fences (F11) |
 
 ## 5. BE — Render Backends (`be/lgpu_be.c` v1, `be/lgpu_be2.c` v2)
 
@@ -305,7 +332,7 @@ completed, `0xDEAD` = hard fault).
 | `lgpu_bus_init`, `lgpu_bus_ptr`, `lgpu_bus_reg_wr` | MEM-API (3) | |
 | `memcpy` | EMBED (1) | tile load/flush row movement (symbol in v1, inlined in v2) |
 | `rintf` | EMBED (1) | UNORM pack rounding in `pack_unorm` — gallivm's nearest-even conversion; compiler-inlined in both, source-traced |
-| universal set (9) + `__sync_synchronize` | SCAFFOLD (10) | the fence appears in both versions (3 sites in v1, 1 in v2) |
+| `fprintf`, `usleep`, `__sync_synchronize` | SCAFFOLD (3) | block-called only: stderr logging, poll delays, ring fences (F11; fence sites: 3 in v1, 1 in v2) |
 
 ## 6. TEX — Texture Samplers (`tex/lgpu_tex.c` shell + `tex/lp_lgpu_tex.{c,h}` service)
 
@@ -394,8 +421,8 @@ the TUs, enforced only by the shell's
 | `floorf`, `isnan` | EMBED (2) | tex.store UNORM rounding / NaN clamp (FPU datapath) |
 | `memcpy`, `memset`, `memcmp` | EMBED (3) | descriptor marshaling; `memcmp` is the state-cache key compare |
 | `__builtin_ctz` | EMBED (1) | first-lane select in the 8-lane block packing |
-| `getenv` (`LGPU_TEX_DEBUG`) | SCAFFOLD (same name as the universal set's — no additional distinct count) | debug switch; the shell's second use of the universal `getenv` |
-| universal set (9) + `__sync_synchronize` | SCAFFOLD (10) | TEX build maps them to `open64`/`mmap64` |
+| `getenv` (`LGPU_TEX_DEBUG`) | SCAFFOLD (1) | debug switch — the shell's own `getenv` call; the bus's `LGPU_BUS_TRACE` read is MEM-API plumbing |
+| `fprintf`, `usleep`, `__sync_synchronize` | SCAFFOLD (3) | block-called only: stderr logging (the `TDBG` macro, ready/fault lines), poll delay, ring fences (F11) |
 
 ### External calls — service TU (`lp_lgpu_tex_service.o`, identical in `refd_service.o`)
 
@@ -479,7 +506,7 @@ the fork copy (F9).
 | `lgpu_trav_query` | shell→trav | EMBED (1) | internal cross-TU entry; the traveller core is the RT datapath |
 | `fmaxf`, `fminf` | traveller | EMBED (2) | slab-test datapath |
 | `memcpy`, `memset` | both | EMBED (2) | hit-record copy; request/response zeroing |
-| universal set (9) + `__sync_synchronize` | shell | SCAFFOLD (10) | the traveller's `abort`/`fprintf` undefineds are the bus fault path inlined in its TU |
+| `fprintf`, `usleep`, `__sync_synchronize` | shell | SCAFFOLD (3) | block-called only: stderr logging, poll delay, ring fences (F11). The traveller TU contributes no SCAFFOLD — its `abort`/`fprintf` undefineds are the bus fault path inlined from `lgpu_bus.h` (MEM-API plumbing) |
 
 ## 8. SH — Shader Array (`sh/lgpu_sh.c` shell + `sh/lp_lgpu_interp.{c,h}` interpreter)
 
@@ -622,7 +649,7 @@ writes.
 | `memcpy`, `memset` | both | EMBED (2) | marshaling, state zeroing |
 | `__builtin_popcount` | shell | EMBED (1) | dropped-lane accounting at response install (`__popcountdi2` is its runtime form in the object) |
 | `aligned_alloc` | shell | SCAFFOLD (1) | per-lane stack arenas (host allocation of core-local launch state) |
-| universal set (9) + `__sync_synchronize` | shell | SCAFFOLD (10) | |
+| `fprintf`, `perror`, `exit`, `usleep`, `__sync_synchronize` | shell | SCAFFOLD (5) | block-called only: fault/hard-error stderr logging; `perror` + `exit` in the shell's own fatal paths (stack-arena allocation failure; `sh3_hard_error` / `sh4_hard_error`); poll delays; ring fences (F11; 12 sites) |
 
 
 ## 9. Consolidated classification summary
@@ -632,17 +659,17 @@ Distinct external call names per block process, by class
 
 | Block process | MEM-API | STREAM | EMBED | CONFIG | SCAFFOLD | Total |
 |---|---:|---:|---:|---:|---:|---:|
-| DMA (`lgpu_dma`) | 5 | 0 | 2 | 0 | 12 | 19 |
-| GEOM v1 (`lgpu_geom`) | 4 | 0 | 4 | 0 | 10 | 18 |
-| GEOM v2 (`lgpu_geom2`) | 4 | 0 | 5 | 0 | 10 | 19 |
-| RAST v1 (`lgpu_rast`) | 3 | 0 | 1 | 0 | 10 | 14 |
-| RAST v2 (`lgpu_rast2`) | 3 | 0 | 1 | 0 | 10 | 14 |
-| BE v1 (`lgpu_be`) | 3 | 0 | 2 | 0 | 10 | 15 |
-| BE v2 (`lgpu_be2`) | 3 | 0 | 2 | 0 | 10 | 15 |
-| TEX (`lgpu_tex`: shell + service) | 3 | 0 | 7 | 37 | 13 | 60 |
-| RT (`lgpu_rt`: shell + traveller) | 5 | 0 | 5 | 0 | 10 | 20 |
-| SH (`lgpu_sh`: shell + interpreter) | 5 | 2 | 14 | 0 | 11 | 32 |
-| **Total** | **38** | **2** | **43** | **37** | **106** | **226** |
+| DMA (`lgpu_dma`) | 5 | 0 | 2 | 0 | 6 | 13 |
+| GEOM v1 (`lgpu_geom`) | 4 | 0 | 4 | 0 | 3 | 11 |
+| GEOM v2 (`lgpu_geom2`) | 4 | 0 | 5 | 0 | 3 | 12 |
+| RAST v1 (`lgpu_rast`) | 3 | 0 | 1 | 0 | 3 | 7 |
+| RAST v2 (`lgpu_rast2`) | 3 | 0 | 1 | 0 | 3 | 7 |
+| BE v1 (`lgpu_be`) | 3 | 0 | 2 | 0 | 3 | 8 |
+| BE v2 (`lgpu_be2`) | 3 | 0 | 2 | 0 | 3 | 8 |
+| TEX (`lgpu_tex`: shell + service) | 3 | 0 | 7 | 37 | 7 | 54 |
+| RT (`lgpu_rt`: shell + traveller) | 5 | 0 | 5 | 0 | 3 | 13 |
+| SH (`lgpu_sh`: shell + interpreter) | 5 | 2 | 14 | 0 | 6 | 27 |
+| **Total** | **38** | **2** | **43** | **37** | **40** | **160** |
 
 Reading of the table:
 
@@ -658,10 +685,16 @@ Reading of the table:
   gallivm/LLVM JIT machinery that manufactures sampler
   functions. Everywhere else, what a block computes is already
   in its source (EMBED).
-- SCAFFOLD is the largest class and is dominated by the
-  10-name universal set repeated in every process — the cost of
-  the one-process-per-block host realization, not of the HW
-  design.
+- SCAFFOLD (40), after the 2026-12-03 attribution revision,
+  counts only block-called names: the same three in every
+  process (`fprintf` logging, `usleep` poll delays,
+  `__sync_synchronize` ring fences — the residue of the
+  one-process-per-block host realization, not of the HW design),
+  plus a few block-specific items (DMA's audit-log stream and
+  `perror`; TEX's debug `getenv` and the service's mutex pair +
+  `free`; SH's `perror`/`exit` fatal paths and `aligned_alloc`).
+  The bus header's own libc plumbing is counted with the MEM-API
+  it implements, so SCAFFOLD is no longer the largest class.
 
 ## 10. Findings
 
