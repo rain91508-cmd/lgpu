@@ -40,6 +40,10 @@ static uint8_t *space_ptr(uint32_t space, uint64_t off, uint64_t len) {
 }
 
 static void audit_line(const struct lgpu_dma_job *j, const char *result) {
+#ifdef LGPU_NO_LOG
+  (void)j;
+  (void)result;
+#else
   LGPU_LOG(audit,
           "job seq=%u op=%u requester=%u src_space=%u src_off=0x%llx "
           "dst_space=%u dst_off=0x%llx len=%llu result=%s\n",
@@ -48,6 +52,7 @@ static void audit_line(const struct lgpu_dma_job *j, const char *result) {
           (unsigned long long)j->dst_off, (unsigned long long)j->len,
           result);
   fflush(audit);
+#endif
 }
 
 static uint32_t run_job(struct lgpu_dma_job *j) {
@@ -122,8 +127,10 @@ int main(int argc, char **argv) {
   lgpu_bus_init(LGPU_BUS_MAP_HOST | LGPU_BUS_MAP_GPU |
                     LGPU_BUS_MAP_REG,
                   argv[1], argv[2], argv[3]);
+#ifndef LGPU_NO_LOG
   audit = fopen(argv[4], "a");
   if (!audit) { perror("audit log"); return 1; }
+#endif
 
   struct lgpu_dma_header *ring =
       (struct lgpu_dma_header *)(lgpu_bus_ptr(LGPU_BUS_HOST, LGPU_HOST_OFF_DMA_RING, sizeof(struct lgpu_dma_header)));

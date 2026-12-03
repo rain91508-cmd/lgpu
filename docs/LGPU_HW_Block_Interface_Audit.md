@@ -22,6 +22,14 @@ SCAFFOLD rows below; SCAFFOLD counts and the §9 totals are
 recomputed. DMA's audit-log `fopen`/`fflush` remain SCAFFOLD —
 only its `fprintf` writes leave, through the same macro.
 
+Revision 2026-12-03 (DMA audit log): the DMA block's audit log
+is now excludable as a whole under `LGPU_NO_LOG`: the
+`fopen`/`perror` open in `main` and the per-record `fflush`
+are guarded by the same switch as the log's `LGPU_LOG`
+record writes. `fopen`, `fflush`, and `perror` therefore
+leave DMA's SCAFFOLD row; SCAFFOLD counts and the section 9
+totals are recomputed. See F12.
+
 Governing framing (the user's): a HW block's interface must be
 clearly defined — as call arguments, return data structures, or
 external function calls. An external function call is **embedded**
@@ -199,8 +207,7 @@ completed, `0xDEAD` = hard fault).
 |---|---|---|
 | `lgpu_bus_init`, `lgpu_bus_ptr`, `lgpu_bus_try_ptr`, `lgpu_bus_reg_rd`, `lgpu_bus_reg_wr` | MEM-API (5) | `try_ptr` + an explicit space check form the job-facing accessor `space_ptr()`: job descriptors are untrusted, a bad space/range errors the *job* (`LGPU_JOB_ERROR`), never the engine; a job can never name the register page |
 | `memcpy`, `memset` | EMBED (2) | the copy/fill datapath itself |
-| `fopen`, `fflush` | SCAFFOLD (2, flagged F12) | the audit log stream; the stream's record writes — and the block's stderr usage/ready lines — go through `LGPU_LOG`, so `fprintf` is not counted here |
-| `perror`, `usleep`, `__sync_synchronize` | SCAFFOLD (3) | block-called: `perror` = audit-log open failure; `usleep` = job-ring poll delay; the fence = ring ordering (F11) |
+| `usleep`, `__sync_synchronize` | SCAFFOLD (2) | block-called: `usleep` = job-ring poll delay; the fence = ring ordering (F11). The audit log's `fopen`, `fflush`, and open-failure `perror` are guarded by `LGPU_NO_LOG` together with its `LGPU_LOG` record writes (the whole log is excludable), so none of them is counted here (F12) |
 
 ## 3. GEOM — Geometry Front-End (`geom/lgpu_geom.c` v1, `geom/lgpu_geom2.c` v2)
 
@@ -676,7 +683,7 @@ Distinct external call names per block process, by class
 
 | Block process | MEM-API | STREAM | EMBED | CONFIG | SCAFFOLD | Total |
 |---|---:|---:|---:|---:|---:|---:|
-| DMA (`lgpu_dma`) | 5 | 0 | 2 | 0 | 5 | 12 |
+| DMA (`lgpu_dma`) | 5 | 0 | 2 | 0 | 2 | 9 |
 | GEOM v1 (`lgpu_geom`) | 4 | 0 | 4 | 0 | 2 | 10 |
 | GEOM v2 (`lgpu_geom2`) | 4 | 0 | 5 | 0 | 2 | 11 |
 | RAST v1 (`lgpu_rast`) | 3 | 0 | 1 | 0 | 2 | 6 |
@@ -686,7 +693,7 @@ Distinct external call names per block process, by class
 | TEX (`lgpu_tex`: shell + service) | 3 | 0 | 7 | 37 | 6 | 53 |
 | RT (`lgpu_rt`: shell + traveller) | 5 | 0 | 5 | 0 | 2 | 12 |
 | SH (`lgpu_sh`: shell + interpreter) | 5 | 2 | 14 | 0 | 5 | 26 |
-| **Total** | **38** | **2** | **43** | **37** | **30** | **150** |
+| **Total** | **38** | **2** | **43** | **37** | **27** | **147** |
 
 Reading of the table:
 
@@ -702,17 +709,18 @@ Reading of the table:
   gallivm/LLVM JIT machinery that manufactures sampler
   functions. Everywhere else, what a block computes is already
   in its source (EMBED).
-- SCAFFOLD (30), after the 2026-12-03 attribution and LGPU_LOG
-  revisions, counts only block-called names: the same two in
+- SCAFFOLD (27), after the 2026-12-03 attribution, LGPU_LOG,
+  and DMA audit-log revisions, counts only block-called
+  names: the same two in
   every process (`usleep` poll delays, `__sync_synchronize`
-  ring fences — the residue of the one-process-per-block host
+  ring fences, the residue of the one-process-per-block host
   realization, not of the HW design), plus a few block-specific
-  items (DMA's audit-log stream and `perror`; TEX's debug
+  items (TEX's debug
   `getenv` and the service's mutex pair + `free`; SH's
   `perror`/`exit` fatal paths and `aligned_alloc`). `fprintf`
   logging is wrapped in `LGPU_LOG` and excluded under
-  `LGPU_NO_LOG`, so it is counted nowhere. The bus header's own
-  libc plumbing is counted with the MEM-API it implements, so
+  `LGPU_NO_LOG`, so it is counted nowhere; DMA's audit log is
+  excludable as a whole under the same switch (F12). The bus header's own
   SCAFFOLD is no longer the largest class.
 
 ## 10. Findings
@@ -860,11 +868,11 @@ Reading of the table:
   (shared memory + polling) substitutes for a bus protocol;
   the CL stage will have to replace each site with an explicit
   ordering/visibility rule.
-- **F12 — DMA's audit log.** `fopen`/`fflush` to a file are
-  SCAFFOLD by the letter (no HW counterpart), and the log's
-  `fprintf` record writes are wrapped in `LGPU_LOG` (excluded
-  under `LGPU_NO_LOG`), but the
-  log is a *stream out of the block* that the harness gate
+- **F12 -- DMA's audit log.** The log as a whole is now
+  excludable under `LGPU_NO_LOG` (the `fopen`/`perror` open
+  and the per-record `fflush` are guarded by the same switch
+  as its `LGPU_LOG` record writes), so none of its calls is
+  counted in DMA's SCAFFOLD row. But the log is a *stream out of the block* that the harness gate
   consumes as the cross-space traffic proof — functionally an
   interface to the testbench. It is the DMA block's only
   observability channel (it has no stats slot). Flagged so the
