@@ -135,7 +135,7 @@ static int do_tile(const struct lgpu_rast_req *q) {
 
 int main(int argc, char **argv) {
   if (argc != 3) {
-    fprintf(stderr, "usage: lgpu_rast <gpu_space> <regfile>\n");
+    LGPU_LOG(stderr, "usage: lgpu_rast <gpu_space> <regfile>\n");
     return 2;
   }
   lgpu_bus_init(LGPU_BUS_MAP_GPU | LGPU_BUS_MAP_REG,
@@ -147,7 +147,7 @@ int main(int argc, char **argv) {
       (struct lgpu_rast_req *)(lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_Q_RAST, sizeof(struct lgpu_rast_req)) + sizeof(*ring));
 
   lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_RAST) + 4, 1);
-  fprintf(stderr, "lgpu_rast: ready\n");
+  LGPU_LOG(stderr, "lgpu_rast: ready\n");
   for (;;) {
     uint32_t tail = ring->tail;
     if (tail == ring->head) { usleep(100); continue; }
@@ -155,7 +155,7 @@ int main(int argc, char **argv) {
     __sync_synchronize();
     ring->tail = tail + 1;
     if (q.type != 1 || do_tile(&q) != 0) {
-      fprintf(stderr, "lgpu_rast: HARD ERROR on tile seq %u\n", q.seq);
+      LGPU_LOG(stderr, "lgpu_rast: HARD ERROR on tile seq %u\n", q.seq);
       STAT(LGPU_STAT_ERR)++;
       lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_RAST) + 4, 0xDEAD);
       return 1;

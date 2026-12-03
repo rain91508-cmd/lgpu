@@ -11,6 +11,17 @@ by per-symbol source attribution (a symbol stays SCAFFOLD for a
 block only if the block's own source calls it directly). See the
 classification legend.
 
+Revision 2026-12-03 (LGPU_LOG): this revision is not audit-only —
+it accompanies the code change that wraps every HW block
+`fprintf` in `LGPU_LOG` (`blocks/common/lgpu_log.h`). A
+formal-equivalence-checking build defines `LGPU_NO_LOG`, which
+excludes all logging: the macro expands to `((void)0)` and the
+resulting objects reference no `fprintf` at all (verified by
+`nm -u` on every in-scope TU). `fprintf` therefore leaves the
+SCAFFOLD rows below; SCAFFOLD counts and the §9 totals are
+recomputed. DMA's audit-log `fopen`/`fflush` remain SCAFFOLD —
+only its `fprintf` writes leave, through the same macro.
+
 Governing framing (the user's): a HW block's interface must be
 clearly defined — as call arguments, return data structures, or
 external function calls. An external function call is **embedded**
@@ -98,18 +109,23 @@ The libc names recurring in every block's main-TU object
 `fprintf`, `usleep`) come mostly from `lgpu_bus.h` itself:
 `lgpu_bus_init`'s mapping path (`open`/`mmap`/`close`, with
 `perror`/`exit` on failure), the `lgpu_bus_fault` path
-(`fprintf`/`abort`), and the `LGPU_BUS_TRACE` switch (`getenv`).
+(`LGPU_LOG`/`abort`), and the `LGPU_BUS_TRACE` switch
+(`getenv`).
 Per-symbol greps of each block's own sources (the attribution
 rule above) found: `open`, `mmap`, `close`, and `abort` are
 bus-only in **every** block — excluded everywhere. `getenv` is
 bus-only except the TEX shell's own `LGPU_TEX_DEBUG` read.
 `perror` is bus-only except DMA (its audit-log open failure) and
 SH (stack-arena allocation failures). `exit` is bus-only except
-SH's own hard-error helpers. `fprintf` (stderr logging and fatal
-messages), `usleep` (poll-loop delays), and
+SH's own hard-error helpers. `usleep` (poll-loop delays) and
 `__sync_synchronize` (the shared-memory ordering fence; flagged
 separately as F11) are called directly by every block's main TU
-and stay SCAFFOLD everywhere. Each block table below lists only
+and stay SCAFFOLD everywhere. `fprintf` is called directly
+nowhere in HW block code since the LGPU_LOG revision: block
+stderr logging and the bus fault/trace messages go through
+`LGPU_LOG`, which is `fprintf`-backed in a normal build and
+excluded entirely under `LGPU_NO_LOG`, so it leaves the
+SCAFFOLD rows. Each block table below lists only
 its block-called SCAFFOLD names.
 
 ## 1. The common memory interface: `blocks/common/lgpu_bus.h`
@@ -131,8 +147,9 @@ Spaces are `LGPU_BUS_HOST` / `LGPU_BUS_GPU` / `LGPU_BUS_REG`
 (`lgpu_bus.h`); `lgpu_bus_init` maps exactly the spaces in its
 mask, so the per-process permission set (G1) is enforced at map
 time and re-checked per access. The header's own external calls (`open`, `mmap`, `close`,
-`getenv`, `perror`, `exit`, `fprintf`, `abort`, `memcpy` inside
-the typed helpers) are the interface's implementation plumbing:
+`getenv`, `perror`, `exit`, `abort`, `memcpy` inside the typed
+helpers, and `fprintf` reached only through `LGPU_LOG`) are the
+interface's implementation plumbing:
 under the attribution rule they are counted as MEM-API, not
 SCAFFOLD, and appear in no block's SCAFFOLD row. (Where a block's
 own source also calls one of these names directly, that call is
@@ -182,7 +199,7 @@ completed, `0xDEAD` = hard fault).
 |---|---|---|
 | `lgpu_bus_init`, `lgpu_bus_ptr`, `lgpu_bus_try_ptr`, `lgpu_bus_reg_rd`, `lgpu_bus_reg_wr` | MEM-API (5) | `try_ptr` + an explicit space check form the job-facing accessor `space_ptr()`: job descriptors are untrusted, a bad space/range errors the *job* (`LGPU_JOB_ERROR`), never the engine; a job can never name the register page |
 | `memcpy`, `memset` | EMBED (2) | the copy/fill datapath itself |
-| `fopen`, `fprintf`, `fflush` | SCAFFOLD (3, flagged F12) | the audit log stream; `fprintf` also serves the block's stderr usage/ready lines |
+| `fopen`, `fflush` | SCAFFOLD (2, flagged F12) | the audit log stream; the stream's record writes — and the block's stderr usage/ready lines — go through `LGPU_LOG`, so `fprintf` is not counted here |
 | `perror`, `usleep`, `__sync_synchronize` | SCAFFOLD (3) | block-called: `perror` = audit-log open failure; `usleep` = job-ring poll delay; the fence = ring ordering (F11) |
 
 ## 3. GEOM — Geometry Front-End (`geom/lgpu_geom.c` v1, `geom/lgpu_geom2.c` v2)
@@ -238,7 +255,7 @@ completed, `0xDEAD` = hard fault).
 | `fmaf`, `lrintf` | EMBED (2) | viewport transform + fixed-point snap (FPU datapath) |
 | `memcpy`, `memset` | EMBED (2) | record marshaling (compiler-inlined in v1; `__memcpy_chk` symbol in v2) |
 | `__builtin_ffs` | EMBED (1, v2 only) | clip-plane priority walk in `clip_tri` |
-| `fprintf`, `usleep`, `__sync_synchronize` | SCAFFOLD (3) | block-called only: stderr logging, poll delays, ring fences (F11) |
+| `usleep`, `__sync_synchronize` | SCAFFOLD (2) | block-called only: poll delays, ring fences (F11); stderr logging goes through `LGPU_LOG` and is not counted |
 
 
 ## 4. RAST — Binning + Rasterizer (`rast/lgpu_rast.c` v1, `rast/lgpu_rast2.c` v2)
@@ -286,7 +303,7 @@ completed, `0xDEAD` = hard fault).
 |---|---|---|
 | `lgpu_bus_init`, `lgpu_bus_ptr`, `lgpu_bus_reg_wr` | MEM-API (3) | no register reads |
 | `memset` | EMBED (1) | request-record zeroing (compiler-inlined; source-traced) |
-| `fprintf`, `usleep`, `__sync_synchronize` | SCAFFOLD (3) | block-called only: stderr logging, poll delays, ring fences (F11) |
+| `usleep`, `__sync_synchronize` | SCAFFOLD (2) | block-called only: poll delays, ring fences (F11); stderr logging goes through `LGPU_LOG` and is not counted |
 
 ## 5. BE — Render Backends (`be/lgpu_be.c` v1, `be/lgpu_be2.c` v2)
 
@@ -332,7 +349,7 @@ completed, `0xDEAD` = hard fault).
 | `lgpu_bus_init`, `lgpu_bus_ptr`, `lgpu_bus_reg_wr` | MEM-API (3) | |
 | `memcpy` | EMBED (1) | tile load/flush row movement (symbol in v1, inlined in v2) |
 | `rintf` | EMBED (1) | UNORM pack rounding in `pack_unorm` — gallivm's nearest-even conversion; compiler-inlined in both, source-traced |
-| `fprintf`, `usleep`, `__sync_synchronize` | SCAFFOLD (3) | block-called only: stderr logging, poll delays, ring fences (F11; fence sites: 3 in v1, 1 in v2) |
+| `usleep`, `__sync_synchronize` | SCAFFOLD (2) | block-called only: poll delays, ring fences (F11; fence sites: 3 in v1, 1 in v2); stderr logging goes through `LGPU_LOG` and is not counted |
 
 ## 6. TEX — Texture Samplers (`tex/lgpu_tex.c` shell + `tex/lp_lgpu_tex.{c,h}` service)
 
@@ -422,7 +439,7 @@ the TUs, enforced only by the shell's
 | `memcpy`, `memset`, `memcmp` | EMBED (3) | descriptor marshaling; `memcmp` is the state-cache key compare |
 | `__builtin_ctz` | EMBED (1) | first-lane select in the 8-lane block packing |
 | `getenv` (`LGPU_TEX_DEBUG`) | SCAFFOLD (1) | debug switch — the shell's own `getenv` call; the bus's `LGPU_BUS_TRACE` read is MEM-API plumbing |
-| `fprintf`, `usleep`, `__sync_synchronize` | SCAFFOLD (3) | block-called only: stderr logging (the `TDBG` macro, ready/fault lines), poll delay, ring fences (F11) |
+| `usleep`, `__sync_synchronize` | SCAFFOLD (2) | block-called only: poll delay, ring fences (F11); stderr logging (the `TDBG` macro, ready/fault lines) goes through `LGPU_LOG` and is not counted |
 
 ### External calls — service TU (`lp_lgpu_tex_service.o`, identical in `refd_service.o`)
 
@@ -506,7 +523,7 @@ the fork copy (F9).
 | `lgpu_trav_query` | shell→trav | EMBED (1) | internal cross-TU entry; the traveller core is the RT datapath |
 | `fmaxf`, `fminf` | traveller | EMBED (2) | slab-test datapath |
 | `memcpy`, `memset` | both | EMBED (2) | hit-record copy; request/response zeroing |
-| `fprintf`, `usleep`, `__sync_synchronize` | shell | SCAFFOLD (3) | block-called only: stderr logging, poll delay, ring fences (F11). The traveller TU contributes no SCAFFOLD — its `abort`/`fprintf` undefineds are the bus fault path inlined from `lgpu_bus.h` (MEM-API plumbing) |
+| `usleep`, `__sync_synchronize` | shell | SCAFFOLD (2) | block-called only: poll delay, ring fences (F11); stderr logging goes through `LGPU_LOG` and is not counted. The traveller TU contributes no SCAFFOLD — its `abort` undefined (and, in a normal build, the `fprintf` behind `LGPU_LOG`) comes from the bus fault path inlined from `lgpu_bus.h` (MEM-API plumbing; absent under `LGPU_NO_LOG`) |
 
 ## 8. SH — Shader Array (`sh/lgpu_sh.c` shell + `sh/lp_lgpu_interp.{c,h}` interpreter)
 
@@ -649,7 +666,7 @@ writes.
 | `memcpy`, `memset` | both | EMBED (2) | marshaling, state zeroing |
 | `__builtin_popcount` | shell | EMBED (1) | dropped-lane accounting at response install (`__popcountdi2` is its runtime form in the object) |
 | `aligned_alloc` | shell | SCAFFOLD (1) | per-lane stack arenas (host allocation of core-local launch state) |
-| `fprintf`, `perror`, `exit`, `usleep`, `__sync_synchronize` | shell | SCAFFOLD (5) | block-called only: fault/hard-error stderr logging; `perror` + `exit` in the shell's own fatal paths (stack-arena allocation failure; `sh3_hard_error` / `sh4_hard_error`); poll delays; ring fences (F11; 12 sites) |
+| `perror`, `exit`, `usleep`, `__sync_synchronize` | shell | SCAFFOLD (4) | block-called only: `perror` + `exit` in the shell's own fatal paths (stack-arena allocation failure; `sh3_hard_error` / `sh4_hard_error`); poll delays; ring fences (F11; 12 sites); fault/hard-error stderr logging goes through `LGPU_LOG` and is not counted |
 
 
 ## 9. Consolidated classification summary
@@ -659,17 +676,17 @@ Distinct external call names per block process, by class
 
 | Block process | MEM-API | STREAM | EMBED | CONFIG | SCAFFOLD | Total |
 |---|---:|---:|---:|---:|---:|---:|
-| DMA (`lgpu_dma`) | 5 | 0 | 2 | 0 | 6 | 13 |
-| GEOM v1 (`lgpu_geom`) | 4 | 0 | 4 | 0 | 3 | 11 |
-| GEOM v2 (`lgpu_geom2`) | 4 | 0 | 5 | 0 | 3 | 12 |
-| RAST v1 (`lgpu_rast`) | 3 | 0 | 1 | 0 | 3 | 7 |
-| RAST v2 (`lgpu_rast2`) | 3 | 0 | 1 | 0 | 3 | 7 |
-| BE v1 (`lgpu_be`) | 3 | 0 | 2 | 0 | 3 | 8 |
-| BE v2 (`lgpu_be2`) | 3 | 0 | 2 | 0 | 3 | 8 |
-| TEX (`lgpu_tex`: shell + service) | 3 | 0 | 7 | 37 | 7 | 54 |
-| RT (`lgpu_rt`: shell + traveller) | 5 | 0 | 5 | 0 | 3 | 13 |
-| SH (`lgpu_sh`: shell + interpreter) | 5 | 2 | 14 | 0 | 6 | 27 |
-| **Total** | **38** | **2** | **43** | **37** | **40** | **160** |
+| DMA (`lgpu_dma`) | 5 | 0 | 2 | 0 | 5 | 12 |
+| GEOM v1 (`lgpu_geom`) | 4 | 0 | 4 | 0 | 2 | 10 |
+| GEOM v2 (`lgpu_geom2`) | 4 | 0 | 5 | 0 | 2 | 11 |
+| RAST v1 (`lgpu_rast`) | 3 | 0 | 1 | 0 | 2 | 6 |
+| RAST v2 (`lgpu_rast2`) | 3 | 0 | 1 | 0 | 2 | 6 |
+| BE v1 (`lgpu_be`) | 3 | 0 | 2 | 0 | 2 | 7 |
+| BE v2 (`lgpu_be2`) | 3 | 0 | 2 | 0 | 2 | 7 |
+| TEX (`lgpu_tex`: shell + service) | 3 | 0 | 7 | 37 | 6 | 53 |
+| RT (`lgpu_rt`: shell + traveller) | 5 | 0 | 5 | 0 | 2 | 12 |
+| SH (`lgpu_sh`: shell + interpreter) | 5 | 2 | 14 | 0 | 5 | 26 |
+| **Total** | **38** | **2** | **43** | **37** | **30** | **150** |
 
 Reading of the table:
 
@@ -685,16 +702,18 @@ Reading of the table:
   gallivm/LLVM JIT machinery that manufactures sampler
   functions. Everywhere else, what a block computes is already
   in its source (EMBED).
-- SCAFFOLD (40), after the 2026-12-03 attribution revision,
-  counts only block-called names: the same three in every
-  process (`fprintf` logging, `usleep` poll delays,
-  `__sync_synchronize` ring fences — the residue of the
-  one-process-per-block host realization, not of the HW design),
-  plus a few block-specific items (DMA's audit-log stream and
-  `perror`; TEX's debug `getenv` and the service's mutex pair +
-  `free`; SH's `perror`/`exit` fatal paths and `aligned_alloc`).
-  The bus header's own libc plumbing is counted with the MEM-API
-  it implements, so SCAFFOLD is no longer the largest class.
+- SCAFFOLD (30), after the 2026-12-03 attribution and LGPU_LOG
+  revisions, counts only block-called names: the same two in
+  every process (`usleep` poll delays, `__sync_synchronize`
+  ring fences — the residue of the one-process-per-block host
+  realization, not of the HW design), plus a few block-specific
+  items (DMA's audit-log stream and `perror`; TEX's debug
+  `getenv` and the service's mutex pair + `free`; SH's
+  `perror`/`exit` fatal paths and `aligned_alloc`). `fprintf`
+  logging is wrapped in `LGPU_LOG` and excluded under
+  `LGPU_NO_LOG`, so it is counted nowhere. The bus header's own
+  libc plumbing is counted with the MEM-API it implements, so
+  SCAFFOLD is no longer the largest class.
 
 ## 10. Findings
 
@@ -841,8 +860,10 @@ Reading of the table:
   (shared memory + polling) substitutes for a bus protocol;
   the CL stage will have to replace each site with an explicit
   ordering/visibility rule.
-- **F12 — DMA's audit log.** `fopen`/`fprintf`/`fflush` to a
-  file are SCAFFOLD by the letter (no HW counterpart), but the
+- **F12 — DMA's audit log.** `fopen`/`fflush` to a file are
+  SCAFFOLD by the letter (no HW counterpart), and the log's
+  `fprintf` record writes are wrapped in `LGPU_LOG` (excluded
+  under `LGPU_NO_LOG`), but the
   log is a *stream out of the block* that the harness gate
   consumes as the cross-space traffic proof — functionally an
   interface to the testbench. It is the DMA block's only

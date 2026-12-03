@@ -92,7 +92,7 @@ static int do_draw(const struct lgpu_geom_req *q) {
   lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_SH), 7);
   for (int i = 0; i < 60000 && lgpu_bus_reg_rd(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_SH) + 4) != 7; i++) usleep(100);
   if (lgpu_bus_reg_rd(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_SH) + 4) != 7) {
-    fprintf(stderr, "lgpu_geom: SH VS dispatch timed out / faulted\n");
+    LGPU_LOG(stderr, "lgpu_geom: SH VS dispatch timed out / faulted\n");
     return -1;
   }
 
@@ -122,7 +122,7 @@ static int do_draw(const struct lgpu_geom_req *q) {
     return 0;
   }
   if (masks[0] | masks[1] | masks[2]) {
-    fprintf(stderr, "lgpu_geom: HARD ERROR: partially clipped triangle "
+    LGPU_LOG(stderr, "lgpu_geom: HARD ERROR: partially clipped triangle "
                     "at M1 (clipping lands at M2)\n");
     return -1;
   }
@@ -264,7 +264,7 @@ static int do_draw(const struct lgpu_geom_req *q) {
 
 int main(int argc, char **argv) {
   if (argc != 3) {
-    fprintf(stderr, "usage: lgpu_geom <gpu_space> <regfile>\n");
+    LGPU_LOG(stderr, "usage: lgpu_geom <gpu_space> <regfile>\n");
     return 2;
   }
   lgpu_bus_init(LGPU_BUS_MAP_GPU | LGPU_BUS_MAP_REG,
@@ -276,7 +276,7 @@ int main(int argc, char **argv) {
       (struct lgpu_geom_req *)(lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_Q_GEOM, sizeof(struct lgpu_geom_req)) + sizeof(*ring));
 
   lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_GEOM) + 4, 1);
-  fprintf(stderr, "lgpu_geom: ready\n");
+  LGPU_LOG(stderr, "lgpu_geom: ready\n");
   for (;;) {
     uint32_t tail = ring->tail;
     if (tail == ring->head) { usleep(100); continue; }
@@ -284,7 +284,7 @@ int main(int argc, char **argv) {
     __sync_synchronize();
     ring->tail = tail + 1;
     if (q.type != LGPU_GEOM_DRAW || do_draw(&q) != 0) {
-      fprintf(stderr, "lgpu_geom: HARD ERROR on draw seq %u\n", q.seq);
+      LGPU_LOG(stderr, "lgpu_geom: HARD ERROR on draw seq %u\n", q.seq);
       STAT(LGPU_STAT_ERR)++;
       lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_GEOM) + 4, 0xDEAD);
       return 1;

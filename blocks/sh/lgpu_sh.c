@@ -195,7 +195,7 @@ static int run_vs(const struct lgpu_sh_req *q,
   w.local_stack_size = 32 * STACK_PER_LANE;
   int rc = lp_lgpu_warp_run(&w, prog, b->vs_words);
   if (rc != 0)
-    fprintf(stderr, "lgpu_sh: VS fault pc=%u word=0x%08x\n",
+    LGPU_LOG(stderr, "lgpu_sh: VS fault pc=%u word=0x%08x\n",
             w.fault_pc, w.fault_word);
   STAT(LGPU_STAT_WARPS)++;
   return rc;
@@ -244,7 +244,7 @@ static int run_fs(const struct lgpu_sh_req *q,
   // tex_op deliberately NULL: a tex send faults -> hard error.
   int rc = lp_lgpu_warp_run(&w, prog, b->fs_words);
   if (rc != 0) {
-    fprintf(stderr, "lgpu_sh: FS fault pc=%u word=0x%08x (stamp %u,%u)\n",
+    LGPU_LOG(stderr, "lgpu_sh: FS fault pc=%u word=0x%08x (stamp %u,%u)\n",
             w.fault_pc, w.fault_word, q->stamp_x, q->stamp_y);
     return rc;
   }
@@ -364,7 +364,7 @@ static uint64_t sched_next_order;
 static uint64_t sched_commit_order;
 
 static void sh3_hard_error(const char *what, const struct sh3_slot *s) {
-  fprintf(stderr, "lgpu_sh: HARD ERROR: %s (stage %u seq %u)\n", what,
+  LGPU_LOG(stderr, "lgpu_sh: HARD ERROR: %s (stage %u seq %u)\n", what,
           s ? s->q.stage : 99u, s ? s->q.seq : 0u);
   STAT(LGPU_STAT_ERR)++;
   lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_SH + 4, 0xDEAD);
@@ -876,7 +876,7 @@ static int sh3_service(void) {
       s->parked = 0;
       s->wake = 1;
     } else {
-      fprintf(stderr, "lgpu_sh: %s fault pc=%u word=0x%08x (stamp %u,%u)\n",
+      LGPU_LOG(stderr, "lgpu_sh: %s fault pc=%u word=0x%08x (stamp %u,%u)\n",
               s->q.stage == LGPU_SH_VS ? "VS2" : "FS2",
               s->w.fault_pc, s->w.fault_word, s->q.stamp_x, s->q.stamp_y);
       sh3_hard_error("v2 warp fault", s);
@@ -945,7 +945,7 @@ static struct sh4_csr cs_csrs[LGPU_M4_MAX_WG_WARPS];
 static uint8_t *cs_stack_arena;  // MAX_WARPS x 32 lanes x stack
 
 static void sh4_hard_error(const char *what, uint32_t seq) {
-  fprintf(stderr, "lgpu_sh: HARD ERROR: %s (CS seq %u)\n", what, seq);
+  LGPU_LOG(stderr, "lgpu_sh: HARD ERROR: %s (CS seq %u)\n", what, seq);
   STAT(LGPU_STAT_ERR)++;
   lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_SH + 4, 0xDEAD);
   exit(1);
@@ -1071,10 +1071,10 @@ static void sh4_run_workgroup(const struct lgpu_sh4_req *q) {
       } else if (rc == LP_LGPU_RUN_DONE) {
         n_done++;
       } else if (rc == LP_LGPU_RUN_TEXWAIT) {
-        fprintf(stderr, "lgpu_sh: CS warp parked on tex (no TEX in CS)\n");
+        LGPU_LOG(stderr, "lgpu_sh: CS warp parked on tex (no TEX in CS)\n");
         sh4_hard_error("CS warp tex park", q->seq);
       } else {
-        fprintf(stderr, "lgpu_sh: CS fault pc=%u word=0x%08x (wg %u,%u,%u)\n",
+        LGPU_LOG(stderr, "lgpu_sh: CS fault pc=%u word=0x%08x (wg %u,%u,%u)\n",
                 w->fault_pc, w->fault_word,
                 q->wgid[0], q->wgid[1], q->wgid[2]);
         sh4_hard_error("CS warp fault", q->seq);
@@ -1091,7 +1091,7 @@ static void sh4_run_workgroup(const struct lgpu_sh4_req *q) {
       progress = 1;
     }
     if (!progress) {
-      fprintf(stderr, "lgpu_sh: CS barrier mismatch (wg %u,%u,%u): "
+      LGPU_LOG(stderr, "lgpu_sh: CS barrier mismatch (wg %u,%u,%u): "
               "%u of %u warps unfinished at generation %u\n",
               q->wgid[0], q->wgid[1], q->wgid[2],
               n_warps - n_done, n_warps, released);
@@ -1121,7 +1121,7 @@ static int sh4_service(void) {
 
 int main(int argc, char **argv) {
   if (argc != 3) {
-    fprintf(stderr, "usage: lgpu_sh <gpu_space> <regfile>\n");
+    LGPU_LOG(stderr, "usage: lgpu_sh <gpu_space> <regfile>\n");
     return 2;
   }
   lgpu_bus_init(LGPU_BUS_MAP_GPU | LGPU_BUS_MAP_REG,
@@ -1169,7 +1169,7 @@ int main(int argc, char **argv) {
                                             sizeof(*tex_resp_ring));
 
   lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_SH + 4, 1);
-  fprintf(stderr, "lgpu_sh: ready\n");
+  LGPU_LOG(stderr, "lgpu_sh: ready\n");
 
   for (;;) {
     if (sh3_service()) continue;
@@ -1182,14 +1182,14 @@ int main(int argc, char **argv) {
     const struct lgpu_bundle_hdr *b =
         (const struct lgpu_bundle_hdr *)lgpu_bus_ptr(LGPU_BUS_GPU, q.bundle_off, sizeof(const struct lgpu_bundle_hdr));
     if (b->magic != LGPU_BUNDLE_MAGIC || b->uses_textures) {
-      fprintf(stderr, "lgpu_sh: HARD ERROR: bad bundle or textures at M1\n");
+      LGPU_LOG(stderr, "lgpu_sh: HARD ERROR: bad bundle or textures at M1\n");
       STAT(LGPU_STAT_ERR)++;
       lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_SH + 4, 0xDEAD);
       return 1;
     }
     int rc = (q.stage == LGPU_SH_VS) ? run_vs(&q, b) : run_fs(&q, b);
     if (rc != 0) {
-      fprintf(stderr, "lgpu_sh: HARD ERROR: warp fault (stage %u)\n", q.stage);
+      LGPU_LOG(stderr, "lgpu_sh: HARD ERROR: warp fault (stage %u)\n", q.stage);
       STAT(LGPU_STAT_ERR)++;
       lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_SH + 4, 0xDEAD);
       return 1;

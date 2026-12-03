@@ -91,7 +91,7 @@ static void rt_exec(const struct lgpu_rt_req *rq, struct lgpu_rt_resp *rp) {
 
 int main(int argc, char **argv) {
   if (argc != 3) {
-    fprintf(stderr, "usage: lgpu_rt <gpu_space> <regfile>\n");
+    LGPU_LOG(stderr, "usage: lgpu_rt <gpu_space> <regfile>\n");
     return 2;
   }
   lgpu_bus_init(LGPU_BUS_MAP_GPU | LGPU_BUS_MAP_REG,
@@ -108,7 +108,7 @@ int main(int argc, char **argv) {
       (struct lgpu_rt_resp *)(lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_RTRESP, sizeof(struct lgpu_rt_resp)) + sizeof(*resp_ring));
 
   lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_RT) + 4, 1);
-  fprintf(stderr, "lgpu_rt: ready\n");
+  LGPU_LOG(stderr, "lgpu_rt: ready\n");
 
   // Async service (mirrors the TEX block, M3): an in-flight table
   // between the rings; one request served per pass from a rotating
@@ -173,7 +173,7 @@ int main(int argc, char **argv) {
         memset(&e->rp, 0, sizeof(e->rp));
         rt_exec(&e->rq, &e->rp);
         if (e->rp.status != LGPU_RT_STATUS_OK)
-          fprintf(stderr, "lgpu_rt: status %u on request %u\n",
+          LGPU_LOG(stderr, "lgpu_rt: status %u on request %u\n",
                   e->rp.status, e->rq.request_id);
         for (unsigned j = 0; j < LGPU_RT_INFLIGHT; j++)
           if (table[j].used && j != idx && table[j].seq < e->seq) {

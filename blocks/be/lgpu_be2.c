@@ -196,7 +196,7 @@ static void do_flush(const struct lgpu_be2_req *r) {
 
 int main(int argc, char **argv) {
   if (argc != 3) {
-    fprintf(stderr, "usage: lgpu_be2 <gpu_space> <regfile>\n");
+    LGPU_LOG(stderr, "usage: lgpu_be2 <gpu_space> <regfile>\n");
     return 2;
   }
   lgpu_bus_init(LGPU_BUS_MAP_GPU | LGPU_BUS_MAP_REG,
@@ -209,7 +209,7 @@ int main(int argc, char **argv) {
       (struct lgpu_be2_req *)(lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_Q2_BE, sizeof(struct lgpu_be2_req)) + sizeof(*ring));
 
   lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_BE) + 4, 1);
-  fprintf(stderr, "lgpu_be2: ready\n");
+  LGPU_LOG(stderr, "lgpu_be2: ready\n");
   for (;;) {
     uint32_t tail = ring->tail;
     if (tail == ring->head) { usleep(100); continue; }
@@ -224,7 +224,7 @@ int main(int argc, char **argv) {
     } else if (r.type == LGPU_BE2_FLUSH) {
       do_flush(&r);
     } else {
-      fprintf(stderr, "lgpu_be2: HARD ERROR: unknown req type %u\n",
+      LGPU_LOG(stderr, "lgpu_be2: HARD ERROR: unknown req type %u\n",
               r.type);
       STAT(LGPU_STAT_ERR)++;
       lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_BE) + 4, 0xDEAD);

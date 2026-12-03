@@ -105,7 +105,7 @@ static void do_frag(const struct lgpu_be_req *r) {
   struct lgpu_tileinfo *ti =
       (struct lgpu_tileinfo *)lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_TILEINFO, sizeof(struct lgpu_tileinfo)) + r->tile_id;
   if (ti->state != LGPU_TILE_OPEN) {
-    fprintf(stderr, "lgpu_be: FRAG for non-open tile %u\n", r->tile_id);
+    LGPU_LOG(stderr, "lgpu_be: FRAG for non-open tile %u\n", r->tile_id);
     STAT(LGPU_STAT_ERR)++;
     return;
   }
@@ -143,7 +143,7 @@ static void do_frag(const struct lgpu_be_req *r) {
 
 int main(int argc, char **argv) {
   if (argc != 3) {
-    fprintf(stderr, "usage: lgpu_be <gpu_space> <regfile>\n");
+    LGPU_LOG(stderr, "usage: lgpu_be <gpu_space> <regfile>\n");
     return 2;
   }
   lgpu_bus_init(LGPU_BUS_MAP_GPU | LGPU_BUS_MAP_REG,
@@ -155,7 +155,7 @@ int main(int argc, char **argv) {
       (struct lgpu_be_req *)(lgpu_bus_ptr(LGPU_BUS_GPU, LGPU_GPU_OFF_Q_BE, sizeof(struct lgpu_be_req)) + sizeof(*ring));
 
   lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_BE) + 4, 1);
-  fprintf(stderr, "lgpu_be: ready\n");
+  LGPU_LOG(stderr, "lgpu_be: ready\n");
   for (;;) {
     uint32_t tail = ring->tail;
     if (tail == ring->head) { usleep(100); continue; }
@@ -168,7 +168,7 @@ int main(int argc, char **argv) {
     } else if (r.type == LGPU_BE_FRAG) {
       do_frag(&r);
     } else {
-      fprintf(stderr, "lgpu_be: HARD ERROR: unknown req type %u\n", r.type);
+      LGPU_LOG(stderr, "lgpu_be: HARD ERROR: unknown req type %u\n", r.type);
       STAT(LGPU_STAT_ERR)++;
       lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_BE) + 4, 0xDEAD);
       return 1;

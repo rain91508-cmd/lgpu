@@ -40,7 +40,7 @@ static uint8_t *space_ptr(uint32_t space, uint64_t off, uint64_t len) {
 }
 
 static void audit_line(const struct lgpu_dma_job *j, const char *result) {
-  fprintf(audit,
+  LGPU_LOG(audit,
           "job seq=%u op=%u requester=%u src_space=%u src_off=0x%llx "
           "dst_space=%u dst_off=0x%llx len=%llu result=%s\n",
           j->seq, j->op, j->requester, j->src_space,
@@ -116,7 +116,7 @@ static uint32_t run_job(struct lgpu_dma_job *j) {
 
 int main(int argc, char **argv) {
   if (argc != 5) {
-    fprintf(stderr, "usage: lgpu_dma <host_space> <gpu_space> <regfile> <audit_log>\n");
+    LGPU_LOG(stderr, "usage: lgpu_dma <host_space> <gpu_space> <regfile> <audit_log>\n");
     return 2;
   }
   lgpu_bus_init(LGPU_BUS_MAP_HOST | LGPU_BUS_MAP_GPU |
@@ -133,7 +133,7 @@ int main(int argc, char **argv) {
 
   // Signal readiness in our per-block status slot.
   lgpu_bus_reg_wr((LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_DMA + 4), 1);
-  fprintf(stderr, "lgpu_dma: ready\n");
+  LGPU_LOG(stderr, "lgpu_dma: ready\n");
 
   uint32_t completed = 0;
   for (;;) {

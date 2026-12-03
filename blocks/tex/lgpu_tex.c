@@ -226,7 +226,7 @@ static struct tex_entry *tex_synthesize(const struct lgpu_tex_req *rq,
 
 // ------------------------------------------------------------ execution
 static int tex_dbg_on;
-#define TDBG(...) do { if (tex_dbg_on) fprintf(stderr, __VA_ARGS__); } while (0)
+#define TDBG(...) do { if (tex_dbg_on) LGPU_LOG(stderr, __VA_ARGS__); } while (0)
 static int tex_exec(const struct lgpu_tex_req *rq,
                     struct lgpu_tex_resp *rp) {
   const unsigned f3 = rq->funct3;
@@ -438,7 +438,7 @@ static int tex_exec(const struct lgpu_tex_req *rq,
 
 int main(int argc, char **argv) {
   if (argc != 3) {
-    fprintf(stderr, "usage: lgpu_tex <gpu_space> <regfile>\n");
+    LGPU_LOG(stderr, "usage: lgpu_tex <gpu_space> <regfile>\n");
     return 2;
   }
   lgpu_bus_init(LGPU_BUS_MAP_GPU | LGPU_BUS_MAP_REG,
@@ -463,7 +463,7 @@ int main(int argc, char **argv) {
                                sizeof(*resp_ring));
 
   lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_TEX) + 4, 1);
-  fprintf(stderr, "lgpu_tex: ready\n");
+  LGPU_LOG(stderr, "lgpu_tex: ready\n");
 
   // M3 async service (G7): an in-flight table between the rings.
   // Requests are ingested as table slots free; one request is
@@ -542,7 +542,7 @@ int main(int argc, char **argv) {
         e->rp.request_id = e->rq.request_id;
         e->rp.status = (uint32_t)tex_exec(&e->rq, &e->rp);
         if (e->rp.status != LGPU_TEX_OK) {
-          fprintf(stderr, "lgpu_tex: FAULT on request %llu funct3 %u\n",
+          LGPU_LOG(stderr, "lgpu_tex: FAULT on request %llu funct3 %u\n",
                   (unsigned long long)e->rq.request_id, e->rq.funct3);
           STAT(LGPU_STAT_ERR)++;
         }

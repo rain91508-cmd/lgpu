@@ -350,7 +350,7 @@ static int run_vs_warp(const struct lgpu_geom2_req *q, uint32_t voff,
   lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_SH), seq);
   for (int i = 0; i < 60000 && lgpu_bus_reg_rd(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_SH) + 4) != seq; i++) usleep(100);
   if (lgpu_bus_reg_rd(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_SH) + 4) != seq) {
-    fprintf(stderr, "lgpu_geom2: SH VS dispatch timed out / faulted\n");
+    LGPU_LOG(stderr, "lgpu_geom2: SH VS dispatch timed out / faulted\n");
     return -1;
   }
   return 0;
@@ -363,12 +363,12 @@ static int do_draw(const struct lgpu_geom2_req *q) {
   const int n_channels = (int)b->interp_channels;
   if (n_channels < 0 || n_channels > 4) return -1;
   if (b->vs_out_slots != 2) {
-    fprintf(stderr, "lgpu_geom2: vs_out_slots %u unsupported (2 expected)\n",
+    LGPU_LOG(stderr, "lgpu_geom2: vs_out_slots %u unsupported (2 expected)\n",
             b->vs_out_slots);
     return -1;
   }
   if (q->vcount > VS_MAX_VERTS) {
-    fprintf(stderr, "lgpu_geom2: vcount %u over scratch capacity\n",
+    LGPU_LOG(stderr, "lgpu_geom2: vcount %u over scratch capacity\n",
             q->vcount);
     return -1;
   }
@@ -479,7 +479,7 @@ static int do_draw(const struct lgpu_geom2_req *q) {
 
 int main(int argc, char **argv) {
   if (argc != 3) {
-    fprintf(stderr, "usage: lgpu_geom2 <gpu_space> <regfile>\n");
+    LGPU_LOG(stderr, "usage: lgpu_geom2 <gpu_space> <regfile>\n");
     return 2;
   }
   lgpu_bus_init(LGPU_BUS_MAP_GPU | LGPU_BUS_MAP_REG,
@@ -495,7 +495,7 @@ int main(int argc, char **argv) {
                                      sizeof(*sh2_ring));
 
   lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_GEOM) + 4, 1);
-  fprintf(stderr, "lgpu_geom2: ready\n");
+  LGPU_LOG(stderr, "lgpu_geom2: ready\n");
   for (;;) {
     uint32_t tail = ring->tail;
     if (tail == ring->head) { usleep(100); continue; }
@@ -503,7 +503,7 @@ int main(int argc, char **argv) {
     __sync_synchronize();
     ring->tail = tail + 1;
     if (q.type != 2 || do_draw(&q) != 0) {
-      fprintf(stderr, "lgpu_geom2: HARD ERROR on draw seq %u\n", q.seq);
+      LGPU_LOG(stderr, "lgpu_geom2: HARD ERROR on draw seq %u\n", q.seq);
       STAT(LGPU_STAT_ERR)++;
       lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_GEOM) + 4, 0xDEAD);
       return 1;

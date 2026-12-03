@@ -50,6 +50,7 @@
 #include <unistd.h>
 
 #include "lgpu_block.h"
+#include "lgpu_log.h"
 
 /* glibc global; declared here so the header does not depend on the
  * includer having defined _GNU_SOURCE. */
@@ -96,7 +97,7 @@ static inline const char *lgpu_bus_space_name(int space) {
 
 static inline void lgpu_bus_fault(const char *what, int space,
                                   uint64_t off, uint64_t len) {
-  fprintf(stderr, "lgpu_bus: %s: %s space=%s off=0x%llx len=%llu\n",
+  LGPU_LOG(stderr, "lgpu_bus: %s: %s space=%s off=0x%llx len=%llu\n",
           program_invocation_short_name, what,
           lgpu_bus_space_name(space), (unsigned long long)off,
           (unsigned long long)len);
@@ -155,12 +156,12 @@ static inline void lgpu_bus_trace_xfer(int space, uint64_t off,
                                        int have_value, uint64_t value) {
   if (!lgpu_bus_trace) return;
   if (have_value)
-    fprintf(stderr, "lgpu_bus: %s %s %s off=0x%llx len=%llu val=0x%llx\n",
+    LGPU_LOG(stderr, "lgpu_bus: %s %s %s off=0x%llx len=%llu val=0x%llx\n",
             program_invocation_short_name, is_write ? "wr" : "rd",
             lgpu_bus_space_name(space), (unsigned long long)off,
             (unsigned long long)len, (unsigned long long)value);
   else
-    fprintf(stderr, "lgpu_bus: %s %s %s off=0x%llx len=%llu\n",
+    LGPU_LOG(stderr, "lgpu_bus: %s %s %s off=0x%llx len=%llu\n",
             program_invocation_short_name, is_write ? "wr" : "rd",
             lgpu_bus_space_name(space), (unsigned long long)off,
             (unsigned long long)len);
