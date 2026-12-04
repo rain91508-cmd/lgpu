@@ -85,7 +85,8 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/llvm.list
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            llvm-${{ env.LLVM_MAJOR }}-dev clang-${{ env.LLVM_MAJOR }}
+            llvm-${{ env.LLVM_MAJOR }}-dev clang-${{ env.LLVM_MAJOR }} \
+            libpolly-${{ env.LLVM_MAJOR }}-dev
           /usr/lib/llvm-${{ env.LLVM_MAJOR }}/bin/llvm-config --version
 
       - name: Install build dependencies
