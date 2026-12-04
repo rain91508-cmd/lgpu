@@ -57,12 +57,28 @@ enum lgpu_reg {
   LGPU_REG_FW_STATE    = 0x104,  // fw: 0 boot, 1 running, 2 error
   LGPU_REG_FW_CONSUMED = 0x108,  // fw: H2G messages consumed (count)
   LGPU_REG_FW_COMPLETED = 0x10C, // fw: completions written (count)
-  // 0x110 is reserved for LGPU_REG_WATCH_COMMIT (fabric spec §2.3,
-  // stage 2 — not yet assigned in code).
+  LGPU_REG_WATCH_COMMIT = 0x110, // fw -> fabric: watch-table
+                                 // generation; the fabric activates
+                                 // the WATCHTAB set when this changes
+                                 // (fabric spec §2.3, stage 2)
   LGPU_REG_TUN_COMMIT   = 0x114, // fw -> fabric: tunnel binding-set
                                  // generation; the fabric activates
                                  // the TUNTAB set when this changes
                                  // (fabric spec §3.3)
+  LGPU_REG_WATCH_STAT   = 0x120, // per-block watch notify state:
+                                 // LGPU_BLK_COUNT {pending, wake}
+                                 // u32 pairs (fabric spec §2.2);
+                                 // block b's pending bitmask at
+                                 // +8*b, its wake counter at +8*b+4.
+                                 // Written only by the fabric (the
+                                 // bus snoop / the Spike hook) and
+                                 // cleared bit-wise by the owner in
+                                 // lgpu_bus_watch_wait().
+  LGPU_CFG_SH_WATCH_MAX = 0x1A0, // fw -> SH: SH's granted watch-
+                                 // entry maximum (fabric spec §2.3's
+                                 // LGPU_CFG_SH_WATCH_MAX), written
+                                 // by the firmware at boot and at
+                                 // run-boundary reallocations
 };
 
 #define LGPU_REGFILE_MAGIC   0x4C475055u  // 'LGPU'

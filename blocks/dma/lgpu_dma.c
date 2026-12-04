@@ -153,6 +153,7 @@ int main(int argc, char **argv) {
   lgpu_bus_init(LGPU_BUS_MAP_HOST | LGPU_BUS_MAP_GPU |
                     LGPU_BUS_MAP_REG,
                   argv[1], argv[2], argv[3]);
+  lgpu_bus_watch_set_self(LGPU_BLK_DMA);
 #ifndef LGPU_NO_LOG
   audit = fopen(argv[4], "a");
   if (!audit) { LGPU_PERROR("audit log"); return 1; }
@@ -171,7 +172,12 @@ int main(int argc, char **argv) {
                                   ring_off + offsetof(struct lgpu_dma_header, tail));
     uint32_t head = lgpu_bus_rd32(LGPU_BUS_HOST,
                                   ring_off + offsetof(struct lgpu_dma_header, head));
-    if (tail == head) { usleep(200); continue; }
+    // Backstop form of the watch wait (fabric stage 2): the
+    // job ring's producers are host SW, outside the snoop
+    // domain (spec §2.1), so DMA holds no watch entry and no
+    // write can trip this wait — interest mask 0 returns 0 at
+    // each backstop expiry and the ring is re-checked (§2.7).
+    if (tail == head) { lgpu_bus_watch_wait(0); continue; }
     const uint64_t job_off =
         jobs_base + (uint64_t)(tail % LGPU_DMA_N) * sizeof(struct lgpu_dma_job);
     struct lgpu_dma_job job;

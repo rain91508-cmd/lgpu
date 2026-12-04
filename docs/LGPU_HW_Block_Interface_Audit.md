@@ -202,6 +202,9 @@ The libc names recurring in every block's main-TU object
 `flock`, `ftruncate`, and `fstat` to that plumbing list (the
 fabric backing's open/claim path in the stream layer) — same
 classification: bus plumbing, counted in no block's row.
+Fabric stage 2 adds `clock_gettime` (the backstop clock
+inside `lgpu_bus_watch_wait`) and the watch/stream waits'
+own `usleep` calls — same classification.
 Per-symbol greps of each block's own sources (the attribution
 rule above) found: `open`, `mmap`, `close`, and `abort` are
 bus-only in **every** block — excluded everywhere. Since the
@@ -210,9 +213,12 @@ bus-only everywhere (the flag parse, and the barrier inside
 `lgpu_bus_fence`), and `perror` reaches blocks only through
 the `LGPU_PERROR` log-layer macro — none of the three is
 counted in any block's SCAFFOLD row. `exit` is bus-only except
-SH's own hard-error helpers. `usleep` (poll-loop delays) is
-called directly by every block's main TU and stays SCAFFOLD
-everywhere. `fprintf` is called directly
+SH's own hard-error helpers. `usleep` (poll-loop delays) was
+called directly by every block's main TU; since fabric
+stage 2 it is called directly only by SH's, TEX's, and RT's
+main TUs (their residual cadence sleeps — see §9) and stays
+SCAFFOLD there; in the converted blocks it survives only as
+bus plumbing inside the watch/stream waits. `fprintf` is called directly
 nowhere in HW block code since the LGPU_LOG revision: block
 stderr logging and the bus fault/trace messages go through
 `LGPU_LOG` / `LGPU_ERR`, which are `fprintf`-backed in a normal
@@ -239,6 +245,8 @@ Entry points, and which blocks call them:
 | `lgpu_bus_fence` | `()` — full-barrier transaction (F11) | all blocks |
 | `lgpu_bus_range_ok` | `(int space, uint64_t off, uint64_t len) -> bool` — bounds query, touches no memory | DMA only |
 | `lgpu_bus_window` | `(int space, uint64_t off, uint64_t len) -> uint8_t *` — checked setup-time grant, exception-only (F2; the TEX use closed with F3) | SH shell |
+| `lgpu_bus_watch_set_self` | `(uint32_t blk)` — name the caller's block id to the watch unit (its own writes masked; its notify registers) (fabric stage 2) | DMA, GEOM v1, GEOM v2, RAST v1, RAST v2, BE v1, BE v2, SH shell |
+| `lgpu_bus_watch_wait` | `(uint32_t interest_mask) -> uint32_t` — pending∩interest with implicit clear; 0 on backstop expiry (fabric stage 2) | DMA (backstop form, mask 0), GEOM v1, GEOM v2, RAST v1, RAST v2, BE v1, BE v2, SH shell |
 
 Spaces are `LGPU_BUS_HOST` / `LGPU_BUS_GPU` / `LGPU_BUS_REG`
 (`lgpu_bus.h`); `lgpu_bus_init` maps exactly the spaces in its
@@ -248,7 +256,7 @@ time and re-checked per access. The v1 pointer accessors
 holds a raw pointer into a modeled space outside the two
 `lgpu_bus_window` grants. The header's own external calls (`open`, `mmap`, `close`,
 `getenv` (the one `LGPU_DEBUG` parse), `perror`, `exit`, `abort`, `__sync_synchronize` (inside
-`lgpu_bus_fence`), `memcpy` inside the burst path, and `fprintf` reached only through `LGPU_LOG` /
+`lgpu_bus_fence`), `memcpy` inside the burst path, `clock_gettime` and `usleep` (the fabric watch/stream waits' backstop and poll), and `fprintf` reached only through `LGPU_LOG` /
 `LGPU_ERR`) are the
 interface's implementation plumbing:
 under the attribution rule they are counted as MEM-API, not
@@ -264,6 +272,17 @@ the per-block pair at `LGPU_REG_BLOCK_DB + 8*id` (doorbell,
 written by *producers*) and `+ 4` (status, written by the block
 itself: `1` = ready, the request's seq / request_id = last
 completed, `0xDEAD` = hard fault).
+
+The watch unit (fabric stage 2) is the fabric's second
+block. It has no process of its own: its snoop lives in the
+bus write path above, its table and notify state are the
+firmware-programmed GPU/register-page state pinned in
+`blocks/common/lgpu_watch.h`, and its second evaluator is
+the Spike platform hook (firmware writes; the entry format
+is mirrored in the fork with its source pinned to
+`lgpu_watch.h`). Its interface is the two watch entry
+points in the table; per-block assignments are the
+firmware's boot table (fabric spec §2.7).
 
 ## 2. DMA — Copy Engine (`dma/lgpu_dma.c`, single TU)
 
@@ -298,9 +317,8 @@ completed, `0xDEAD` = hard fault).
 
 | Call | Class | Note |
 |---|---|---|
-| `lgpu_bus_init`, `lgpu_bus_copy`, `lgpu_bus_fence`, `lgpu_bus_range_ok`, `lgpu_bus_rd32`, `lgpu_bus_read`, `lgpu_bus_reg_rd`, `lgpu_bus_reg_wr`, `lgpu_bus_wr32`, `lgpu_bus_write` | MEM-API (10) | `range_ok` + an explicit space check form the job-facing validation: job descriptors are untrusted, every job-driven range is pre-validated (a bad space/range errors the *job*, `LGPU_JOB_ERROR`, never the engine); a job can never name the register page. The copy/fill datapath itself is `lgpu_bus_copy` / `lgpu_bus_write` |
-| `memset` | EMBED (1) | the FILL staging buffer (block-internal; the fill itself is a bus write) |
-| `usleep` | SCAFFOLD (1) | block-called: `usleep` = job-ring poll delay; ring ordering is `lgpu_bus_fence` (MEM-API, F11). The audit log's `fopen`, `fflush`, and open-failure `perror` are guarded by `LGPU_NO_LOG` together with its `LGPU_AUDIT` record writes (the whole log is excludable), so none of them is counted here (F12) |
+| `lgpu_bus_init`, `lgpu_bus_copy`, `lgpu_bus_fence`, `lgpu_bus_range_ok`, `lgpu_bus_rd32`, `lgpu_bus_read`, `lgpu_bus_reg_rd`, `lgpu_bus_reg_wr`, `lgpu_bus_watch_set_self`, `lgpu_bus_watch_wait`, `lgpu_bus_wr32`, `lgpu_bus_write` | MEM-API (12) | `range_ok` + an explicit space check form the job-facing validation: job descriptors are untrusted, every job-driven range is pre-validated (a bad space/range errors the *job*, `LGPU_JOB_ERROR`, never the engine); a job can never name the register page. The copy/fill datapath itself is `lgpu_bus_copy` / `lgpu_bus_write`. The job-ring wait is the watch's backstop form (`lgpu_bus_watch_wait(0)`): the producer is host SW, so DMA holds no watch entry (fabric spec §2.7) |
+| `memset` | EMBED (1) | the FILL staging buffer (block-internal; the fill itself is a bus write). The audit log's `fopen`, `fflush`, and open-failure `perror` are guarded by `LGPU_NO_LOG` together with its `LGPU_AUDIT` record writes (the whole log is excludable), so none of them is counted here (F12) |
 
 ## 3. GEOM — Geometry Front-End (`geom/lgpu_geom.c` v1, `geom/lgpu_geom2.c` v2)
 
@@ -352,12 +370,12 @@ completed, `0xDEAD` = hard fault).
 
 | Call | Class | Note |
 |---|---|---|
-| `lgpu_bus_init`, `lgpu_bus_fence`, `lgpu_bus_rd32`, `lgpu_bus_rd64`, `lgpu_bus_read`, `lgpu_bus_reg_rd`, `lgpu_bus_reg_wr`, `lgpu_bus_wr32`, `lgpu_bus_wr64`, `lgpu_bus_write` | MEM-API (10) | reg_rd used only for the SH status poll |
+| `lgpu_bus_init`, `lgpu_bus_fence`, `lgpu_bus_rd32`, `lgpu_bus_rd64`, `lgpu_bus_read`, `lgpu_bus_reg_rd`, `lgpu_bus_reg_wr`, `lgpu_bus_watch_set_self`, `lgpu_bus_watch_wait`, `lgpu_bus_wr32`, `lgpu_bus_wr64`, `lgpu_bus_write` | MEM-API (12) | reg_rd used only for the SH status poll; the input-head waits and the SH doorbell-ack rendezvous wait are `lgpu_bus_watch_wait` on the boot assignment (fabric spec §2.7; the rendezvous protocol is unchanged) |
 | `lgpu_bus_stream_push` | STREAM (1) | the VS dispatch to SH (VS_DISPATCH1 at v1, VS_DISPATCH2 at v2) |
 | `fmaf`, `lrintf` | EMBED (2) | viewport transform + fixed-point snap (FPU datapath) |
 | `memcpy`, `memset` | EMBED (2) | record marshaling (compiler-inlined in v1; `__memcpy_chk` symbol in v2) |
 | `__builtin_ffs` | EMBED (1, v2 only) | clip-plane priority walk in `clip_tri` |
-| `usleep` | SCAFFOLD (1) | block-called only: poll delays; ring ordering is `lgpu_bus_fence` (MEM-API, F11); stderr logging goes through `LGPU_LOG` and is not counted |
+| `usleep` | — | no longer block-called: the poll delays left with fabric stage 2 (the waits are `lgpu_bus_watch_wait`, MEM-API); `usleep` survives only as bus plumbing inside the watch wait. Ring ordering is `lgpu_bus_fence` (MEM-API, F11); stderr logging goes through `LGPU_LOG` and is not counted |
 
 
 ## 4. RAST — Binning + Rasterizer (`rast/lgpu_rast.c` v1, `rast/lgpu_rast2.c` v2)
@@ -405,10 +423,10 @@ completed, `0xDEAD` = hard fault).
 
 | Call | Class | Note |
 |---|---|---|
-| `lgpu_bus_init`, `lgpu_bus_fence`, `lgpu_bus_rd32`, `lgpu_bus_rd64`, `lgpu_bus_read`, `lgpu_bus_reg_wr`, `lgpu_bus_wr32`, `lgpu_bus_wr64`, `lgpu_bus_write` | MEM-API (9) | no register reads |
+| `lgpu_bus_init`, `lgpu_bus_fence`, `lgpu_bus_rd32`, `lgpu_bus_rd64`, `lgpu_bus_read`, `lgpu_bus_reg_wr`, `lgpu_bus_watch_set_self`, `lgpu_bus_watch_wait`, `lgpu_bus_wr32`, `lgpu_bus_wr64`, `lgpu_bus_write` | MEM-API (11) | no register reads; the input-head wait is `lgpu_bus_watch_wait` on the boot assignment (fabric spec §2.7) |
 | `lgpu_bus_stream_push` | STREAM (1) | the FS stamp stream to SH (FS_STAMP1 at v1, FS_STAMP2 at v2) |
 | `memset` | EMBED (1) | request-record zeroing (compiler-inlined; source-traced) |
-| `usleep` | SCAFFOLD (1) | block-called only: poll delays; ring ordering is `lgpu_bus_fence` (MEM-API, F11); stderr logging goes through `LGPU_LOG` and is not counted |
+| `usleep` | — | no longer block-called: the poll delays left with fabric stage 2 (the waits are `lgpu_bus_watch_wait`, MEM-API); `usleep` survives only as bus plumbing inside the watch wait. Ring ordering is `lgpu_bus_fence` (MEM-API, F11); stderr logging goes through `LGPU_LOG` and is not counted |
 
 ## 5. BE — Render Backends (`be/lgpu_be.c` v1, `be/lgpu_be2.c` v2)
 
@@ -460,11 +478,11 @@ completed, `0xDEAD` = hard fault).
 
 | Call | Class | Note |
 |---|---|---|
-| `lgpu_bus_init`, `lgpu_bus_copy`, `lgpu_bus_fence`, `lgpu_bus_rd32`, `lgpu_bus_rd64`, `lgpu_bus_read`, `lgpu_bus_reg_wr`, `lgpu_bus_wr32`, `lgpu_bus_wr64`, `lgpu_bus_write` | MEM-API (10) | |
+| `lgpu_bus_init`, `lgpu_bus_copy`, `lgpu_bus_fence`, `lgpu_bus_rd32`, `lgpu_bus_rd64`, `lgpu_bus_read`, `lgpu_bus_reg_wr`, `lgpu_bus_watch_set_self`, `lgpu_bus_watch_wait`, `lgpu_bus_wr32`, `lgpu_bus_wr64`, `lgpu_bus_write` | MEM-API (12) | the residue-ring head wait is `lgpu_bus_watch_wait` beside the FRAG try-pop (fabric spec §2.7) |
 | `lgpu_bus_stream_try_pop` | STREAM (1) | the FRAG tunnel (FRAG1 at v1, FRAG2 at v2), polled beside the residue ring |
 | `memcpy` | EMBED (1) | tile load/flush row movement (symbol in v1, inlined in v2) |
 | `rintf` | EMBED (1) | UNORM pack rounding in `pack_unorm` — gallivm's nearest-even conversion; compiler-inlined in both, source-traced |
-| `usleep` | SCAFFOLD (1) | block-called only: poll delays; ring ordering is `lgpu_bus_fence` (MEM-API, F11; fence sites: 3 in v1, 1 in v2); stderr logging goes through `LGPU_LOG` and is not counted |
+| `usleep` | — | no longer block-called: the poll delays left with fabric stage 2 (the waits are `lgpu_bus_watch_wait`, MEM-API); `usleep` survives only as bus plumbing inside the watch wait. Ring ordering is `lgpu_bus_fence` (MEM-API, F11; fence sites: 3 in v1, 1 in v2); stderr logging goes through `LGPU_LOG` and is not counted |
 
 ## 6. TEX — Texture Samplers (`tex/lgpu_tex.c` shell + `tex/lgpu_tex_sample.{c,h}` sampler)
 
@@ -781,7 +799,7 @@ fabric stage 1 the transport itself is the fabric's stream API
 
 | Call | TU | Class | Note |
 |---|---|---|---|
-| `lgpu_bus_init`, `lgpu_bus_fence`, `lgpu_bus_rd32`, `lgpu_bus_rd64`, `lgpu_bus_read`, `lgpu_bus_reg_wr`, `lgpu_bus_window`, `lgpu_bus_wr32`, `lgpu_bus_wr64`, `lgpu_bus_write` | shell | MEM-API (10) | read/write appear as the `lp_lgpu_bus_load`/`store` definitions; `lgpu_bus_window` is the setup-time grant for the interpreter's program pointer (F2) |
+| `lgpu_bus_init`, `lgpu_bus_fence`, `lgpu_bus_rd32`, `lgpu_bus_rd64`, `lgpu_bus_read`, `lgpu_bus_reg_wr`, `lgpu_bus_watch_set_self`, `lgpu_bus_watch_wait`, `lgpu_bus_window`, `lgpu_bus_wr32`, `lgpu_bus_wr64`, `lgpu_bus_write` | shell | MEM-API (12) | read/write appear as the `lp_lgpu_bus_load`/`store` definitions; `lgpu_bus_window` is the setup-time grant for the interpreter's program pointer (F2) |
 | `lp_lgpu_bus_load`, `lp_lgpu_bus_store` | interp (undefined) → shell (definition) | MEM-API (the seam) | counted at block level in the 5 above |
 | tex callback (`sh3_tex_op` via `lp_lgpu_tex_fn`) | interp→shell | STREAM (1) | originates the SH→TEX request stream |
 | trace callback (`sh5_trace_op` via `lp_lgpu_trace_fn`) | interp→shell | STREAM (1) | originates the SH→RT request stream |
@@ -792,7 +810,7 @@ fabric stage 1 the transport itself is the fabric's stream API
 | `memcpy`, `memset` | both | EMBED (2) | marshaling, state zeroing |
 | `__builtin_popcount` | shell | EMBED (1) | dropped-lane accounting at response install (`__popcountdi2` is its runtime form in the object) |
 | `aligned_alloc` | shell | SCAFFOLD (1) | per-lane stack arenas (host allocation of core-local launch state) |
-| `exit`, `usleep` | shell | SCAFFOLD (2) | block-called only: `exit` in the shell's own fatal paths (`sh3_hard_error` / `sh4_hard_error`); poll delays; ring ordering is `lgpu_bus_fence` (MEM-API, F11; 12 sites). The fatal paths' `perror` calls go through the `LGPU_PERROR` log-layer macro and are not counted (the `fprintf` precedent); fault/hard-error stderr logging goes through `LGPU_LOG` / `LGPU_ERR` and is not counted |
+| `exit`, `usleep` | shell | SCAFFOLD (2) | block-called only: `exit` in the shell's own fatal paths (`sh3_hard_error` / `sh4_hard_error`); the scheduler's no-progress cadence sleep (the compute-input wait is a watch wait since fabric stage 2); ring ordering is `lgpu_bus_fence` (MEM-API, F11; 12 sites). The fatal paths' `perror` calls go through the `LGPU_PERROR` log-layer macro and are not counted (the `fprintf` precedent); fault/hard-error stderr logging goes through `LGPU_LOG` / `LGPU_ERR` and is not counted |
 
 
 ## 9. Consolidated classification summary
@@ -802,17 +820,17 @@ Distinct external call names per block process, by class
 
 | Block process | MEM-API | STREAM | EMBED | CONFIG | SCAFFOLD | Total |
 |---|---:|---:|---:|---:|---:|---:|
-| DMA (`lgpu_dma`) | 10 | 0 | 1 | 0 | 1 | 12 |
-| GEOM v1 (`lgpu_geom`) | 10 | 1 | 4 | 0 | 1 | 16 |
-| GEOM v2 (`lgpu_geom2`) | 10 | 1 | 5 | 0 | 1 | 17 |
-| RAST v1 (`lgpu_rast`) | 9 | 1 | 1 | 0 | 1 | 12 |
-| RAST v2 (`lgpu_rast2`) | 9 | 1 | 1 | 0 | 1 | 12 |
-| BE v1 (`lgpu_be`) | 10 | 1 | 2 | 0 | 1 | 14 |
-| BE v2 (`lgpu_be2`) | 10 | 1 | 2 | 0 | 1 | 14 |
+| DMA (`lgpu_dma`) | 12 | 0 | 1 | 0 | 0 | 13 |
+| GEOM v1 (`lgpu_geom`) | 12 | 1 | 4 | 0 | 0 | 17 |
+| GEOM v2 (`lgpu_geom2`) | 12 | 1 | 5 | 0 | 0 | 18 |
+| RAST v1 (`lgpu_rast`) | 11 | 1 | 1 | 0 | 0 | 13 |
+| RAST v2 (`lgpu_rast2`) | 11 | 1 | 1 | 0 | 0 | 13 |
+| BE v1 (`lgpu_be`) | 12 | 1 | 2 | 0 | 0 | 15 |
+| BE v2 (`lgpu_be2`) | 12 | 1 | 2 | 0 | 0 | 15 |
 | TEX (`lgpu_tex`: shell + sampler) | 6 | 2 | 10 | 0 | 1 | 19 |
 | RT (`lgpu_rt`: shell + traveller) | 5 | 2 | 5 | 0 | 1 | 13 |
-| SH (`lgpu_sh`: shell + interpreter) | 10 | 5 | 14 | 0 | 3 | 32 |
-| **Total** | **89** | **15** | **45** | **0** | **12** | **161** |
+| SH (`lgpu_sh`: shell + interpreter) | 12 | 5 | 14 | 0 | 3 | 34 |
+| **Total** | **105** | **15** | **45** | **0** | **5** | **170** |
 
 Reading of the table:
 
@@ -828,7 +846,9 @@ Reading of the table:
   two sets again — TEX 6, RT 5: their shells no longer
   publish/consume rings directly, so the fence and the 32-bit
   typed helpers left their sets; that work is stream-layer
-  plumbing now.)
+  plumbing now.) Stage 2 added the two watch entry points
+  to every waiting block's set (all but TEX/RT, which wait
+  on tunnels only).
 - STREAM is now the real inter-block mechanism (fabric stage
   1): the converted channels move as `lgpu_bus_stream_*`
   transfers over fabric FIFOs, and every block process holds
@@ -841,13 +861,17 @@ Reading of the table:
   gallivm/LLVM JIT machinery (37 of 37), and it left with the
   JIT. What every block computes is in its source (EMBED) or
   transacted through the bus (MEM-API).
-- SCAFFOLD (15), after the 2026-12-03 attribution, LGPU_LOG,
+- SCAFFOLD (5), after the 2026-12-03 attribution, LGPU_LOG,
   DMA audit-log, and bus-v2 revisions, counts only block-called
-  names: one in every process (`usleep` poll delays — the
-  residue of the one-process-per-block host realization, not of
-  the HW design), plus a few block-specific
-  items (SH's `exit` fatal path and `aligned_alloc`; the TEX
-  service's mutex pair + `free` left with the JIT). Ring ordering left
+  names. Fabric stage 2 removed the largest piece: the
+  `usleep` poll delay is no longer block-called in DMA, GEOM,
+  RAST, or BE — their waits are `lgpu_bus_watch_wait`
+  (MEM-API), and the sleep inside it is bus plumbing. What
+  remains is one cadence `usleep` each in SH (scheduler
+  no-progress), TEX, and RT (service loops — tunnel waits,
+  no watch entries), plus SH's `exit` fatal path and
+  `aligned_alloc` (the TEX service's mutex pair + `free`
+  left with the JIT). Ring ordering left
   SCAFFOLD with bus v2: it is the `lgpu_bus_fence` transaction
   (MEM-API; F11). `fprintf`
   logging is wrapped in `LGPU_LOG` and excluded under

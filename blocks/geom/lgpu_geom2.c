@@ -357,7 +357,11 @@ static void setup_tri(uint32_t prim_id, const struct cvert v_in[3],
 static int run_vs_warp(const struct lgpu_geom2_req *q, uint32_t voff,
                        uint32_t count, uint32_t seq) {
   // The request travels the VS_DISPATCH2 stream tunnel (fabric
-  // stage 1); the doorbell rendezvous below is unchanged.
+  // stage 1); the doorbell rendezvous protocol below is
+  // unchanged, but its wait is the fabric watch on the
+  // acknowledge word (stage 2): the 60000-try bound is now a
+  // bound of watch waits, each returning on SH's acknowledge
+  // write or at the backstop.
   struct lgpu_sh2_req sr;
   memset(&sr, 0, sizeof(sr));
   sr.stage = LGPU_SH_VS;
@@ -368,7 +372,7 @@ static int run_vs_warp(const struct lgpu_geom2_req *q, uint32_t voff,
   sr.count = count;
   lgpu_bus_stream_push(LGPU_TUN_VS_DISPATCH2, &sr);
   lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_SH), seq);
-  for (int i = 0; i < 60000 && lgpu_bus_reg_rd(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_SH) + 4) != seq; i++) usleep(100);
+  for (int i = 0; i < 60000 && lgpu_bus_reg_rd(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_SH) + 4) != seq; i++) lgpu_bus_watch_wait(LGPU_WATCH_MASK(LGPU_WATCH_GEOM_DB_ACK));
   if (lgpu_bus_reg_rd(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_SH) + 4) != seq) {
     LGPU_ERR("lgpu_geom2: SH VS dispatch timed out / faulted\n");
     return -1;
@@ -523,6 +527,7 @@ int main(int argc, char **argv) {
   }
   lgpu_bus_init(LGPU_BUS_MAP_GPU | LGPU_BUS_MAP_REG,
                   NULL, argv[1], argv[2]);
+  lgpu_bus_watch_set_self(LGPU_BLK_GEOM);
   stats_off = LGPU_GPU_OFF_STATS + 128 * LGPU_BLK_GEOM;
   const uint64_t ring_off = LGPU_GPU_OFF_Q2_GEOM;
   const uint64_t slots_base = ring_off + sizeof(struct lgpu_ring_hdr);
@@ -534,7 +539,7 @@ int main(int argc, char **argv) {
         ring_off + offsetof(struct lgpu_ring_hdr, tail));
     uint32_t head = lgpu_bus_rd32(LGPU_BUS_GPU,
         ring_off + offsetof(struct lgpu_ring_hdr, head));
-    if (tail == head) { usleep(100); continue; }
+    if (tail == head) { lgpu_bus_watch_wait(LGPU_WATCH_MASK(LGPU_WATCH_GEOM_Q2GEOM)); continue; }
     uint32_t n_entries = lgpu_bus_rd32(LGPU_BUS_GPU,
         ring_off + offsetof(struct lgpu_ring_hdr, n_entries));
     struct lgpu_geom2_req q;

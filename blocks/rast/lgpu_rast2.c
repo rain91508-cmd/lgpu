@@ -164,6 +164,7 @@ int main(int argc, char **argv) {
   }
   lgpu_bus_init(LGPU_BUS_MAP_GPU | LGPU_BUS_MAP_REG,
                   NULL, argv[1], argv[2]);
+  lgpu_bus_watch_set_self(LGPU_BLK_RAST);
   stats_off = LGPU_GPU_OFF_STATS + 128 * LGPU_BLK_RAST;
   const uint64_t ring_off = LGPU_GPU_OFF_Q2_RAST;
   const uint64_t slots_base = ring_off + sizeof(struct lgpu_ring_hdr);
@@ -175,7 +176,7 @@ int main(int argc, char **argv) {
         ring_off + offsetof(struct lgpu_ring_hdr, tail));
     uint32_t head = lgpu_bus_rd32(LGPU_BUS_GPU,
         ring_off + offsetof(struct lgpu_ring_hdr, head));
-    if (tail == head) { usleep(100); continue; }
+    if (tail == head) { lgpu_bus_watch_wait(LGPU_WATCH_MASK(LGPU_WATCH_RAST_Q2RAST)); continue; }
     uint32_t n_entries = lgpu_bus_rd32(LGPU_BUS_GPU,
         ring_off + offsetof(struct lgpu_ring_hdr, n_entries));
     struct lgpu_rast2_req q;

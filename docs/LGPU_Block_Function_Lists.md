@@ -170,7 +170,11 @@ translator directly.
 ### EXEC — Command Streamer + Tile Scheduler (RISC-V firmware on Spike; `blocks/firmware/`)
 
 1. Boot handshake: run only after the host's BOOT_GO releases
-   the platform boot hold; set BOOT_ACK (M0).
+   the platform boot hold; program the fabric before BOOT_ACK
+   (the tunnel boot bindings, fabric stage 1; the watch boot
+   assignment, fabric stage 2 — SH's entries re-stated at each
+   compute dispatch, the run-boundary reallocation); set
+   BOOT_ACK (M0).
 2. Consume the CT H2G mailbox; decode submissions (NULL, DRAW,
    DRAW2, DISPATCH) (M0–M4).
 3. Parse the GPU-resident command-packet stream and shadow its
@@ -215,11 +219,43 @@ translator directly.
 Error recovery and preemption are out by G3/D4 and have no
 entries here.
 
+## Fabric
+
+### WATCH — watch unit (fabric-resident; `blocks/common/lgpu_watch.h` + the watch layer of `lgpu_bus.h`; second evaluator in the Spike platform)
+
+1. Snoop bus writes: every write transaction (both data
+   spaces and the register page, per burst) is range-checked
+   against the active watch table; any overlap with an
+   enabled entry trips it — address-only, the writing
+   block's own entries masked.
+2. Notify: a trip sets the owner block's pending bit (its
+   local slot numbering) in the register page and bumps its
+   wake counter; trips outside a waiter's interest set
+   still pend.
+3. Serve waits: `lgpu_bus_watch_wait(interest)` returns
+   pending∩interest with implicit clear, suspending on the
+   wake counter so the check-then-sleep race cannot occur;
+   the timed backstop (`LGPU_WATCH_BACKSTOP_US`) underwrites
+   every wait, and mask 0 is the pure backstop form for
+   producers no watch can see (host SW).
+4. Activate on the firmware's table+commit protocol:
+   entries written disabled, enabled as a set, committed by
+   generation (`LGPU_REG_WATCH_COMMIT`); the table is
+   frozen mid-run, and SH's share is reallocatable only at
+   run boundaries, bounded by `LGPU_CFG_SH_WATCH_MAX`.
+5. Evaluate firmware writes (the Spike hook): the same
+   table is evaluated on the controller's device stores in
+   the platform model, so firmware-posted heads trip
+   exactly as block-posted ones do; host writes carry no
+   snoop information and are never evaluated.
+
 ## Hardware blocks
 
 ### Copy Engine — DMA (GPU native process; `blocks/dma/lgpu_dma.c`)
 
-1. Consume job descriptors from the host-space job ring;
+1. Consume job descriptors from the host-space job ring
+   (the wait is the watch unit's backstop form — the
+   producer is host SW and holds no watch entry);
    execute the pinned job set: COPY (space↔space byte copy),
    CT_POST, CT_ACK (M0), COPY_PITCH (buffer↔image with
    pitch/layout conversion, M4, *(directed)*-exercised), FILL
@@ -246,7 +282,9 @@ entries here.
 
 **TG**
 1. Dispatch the VS warp(s) to SH and wait for the shaded
-   vertices (the TG position in the built pipeline) (M1).
+   vertices (the TG position in the built pipeline) (M1;
+   the wait is a watch on SH's doorbell-ack word, fabric
+   stage 2 — the rendezvous protocol is unchanged).
 2. *Tessellation subdivision generation* (HW §3.1) —
    ***derived, unexercised***: no gate workload tessellates
    (plan §0 non-goal).
@@ -285,7 +323,8 @@ entries here.
 ### Binning + Rasterizer — BIN·RAST·INTERP (GPU native process, ×slices; `blocks/rast/`)
 
 1. BIN read side: walk the arena's per-tile bin lists (M1;
-   per-(prim, tile) requests over arena2 at M2).
+   per-(prim, tile) requests over arena2 at M2; the request
+   wait is a watch on the ring head, fabric stage 2).
 2. Stamp coverage: per-tile stamp walk over tile ∩ bbox ∩
    scissor, coverage from the setup planes' int64 edge
    evaluation (inside iff every plane value > 0 — the scalar

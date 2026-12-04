@@ -535,8 +535,9 @@ they are not smoothed over:
 
 ## 5. Implementation status
 
-Stage 1 (stream tunnels, §3) is **landed**. The watch unit
-(§2) and the Spike snoop hook are **not implemented**.
+Stage 1 (stream tunnels, §3) is **landed**. Stage 2 — the
+watch unit (§2) and the Spike snoop hook — is **landed** as
+well: both fabric features now exist in code.
 
 - **§3 exists in code.** `blocks/common/lgpu_stream.h` carries
   the channel-type registry (the §3.2 table verbatim: the ten
@@ -617,14 +618,74 @@ Stage 1 (stream tunnels, §3) is **landed**. The watch unit
   pixel-exact gates (triangle, texquad, depthtri, Mandelbulb,
   rtquery), TEX checker 40/40, traffic counts unchanged (tex
   sends/responses 18,765).
-- **§2 remains unimplemented.** No watch table, no
-  `lgpu_bus_watch_wait`, no fabric watch block; the WATCHTAB
-  placement (`0x3FF2000`) is still unassigned in code, and
-  all §2.7 waits are still polls. The Spike snoop hook (§2.1)
-  is likewise unimplemented: firmware writes remain invisible
-  to any future watch implementation until it lands, and
-  firmware-posted waits will behave as backstop-only in
-  practice.
+- **§2 exists in code (stage 2).** `blocks/common/lgpu_watch.h`
+  carries the §2.2 entry format (32 B, static-asserted), the
+  table placement (`LGPU_GPU_OFF_WATCHTAB = 0x3FF2000`), the
+  pool and backstop parameters, and the boot assignment's
+  slot numbering. `blocks/common/lgpu_bus.h` carries the
+  watch layer: the snoop in the write path (per burst, both
+  data spaces and the register page, the owner's own writes
+  masked), the notify state in the register page
+  (`LGPU_REG_WATCH_STAT = 0x120`: one {pending, wake} pair
+  per block id), and `lgpu_bus_watch_wait` with §2.5's
+  semantics — pending∩interest with implicit clear,
+  suspension keyed on the wake counter (a bounded 50 µs
+  sleep-retry in the process model; the contract is the
+  return semantics), 0 on the `LGPU_WATCH_BACKSTOP_US`
+  (1000 µs) backstop, mask 0 the pure backstop form.
+  Activation follows the tunnels' table+commit discipline
+  (`LGPU_REG_WATCH_COMMIT = 0x110`, the register stage 1
+  reserved for it), except the watch keeps no fabric-private
+  state: a generation change only re-reads the table, and
+  notify state is never reset by activation. SH's
+  reallocation bound is pinned at `LGPU_CFG_SH_WATCH_MAX =
+  0x1A0` (= 5, the §2.7 inventory size).
+- **Firmware (stage 2).** EXEC programs the §2.7 boot
+  assignment — 8 entries: GEOM ×3 (Q_GEOM head, Q2_GEOM
+  head, the SH doorbell-ack word), RAST ×2 (Q_RAST /
+  Q2_RAST heads), BE ×2 (Q_BE / Q2_BE residue heads), SH
+  ×1 (Q4_SH head) — and commits generation 1 before
+  BOOT_ACK (`program_boot_watches`); at each compute
+  dispatch it re-states SH's entry and recommits
+  (`realloc_sh_watches`), the §2.3 run-boundary mechanism.
+  DMA holds no entry (host producer, backstop-only, as
+  designed).
+- **§2.7 conversions landed.** GEOM/GEOM2's input-head
+  waits and the doorbell-acknowledge rendezvous wait
+  (protocol and 60,000-try bound unchanged), RAST/RAST2's
+  input-head waits, BE/BE2's residue-ring head waits, and
+  SH's compute-input head wait are `lgpu_bus_watch_wait`
+  calls; DMA's job-ring wait is the backstop form. SH's
+  Q2_BE backpressure wait needed no entry — it is the
+  FRAG2 tunnel's blocking push (stage 1). The converted
+  blocks no longer call `usleep` in their own source; the
+  residual direct sleeps (SH's scheduler cadence, the
+  TEX/RT service-loop cadences — tunnel waits, no watch
+  entries) are accounted in the audit.
+- **Spike snoop hook.** The fork's platform evaluates the
+  same table on firmware writes — `shared_mem_t::store`
+  (the GPU window) and `shared_page_device_t::store` (the
+  register page) share one evaluator; a trip sets the
+  pending bit and bumps the wake counter in the
+  register-page backing. One platform subtlety the landing
+  had to solve: Spike's MMU caches a direct host pointer
+  per page (the TLB fast path), which bypasses the device
+  store entirely — a page carrying an enabled GPU-space
+  entry therefore declines the fast path
+  (`shared_mem_t::contents()` returns nullptr for it,
+  marking the page MMIO through a nullptr guard in
+  `sim_t::addr_to_mem`), so every firmware access to a
+  watched page traverses the device. The watched set is
+  fixed by the boot assignment and the ring pages are
+  first touched only after it is programmed, so a page's
+  cached disposition cannot go stale. Verified live in
+  gate runs: firmware-posted trips fire (RAST, BE, and SH
+  wake counters advance; the compute runs show commit
+  generation 2+ from the dispatch-boundary reallocation).
+- **Gate (stage 2).** The full `run_m5.sh` chain passes
+  from a clean state with both fabric stages in place:
+  342 check-ok, all pixel-exact, TEX checker 40/40,
+  traffic 18,765 unchanged.
 
 ## 6. References
 
@@ -634,7 +695,7 @@ Stage 1 (stream tunnels, §3) is **landed**. The watch unit
   and external-call audit; finding F13 (the §4.2 rendezvous) and
   the STREAM class this spec's tunnels give substance to.
 - `docs/LGPU_Block_Function_Lists.md` — the per-block function
-  lists; the watch unit is a new block and is owed an entry
-  there when it lands.
+  lists; the watch unit's entry is recorded there (fabric
+  stage 2).
 - Pinned formats: `blocks/common/lgpu_block.h`,
   `lgpu_m1.h`–`lgpu_m5.h` (all sizes/depths cited inline).

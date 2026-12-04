@@ -29,6 +29,7 @@
 #include "../common/lgpu_m4.h"
 #include "../common/lgpu_m5.h"
 #include "../common/lgpu_stream.h"
+#include "../common/lgpu_watch.h"
 #include "hal.h"
 
 // No libc in the bare-metal build; the two helpers we need.
@@ -110,6 +111,93 @@ static void program_boot_tunnels(void) {
   }
   hal_fence();
   hal_reg_write(LGPU_REG_TUN_COMMIT, 1);
+}
+
+// ---------------------------------------------------- watch unit
+/* Fabric stage 2 (docs/LGPU_Fabric_Communication_Spec.md §2.3):
+ * EXEC owns watch allocation, as it owns tunnel configuration.
+ * The boot assignment below covers the design's standing
+ * watched waits (§2.7): the firmware-posted ring heads (tripped
+ * through the Spike snoop hook), BE/BE2's residue heads, and
+ * GEOM's doorbell-acknowledge word. DMA holds no entry — its
+ * job ring's producer is host SW, outside the snoop domain —
+ * and TEX/RT hold none (their waits are tunnel pops).
+ *
+ * Programming follows §2.3: entries are written disabled, the
+ * complete set is enabled, then WATCH_COMMIT is rung with a
+ * fresh generation. SH's entry (index 7) is the one the
+ * firmware reallocates at run boundaries (realloc_sh_watches).
+ * SH's granted maximum rides in LGPU_CFG_SH_WATCH_MAX. */
+static uint32_t watch_gen;  // last committed WATCH_COMMIT value
+
+static void watch_set_entry(uint32_t idx, uint32_t owner, uint32_t slot,
+                            uint32_t space, uint64_t base, uint64_t size) {
+  struct lgpu_watch_entry *tab =
+      (struct lgpu_watch_entry *)GPU(LGPU_GPU_OFF_WATCHTAB);
+  memset(&tab[idx], 0, sizeof(tab[idx]));
+  tab[idx].owner = owner;
+  tab[idx].slot = slot;
+  tab[idx].space = space;
+  tab[idx].base = base;
+  tab[idx].size = size;
+  tab[idx].enable = 0;
+}
+
+#define WATCH_N_BOOT 8u
+static void program_boot_watches(void) {
+  struct lgpu_watch_entry *tab =
+      (struct lgpu_watch_entry *)GPU(LGPU_GPU_OFF_WATCHTAB);
+  for (uint32_t i = 0; i < LGPU_WATCH_TABLE_SIZE; i++)
+    memset(&tab[i], 0, sizeof(tab[i]));
+  hal_fence();
+  const uint64_t head = offsetof(struct lgpu_ring_hdr, head);
+  watch_set_entry(0, LGPU_BLK_GEOM, LGPU_WATCH_GEOM_QGEOM,
+                  LGPU_WATCH_SPACE_GPU, LGPU_GPU_OFF_Q_GEOM + head, 4);
+  watch_set_entry(1, LGPU_BLK_GEOM, LGPU_WATCH_GEOM_Q2GEOM,
+                  LGPU_WATCH_SPACE_GPU, LGPU_GPU_OFF_Q2_GEOM + head, 4);
+  watch_set_entry(2, LGPU_BLK_GEOM, LGPU_WATCH_GEOM_DB_ACK,
+                  LGPU_WATCH_SPACE_REG,
+                  LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_SH + 4, 4);
+  watch_set_entry(3, LGPU_BLK_RAST, LGPU_WATCH_RAST_QRAST,
+                  LGPU_WATCH_SPACE_GPU, LGPU_GPU_OFF_Q_RAST + head, 4);
+  watch_set_entry(4, LGPU_BLK_RAST, LGPU_WATCH_RAST_Q2RAST,
+                  LGPU_WATCH_SPACE_GPU, LGPU_GPU_OFF_Q2_RAST + head, 4);
+  watch_set_entry(5, LGPU_BLK_BE, LGPU_WATCH_BE_QBE,
+                  LGPU_WATCH_SPACE_GPU, LGPU_GPU_OFF_Q_BE + head, 4);
+  watch_set_entry(6, LGPU_BLK_BE, LGPU_WATCH_BE_Q2BE,
+                  LGPU_WATCH_SPACE_GPU, LGPU_GPU_OFF_Q2_BE + head, 4);
+  watch_set_entry(7, LGPU_BLK_SH, LGPU_WATCH_SH_Q4SH,
+                  LGPU_WATCH_SPACE_GPU, LGPU_GPU_OFF_Q4_SH + head, 4);
+  hal_fence();
+  for (uint32_t i = 0; i < WATCH_N_BOOT; i++) tab[i].enable = 1;
+  hal_reg_write(LGPU_CFG_SH_WATCH_MAX, LGPU_WATCH_SH_MAX);
+  hal_fence();
+  watch_gen = 1;
+  hal_reg_write(LGPU_REG_WATCH_COMMIT, watch_gen);
+}
+
+/* Run-boundary reallocation of SH's assignment (§2.3): called
+ * at the head of every compute dispatch — the point EXEC
+ * already treats as a run boundary for SH — before the
+ * dispatch's first Q4_SH post. In this design the granted set
+ * is the boot set (the compute-input head alone: SH's other
+ * waits are tunnel pops), so the rewrite carries identical
+ * content; the mechanism — rewrite the entries, re-state the
+ * config maximum, recommit with a fresh generation — is what
+ * a run with different needs would use. Blocks re-resolve
+ * their table view on the generation change; notify state is
+ * not reset, so a wait in progress is undisturbed. */
+static void realloc_sh_watches(void) {
+  struct lgpu_watch_entry *tab =
+      (struct lgpu_watch_entry *)GPU(LGPU_GPU_OFF_WATCHTAB);
+  watch_set_entry(7, LGPU_BLK_SH, LGPU_WATCH_SH_Q4SH,
+                  LGPU_WATCH_SPACE_GPU,
+                  LGPU_GPU_OFF_Q4_SH +
+                      offsetof(struct lgpu_ring_hdr, head), 4);
+  tab[7].enable = 1;
+  hal_reg_write(LGPU_CFG_SH_WATCH_MAX, LGPU_WATCH_SH_MAX);
+  hal_fence();
+  hal_reg_write(LGPU_REG_WATCH_COMMIT, ++watch_gen);
 }
 
 static int wait_block_status(uint32_t blk, uint32_t seq) {
@@ -590,6 +678,9 @@ static int exec4_dispatch(const struct lgpu_submission *sub,
   const struct lgpu_cs_desc *d =
       (const struct lgpu_cs_desc *)GPU(desc_off);
   if (d->magic != LGPU_CS_DESC_MAGIC) { fw_fail(33); return -1; }
+  // Run boundary for SH's watch assignment (§2.3): re-grant
+  // before this dispatch's first Q4_SH post.
+  realloc_sh_watches();
   // M5 evidence: count every DISPATCH packet EXEC runs (the AS
   // build's twelve land here; M4 runs count too, harmlessly).
   ((struct lgpu_m5_stat *)GPU(LGPU_GPU_OFF_M5STAT))->build_dispatches++;
@@ -785,6 +876,7 @@ static void consume(const struct lgpu_ct_msg *m) {
 int main(void) {
   hal_reg_write(LGPU_REG_IRQ_MASK, 0xFFFFFFFFu);
   program_boot_tunnels();
+  program_boot_watches();
   hal_reg_write(LGPU_REG_FW_STATE, 1);
   hal_reg_write(LGPU_REG_BOOT_ACK, 1);
 

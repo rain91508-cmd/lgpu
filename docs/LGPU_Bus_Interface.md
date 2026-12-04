@@ -167,8 +167,8 @@ int      lgpu_bus_stream_try_pop_any(const uint32_t *tunnels,
 
 Push blocks while the tunnel's FIFO is full and pop blocks
 while it is empty (a bounded 100 µs sleep-retry inside the
-call; the process model stays poll-based until the stage-2
-watch unit exists). `pop_any` arbitrates round-robin over the
+call; tunnel waits keep this form — the watch unit below
+covers the ring waits that remain). `pop_any` arbitrates round-robin over the
 caller's inbound set — the scan starts after the last-served
 tunnel — and the returned tunnel id is the record's source
 identity (records carry no requester field). The `try_*` forms
@@ -217,6 +217,80 @@ rd/wr lines: they move no modeled-space bytes. Hard errors in
 the stream layer fault through `LGPU_ERR` like bus faults.
 Under `LGPU_NO_LOG` the stream layer's logging compiles away
 with the rest of the log layer; the mechanism is unaffected.
+
+## Watch unit (fabric stage 2)
+
+The fabric watch API (governing spec:
+`docs/LGPU_Fabric_Communication_Spec.md` §2; shared
+definitions in `blocks/common/lgpu_watch.h`). The watch unit
+snoops bus writes against a firmware-allocated table of
+address ranges; a write that overlaps an enabled entry trips
+it — the owner block's pending bit (in the owner's local
+slot numbering) is set in the register page and its
+per-block wake counter is bumped — so a block's wait returns
+the trips it was waiting for instead of polling the
+waited-on location itself. Entries are 32 bytes (`{owner,
+slot, space, enable, base, size}`; space is a bus space id),
+the table sits at `LGPU_GPU_OFF_WATCHTAB` in GPU space, and
+the pool is `LGPU_WATCH_TABLE_SIZE` (32). Per-block notify
+state is register-page state, not table state:
+`LGPU_REG_WATCH_STAT` holds one {pending u32, wake u32} pair
+per block id. SH's reallocation bound is published at
+`LGPU_CFG_SH_WATCH_MAX`.
+
+```c
+void     lgpu_bus_watch_set_self(uint32_t blk);
+uint32_t lgpu_bus_watch_wait(uint32_t interest_mask);
+```
+
+`lgpu_bus_watch_wait` returns pending∩interest with
+implicit clear — exactly the returned bits are cleared — and
+returns at once if any are already pending. Otherwise it
+suspends on the caller's wake counter: the counter is
+snapshotted before the pending re-check, so a trip landing
+between the check and the sleep still wakes the wait (in
+the process model the suspension is a bounded 50 µs
+sleep-retry keyed on the counter value; the contract is the
+return semantics). A return of 0 is backstop expiry
+(`LGPU_WATCH_BACKSTOP_US`, 1000 µs): the block re-checks its
+condition and re-waits, so correctness never depends on the
+watch. An interest mask of 0 is the pure backstop form —
+DMA's job-ring wait, whose producer is host software and
+can hold no entry. A block names itself once with
+`lgpu_bus_watch_set_self` (its own writes are masked out of
+the snoop, and its notify registers are the ones its waits
+read); blocks learn their slot masks from the firmware's
+assignment, pinned in `lgpu_watch.h`.
+
+The snoop sits in the bus write path: every
+`lgpu_bus_write` burst, every register write, and the
+destination side of every `lgpu_bus_copy` burst is
+range-checked against the active table — address-only, any
+overlap trips, per transaction. The notify writes
+themselves go through the raw burst path so they cannot
+recurse into the snoop. Activation mirrors the tunnels'
+table+commit discipline (`LGPU_REG_WATCH_COMMIT` is a
+generation counter; a generation of 0 means no set is
+active), with one difference: the watch keeps no
+fabric-private state, so there is nothing to claim under
+flock — a generation change only re-reads the table into
+the process's view, and notify state is never reset by
+activation (a stale pending bit costs at most one spurious
+immediate return; the backstop is the guarantee). Trips are
+traced under the BUS flag as their own kind (`watch trip`
+lines); under `LGPU_NO_LOG` the watch layer's logging
+compiles away with the rest of the log layer, the mechanism
+unaffected.
+
+Firmware writes are snooped too, but not by this layer: the
+firmware runs on Spike, whose platform hook evaluates the
+same table on its shared-memory and register-page device
+stores (the riscv-isa-sim fork; the entry format is
+mirrored there with its source pinned to `lgpu_watch.h`).
+Host-originated writes remain unobservable in principle —
+the host sends the GPU no snoop information — which is why
+the one host-produced wait (DMA's) is backstop-only by
+design.
 
 ## Logging: module debug flags
 

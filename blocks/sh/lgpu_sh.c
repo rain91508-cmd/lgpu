@@ -1210,6 +1210,7 @@ int main(int argc, char **argv) {
   }
   lgpu_bus_init(LGPU_BUS_MAP_GPU | LGPU_BUS_MAP_REG,
                   NULL, argv[1], argv[2]);
+  lgpu_bus_watch_set_self(LGPU_BLK_SH);
   stats_off = LGPU_GPU_OFF_STATS + 128 * LGPU_BLK_SH;
   stack_base = aligned_alloc(16, 32 * (size_t)STACK_PER_LANE);
   if (!stack_base) { LGPU_PERROR("stack"); return 1; }
@@ -1242,7 +1243,13 @@ int main(int argc, char **argv) {
     struct lgpu_sh_req q;
     uint32_t which = 0;
     if (!lgpu_bus_stream_try_pop_any(in1_tunnels, 2, &q, &which)) {
-      usleep(100);
+      // Nothing anywhere this pass: the loop's sleep is the
+      // fabric watch on the Q4_SH compute-input head (stage 2)
+      // — a firmware compute post trips it through the Spike
+      // hook; graphics tunnel arrivals are picked up at the
+      // backstop at the latest, the same two-path discipline
+      // as BE's loop.
+      lgpu_bus_watch_wait(LGPU_WATCH_MASK(LGPU_WATCH_SH_Q4SH));
       continue;
     }
     struct lgpu_bundle_hdr brec;

@@ -18,7 +18,7 @@ BINS := bin/lgpu_dma bin/lgpu_submit bin/lgpu_submit_draw \
 
 all: $(BINS) firmware/firmware.elf
 
-bin/lgpu_dma: dma/lgpu_dma.c common/lgpu_block.h common/lgpu_bus.h common/lgpu_stream.h common/lgpu_log.h common/lgpu_m4.h
+bin/lgpu_dma: dma/lgpu_dma.c common/lgpu_block.h common/lgpu_bus.h common/lgpu_stream.h common/lgpu_watch.h common/lgpu_log.h common/lgpu_m4.h
 	@mkdir -p bin
 	$(CC) $(CFLAGS) $< -o $@
 
@@ -46,19 +46,19 @@ bin/lgpu_wsi: host/lgpu_wsi.c host/stb_image_write.h common/lgpu_block.h common/
 	@mkdir -p bin
 	$(CC) $(CFLAGS) -Ihost $< -o $@
 
-bin/lgpu_geom: geom/lgpu_geom.c common/lgpu_block.h common/lgpu_bus.h common/lgpu_stream.h common/lgpu_log.h common/lgpu_m1.h
+bin/lgpu_geom: geom/lgpu_geom.c common/lgpu_block.h common/lgpu_bus.h common/lgpu_stream.h common/lgpu_watch.h common/lgpu_log.h common/lgpu_m1.h
 	@mkdir -p bin
 	$(CC) $(CFLAGS) $< -o $@ -lm
 
-bin/lgpu_rast: rast/lgpu_rast.c common/lgpu_block.h common/lgpu_bus.h common/lgpu_stream.h common/lgpu_log.h common/lgpu_m1.h
+bin/lgpu_rast: rast/lgpu_rast.c common/lgpu_block.h common/lgpu_bus.h common/lgpu_stream.h common/lgpu_watch.h common/lgpu_log.h common/lgpu_m1.h
 	@mkdir -p bin
 	$(CC) $(CFLAGS) $< -o $@
 
-bin/lgpu_sh: sh/lgpu_sh.c sh/lp_lgpu_interp.c sh/lp_lgpu_interp.h sh/lgpu_enc.h common/lgpu_block.h common/lgpu_bus.h common/lgpu_stream.h common/lgpu_log.h common/lgpu_m1.h common/lgpu_m2.h common/lgpu_m3.h common/lgpu_m4.h common/lgpu_m5.h
+bin/lgpu_sh: sh/lgpu_sh.c sh/lp_lgpu_interp.c sh/lp_lgpu_interp.h sh/lgpu_enc.h common/lgpu_block.h common/lgpu_bus.h common/lgpu_stream.h common/lgpu_watch.h common/lgpu_log.h common/lgpu_m1.h common/lgpu_m2.h common/lgpu_m3.h common/lgpu_m4.h common/lgpu_m5.h
 	@mkdir -p bin
 	$(CC) $(CFLAGS) -Ish sh/lgpu_sh.c sh/lp_lgpu_interp.c -o $@ -lm
 
-bin/lgpu_be: be/lgpu_be.c common/lgpu_block.h common/lgpu_bus.h common/lgpu_stream.h common/lgpu_log.h common/lgpu_m1.h
+bin/lgpu_be: be/lgpu_be.c common/lgpu_block.h common/lgpu_bus.h common/lgpu_stream.h common/lgpu_watch.h common/lgpu_log.h common/lgpu_m1.h
 	@mkdir -p bin
 	$(CC) $(CFLAGS) $< -o $@
 
@@ -98,19 +98,19 @@ bin/lgpu_mem3: host/lgpu_mem3.c common/lgpu_block.h common/lgpu_m2.h common/lgpu
 	@mkdir -p bin
 	$(CC) $(CFLAGS) $< -o $@
 
-bin/lgpu_geom2: geom/lgpu_geom2.c common/lgpu_block.h common/lgpu_bus.h common/lgpu_stream.h common/lgpu_log.h common/lgpu_m2.h
+bin/lgpu_geom2: geom/lgpu_geom2.c common/lgpu_block.h common/lgpu_bus.h common/lgpu_stream.h common/lgpu_watch.h common/lgpu_log.h common/lgpu_m2.h
 	@mkdir -p bin
 	$(CC) $(CFLAGS) $< -o $@ -lm
 
-bin/lgpu_rast2: rast/lgpu_rast2.c common/lgpu_block.h common/lgpu_bus.h common/lgpu_stream.h common/lgpu_log.h common/lgpu_m2.h
+bin/lgpu_rast2: rast/lgpu_rast2.c common/lgpu_block.h common/lgpu_bus.h common/lgpu_stream.h common/lgpu_watch.h common/lgpu_log.h common/lgpu_m2.h
 	@mkdir -p bin
 	$(CC) $(CFLAGS) $< -o $@
 
-bin/lgpu_be2: be/lgpu_be2.c common/lgpu_block.h common/lgpu_bus.h common/lgpu_stream.h common/lgpu_log.h common/lgpu_m2.h
+bin/lgpu_be2: be/lgpu_be2.c common/lgpu_block.h common/lgpu_bus.h common/lgpu_stream.h common/lgpu_watch.h common/lgpu_log.h common/lgpu_m2.h
 	@mkdir -p bin
 	$(CC) $(CFLAGS) $< -o $@
 
-bin/lgpu_tex: tex/lgpu_tex.c tex/lgpu_tex_sample.c tex/lgpu_tex_sample.h tex/build_tex.py common/lgpu_bus.h common/lgpu_stream.h common/lgpu_log.h common/lgpu_m2.h common/lgpu_m3.h
+bin/lgpu_tex: tex/lgpu_tex.c tex/lgpu_tex_sample.c tex/lgpu_tex_sample.h tex/build_tex.py common/lgpu_bus.h common/lgpu_stream.h common/lgpu_watch.h common/lgpu_log.h common/lgpu_m2.h common/lgpu_m3.h
 	@mkdir -p bin
 	tex/build_tex.sh
 
@@ -124,7 +124,7 @@ bin/lgpu_tex_refd: checker/tex_refd.c checker/build_refd.py common/lgpu_m2.h
 firmware/firmware.elf: firmware/firmware.c firmware/start.S \
 		firmware/link.ld firmware/hal.h common/lgpu_block.h \
 		common/lgpu_m1.h common/lgpu_m2.h common/lgpu_m3.h \
-		common/lgpu_m4.h common/lgpu_m5.h common/lgpu_stream.h
+		common/lgpu_m4.h common/lgpu_m5.h common/lgpu_stream.h common/lgpu_watch.h
 	$(MAKE) -C firmware
 
 clean:
@@ -149,7 +149,7 @@ bin/lgpu_readback4: host/lgpu_readback4.c common/lgpu_block.h common/lgpu_m4.h
 	@mkdir -p bin
 	$(CC) $(CFLAGS) $< -o $@
 
-bin/lgpu_rt: rt/lgpu_rt.c rt/lgpu_trav.c rt/lgpu_trav.h common/lgpu_bus.h common/lgpu_stream.h common/lgpu_log.h common/lgpu_m5.h
+bin/lgpu_rt: rt/lgpu_rt.c rt/lgpu_trav.c rt/lgpu_trav.h common/lgpu_bus.h common/lgpu_stream.h common/lgpu_watch.h common/lgpu_log.h common/lgpu_m5.h
 	@mkdir -p bin
 	$(CC) $(CFLAGS) -Irt rt/lgpu_rt.c rt/lgpu_trav.c -o $@ -lm
 

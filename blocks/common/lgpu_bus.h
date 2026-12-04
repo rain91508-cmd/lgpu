@@ -40,6 +40,16 @@
  *     fabric-private backing below, never through a modeled
  *     space, so they are not bus transactions and cannot be
  *     reached by lgpu_bus_read/write.
+ *   - lgpu_bus_watch_wait() is the fabric watch unit's wait
+ *     call (fabric stage 2, docs/LGPU_Fabric_Communication_
+ *     Spec.md §2; shared definitions in lgpu_watch.h). The
+ *     watch layer below snoops every write transaction the
+ *     primitives issue — both data spaces and the register
+ *     page, per burst — against the firmware-programmed watch
+ *     table, and maintains the per-block pending bitmasks and
+ *     wake counters in the register page. A block declares its
+ *     identity once (lgpu_bus_watch_set_self) so its own
+ *     writes are masked out of its own entries.
  *
  * A transaction that names an unmapped space or crosses its end
  * is a hard fault (message + abort), the codebase's style.
@@ -68,11 +78,13 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "lgpu_block.h"
 #include "lgpu_log.h"
 #include "lgpu_stream.h"
+#include "lgpu_watch.h"
 
 /* glibc global; declared here so the header does not depend on the
  * includer having defined _GNU_SOURCE. */
@@ -139,6 +151,32 @@ extern struct lgpu_stream_view lgpu_stream_view[LGPU_TUN_MAX];
  * binding set; defined in the LGPU_BUS_GLOBALS TU below, called
  * at the head of every stream call. */
 void lgpu_stream_sync(void);
+
+/* Watch-layer state (fabric stage 2): the last-synced
+ * WATCH_COMMIT generation, whether a table generation is
+ * active, this process's resolved copy of the table, and this
+ * process's own block id (LGPU_WATCH_NO_SELF until a block
+ * declares itself with lgpu_bus_watch_set_self() — processes
+ * that never declare an identity are masked against nothing
+ * and cannot wait). Defined once per binary, like the bus
+ * bases. */
+#define LGPU_WATCH_NO_SELF 0xFFFFFFFFu
+#ifdef LGPU_BUS_GLOBALS
+uint32_t lgpu_watch_gen;
+uint32_t lgpu_watch_active;
+uint32_t lgpu_watch_self = LGPU_WATCH_NO_SELF;
+struct lgpu_watch_entry lgpu_watch_view[LGPU_WATCH_TABLE_SIZE];
+#else
+extern uint32_t lgpu_watch_gen;
+extern uint32_t lgpu_watch_active;
+extern uint32_t lgpu_watch_self;
+extern struct lgpu_watch_entry lgpu_watch_view[LGPU_WATCH_TABLE_SIZE];
+#endif
+
+/* Re-resolve this process's watch-table view against the
+ * committed generation; defined in the LGPU_BUS_GLOBALS TU
+ * below, called at the head of the snoop and of every wait. */
+void lgpu_watch_sync(void);
 
 #if defined(LGPU_BUS_GLOBALS) && !defined(LGPU_NO_LOG)
 /* The LGPU_DEBUG parse (lgpu_log.h): comma-separated module
@@ -280,6 +318,71 @@ static inline void lgpu_bus_burst(int space, uint64_t off, uint8_t *buf,
   }
 }
 
+/* ------------------------------------------------ watch snoop
+ * The fabric watch unit's evaluation (fabric stage 2, spec
+ * §2.4), run on every write burst the primitives issue: the
+ * burst's (space, range) is compared against the active watch
+ * table; a write overlapping an enabled entry trips it — the
+ * owner's pending bit is set and its wake counter bumped in
+ * the register page (LGPU_REG_WATCH_STAT). The entry owner's
+ * own writes never trip its entry (self-masking — the caller
+ * identity is lgpu_watch_self). Evaluation is per burst, so a
+ * long transfer trips on its first overlapping burst, exactly
+ * as spec §2.4 requires of per-transaction evaluation.
+ *
+ * The notify registers are manipulated with raw bursts, not
+ * bus transactions: they are fabric-internal state, and routing
+ * them through the primitives would recurse into the snoop.
+ * (The pending bitmask has several writers — any process whose
+ * write trips, plus the owner clearing returned bits; the
+ * read-modify-write windows are the model's usual shared-
+ * memory races, and correctness never depends on a trip: the
+ * backstop in lgpu_bus_watch_wait() is the guarantee, §2.6.)
+ */
+static inline uint32_t lgpu_watch_stat_rd(uint32_t blk, uint32_t word) {
+  uint32_t v = 0;
+  lgpu_bus_burst(LGPU_BUS_REG,
+                 LGPU_REG_WATCH_STAT + 8 * blk + 4 * word,
+                 (uint8_t *)&v, 4, 0);
+  return v;
+}
+
+static inline void lgpu_watch_stat_wr(uint32_t blk, uint32_t word,
+                                      uint32_t v) {
+  lgpu_bus_burst(LGPU_BUS_REG,
+                 LGPU_REG_WATCH_STAT + 8 * blk + 4 * word,
+                 (uint8_t *)&v, 4, 1);
+}
+
+static inline void lgpu_watch_snoop(int space, uint64_t off,
+                                    uint64_t len) {
+  if (!len) return;
+  /* A process that cannot see the register page or the GPU
+   * space cannot sync the table or deliver a trip; it does not
+   * participate in the watch fabric. */
+  if (!lgpu_bus_base[LGPU_BUS_REG] || !lgpu_bus_base[LGPU_BUS_GPU])
+    return;
+  lgpu_watch_sync();
+  if (!lgpu_watch_active) return;
+  for (uint32_t i = 0; i < LGPU_WATCH_TABLE_SIZE; i++) {
+    const struct lgpu_watch_entry *e = &lgpu_watch_view[i];
+    if (!e->enable || !e->size) continue;
+    if (e->space != (uint32_t)space) continue;
+    if (e->owner == lgpu_watch_self) continue;  // §2.4 self-mask
+    if (e->owner >= LGPU_BLK_COUNT || e->slot >= 32) continue;
+    if (off >= e->base + e->size || e->base >= off + len) continue;
+    uint32_t pend = lgpu_watch_stat_rd(e->owner, 0);
+    lgpu_watch_stat_wr(e->owner, 0, pend | (1u << e->slot));
+    uint32_t wake = lgpu_watch_stat_rd(e->owner, 1);
+    lgpu_watch_stat_wr(e->owner, 1, wake + 1);
+    LGPU_LOG(BUS, "lgpu_bus: %s watch trip owner=%u slot=%u %s "
+             "off=0x%llx len=%llu\n",
+             program_invocation_short_name, e->owner, e->slot,
+             lgpu_bus_space_name(space),
+             (unsigned long long)off, (unsigned long long)len);
+  }
+}
+
 /* The transaction primitives. Any length executes as a sequence
  * of bursts of at most LGPU_BUS_MAX_BURST bytes; each burst is
  * traced under the BUS flag. */
@@ -323,6 +426,7 @@ static inline void lgpu_bus_write(int space, uint64_t off,
              lgpu_bus_space_name(space), (unsigned long long)off,
              (unsigned long long)n);
     lgpu_bus_burst(space, off, p, n, 1);
+    lgpu_watch_snoop(space, off, n);
     p += n;
     off += n;
     rem -= n;
@@ -351,6 +455,7 @@ static inline void lgpu_bus_wr(int space, uint64_t off, uint64_t v,
            program_invocation_short_name, lgpu_bus_space_name(space),
            (unsigned long long)off, size, (unsigned long long)v);
   lgpu_bus_burst(space, off, (uint8_t *)&v, size, 1);
+  lgpu_watch_snoop(space, off, size);
 }
 
 static inline uint8_t  lgpu_bus_rd8 (int space, uint64_t off) {
@@ -400,6 +505,7 @@ static inline void lgpu_bus_copy(int dst_space, uint64_t dst_off,
              (unsigned long long)(src_off + done),
              (unsigned long long)n);
     lgpu_bus_burst(dst_space, dst_off + done, stage, n, 1);
+    lgpu_watch_snoop(dst_space, dst_off + done, n);
     LGPU_LOG(BUS, "lgpu_bus: %s wr %s off=0x%llx len=%llu\n",
              program_invocation_short_name,
              lgpu_bus_space_name(dst_space),
@@ -586,6 +692,52 @@ void lgpu_stream_sync(void) {
 }
 #endif /* LGPU_BUS_GLOBALS */
 
+#ifdef LGPU_BUS_GLOBALS
+/* ------------------------------------------------ watch layer
+ * Fabric watch unit (docs/LGPU_Fabric_Communication_Spec.md
+ * §2; shared definitions in lgpu_watch.h).
+ *
+ * The watch table in GPU space (LGPU_GPU_OFF_WATCHTAB) is the
+ * configuration authority; LGPU_REG_WATCH_COMMIT is its
+ * doorbell, rung by the firmware with a fresh generation after
+ * each (re)programming (spec §2.3's protocol: entries written
+ * disabled, enabled as a complete set, then committed). A
+ * process re-resolves its view whenever the commit value
+ * changes (lgpu_watch_sync, at the head of the snoop and of
+ * every wait): commit == 0 means no set is active — the window
+ * before the firmware's boot commit, during which the snoop is
+ * inert and waits are pure backstop.
+ *
+ * Unlike the stream layer there is no fabric-private state to
+ * reset at activation: the notify state (pending bitmasks,
+ * wake counters) lives in the register page and is NOT reset
+ * on a generation change — pending bits are in the owner's
+ * slot numbering and a reallocation preserves them; a stale
+ * bit costs one spurious immediate return, and correctness
+ * never depends on a trip (§2.6). So activation needs no
+ * flock-claimed initializer: each process just re-reads the
+ * table.
+ */
+void lgpu_watch_sync(void) {
+  if (!lgpu_bus_base[LGPU_BUS_REG] || !lgpu_bus_base[LGPU_BUS_GPU]) {
+    lgpu_watch_active = 0;
+    return;
+  }
+  uint32_t commit = lgpu_bus_rd32(LGPU_BUS_REG, LGPU_REG_WATCH_COMMIT);
+  if (commit == lgpu_watch_gen) return;
+  if (commit == 0) {
+    lgpu_watch_active = 0;
+    lgpu_watch_gen = 0;
+    return;
+  }
+  lgpu_bus_read(LGPU_BUS_GPU, LGPU_GPU_OFF_WATCHTAB, lgpu_watch_view,
+                sizeof(lgpu_watch_view));
+  __sync_synchronize();
+  lgpu_watch_active = 1;
+  lgpu_watch_gen = commit;
+}
+#endif /* LGPU_BUS_GLOBALS */
+
 /* ------------------------------------------------ stream tunnels
  * The push/pop API over the fabric stream layer. A push blocks
  * while the tunnel's FIFO is full, a pop blocks while it is
@@ -708,6 +860,83 @@ static inline uint32_t lgpu_bus_stream_pop_any(const uint32_t *tunnels,
   while (!lgpu_bus_stream_try_pop_any(tunnels, n, rec_out, &which))
     usleep(LGPU_STREAM_POLL_US);
   return which;
+}
+
+/* ------------------------------------------------ watch unit
+ * The watch wait (spec §2.5). A block declares its identity
+ * once, after lgpu_bus_init():
+ *
+ *   lgpu_bus_watch_set_self(LGPU_BLK_GEOM);
+ *
+ * so the snoop masks its own writes out of its own entries
+ * and the wait knows whose notify registers are its own.
+ *
+ * lgpu_bus_watch_wait(interest_mask) — interest_mask in the
+ * caller's local slot numbering — returns the bitmask of
+ * interested entries that have tripped, clearing exactly
+ * those pending bits (implicit clear); events already pending
+ * return immediately. Otherwise the call suspends on the
+ * block's wake counter: the counter is snapshotted before the
+ * first sleep, and any trip — the counter changing — ends the
+ * suspension and re-reads the pending mask, so a trip landing
+ * between the check and the sleep cannot be slept through
+ * (the process model implements the suspension as a bounded
+ * sleep-retry keyed on the counter value; the contract is the
+ * return semantics). Trips outside the interest mask set
+ * their pending bits but do not end the wait early in effect:
+ * the re-check finds no interested bit and the wait resumes
+ * until the backstop. A return of 0 is backstop expiry
+ * (LGPU_WATCH_BACKSTOP_US): no event — the caller re-checks
+ * its state through the bus and waits again. An interest mask
+ * of 0 is the pure backstop form, for waits whose producer is
+ * outside the snoop domain (DMA's job ring, §2.7).
+ */
+#define LGPU_WATCH_POLL_US 50
+
+static inline void lgpu_bus_watch_set_self(uint32_t blk) {
+  lgpu_watch_self = blk;
+}
+
+static inline uint64_t lgpu_watch_now_us(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000ull +
+         (uint64_t)ts.tv_nsec / 1000ull;
+}
+
+static inline uint32_t lgpu_bus_watch_wait(uint32_t interest_mask) {
+  lgpu_watch_sync();
+  if (lgpu_watch_self == LGPU_WATCH_NO_SELF ||
+      !lgpu_bus_base[LGPU_BUS_REG]) {
+    /* No identity (or no register page): nothing can be
+     * delivered to this process — the pure backstop form. */
+    usleep(LGPU_WATCH_BACKSTOP_US);
+    return 0;
+  }
+  const uint32_t self = lgpu_watch_self;
+  const uint64_t t0 = lgpu_watch_now_us();
+  uint32_t wake0 = lgpu_watch_stat_rd(self, 1);
+  for (;;) {
+    uint32_t hits = lgpu_watch_stat_rd(self, 0) & interest_mask;
+    if (hits) {
+      /* Implicit clear of exactly the returned bits (§2.5),
+       * re-read first so a bit tripped in the meantime and
+       * not being returned survives. */
+      uint32_t cur = lgpu_watch_stat_rd(self, 0);
+      lgpu_watch_stat_wr(self, 0, cur & ~hits);
+      return hits;
+    }
+    if (lgpu_watch_now_us() - t0 >= LGPU_WATCH_BACKSTOP_US)
+      return 0;
+    uint32_t wake = lgpu_watch_stat_rd(self, 1);
+    if (wake != wake0) {
+      /* A trip landed (interested or not): re-check the
+       * pending mask at the head of the loop. */
+      wake0 = wake;
+      continue;
+    }
+    usleep(LGPU_WATCH_POLL_US);
+  }
 }
 
 #endif /* LGPU_BUS_H */

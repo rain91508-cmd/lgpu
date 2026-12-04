@@ -237,6 +237,7 @@ int main(int argc, char **argv) {
   }
   lgpu_bus_init(LGPU_BUS_MAP_GPU | LGPU_BUS_MAP_REG,
                   NULL, argv[1], argv[2]);
+  lgpu_bus_watch_set_self(LGPU_BLK_BE);
   stats_off = LGPU_GPU_OFF_STATS + 128 * LGPU_BLK_BE;
   const uint64_t ring_off = LGPU_GPU_OFF_Q2_BE;
   const uint64_t slots_base = ring_off + sizeof(struct lgpu_ring_hdr);
@@ -248,7 +249,11 @@ int main(int argc, char **argv) {
     // requests (CLEAR2/FLUSH) on the Q2_BE residue ring below,
     // and SH fragments on the FRAG2 stream tunnel. The residue
     // ring is checked first each pass; whichever path produced a
-    // record, it is fully processed before the next look. FLUSH
+    // record, it is fully processed before the next look. When
+    // both are empty the loop sleeps in the fabric watch on the
+    // residue head (stage 2): a firmware post trips it through
+    // the Spike hook, and the backstop bounds how long a FRAG2
+    // arrival can go unnoticed. FLUSH
     // ordering is safe under this discipline: EXEC posts FLUSH
     // only after the FRAG2 tunnel's occupancy reaches zero
     // (firmware.c, exec2_drain_d2), and a popped fragment is
@@ -260,7 +265,7 @@ int main(int argc, char **argv) {
     if (tail == head) {
       struct lgpu_be2_req fr;
       if (!lgpu_bus_stream_try_pop(LGPU_TUN_FRAG2, &fr)) {
-        usleep(100);
+        lgpu_bus_watch_wait(LGPU_WATCH_MASK(LGPU_WATCH_BE_Q2BE));
         continue;
       }
       if (fr.type != LGPU_BE2_FRAG) {
