@@ -213,6 +213,16 @@ jobs:
           name: caselists
           path: caselists
 
+      - name: Restore execute permissions lost in artifact transfer
+        run: |
+          # upload-artifact/download-artifact does not preserve the
+          # execute bit: deqp-vk arrives mode 644 and run_arm.py dies
+          # with PermissionError before a single case runs (run 8:
+          # all 20 shards, 0 results). Restore it here; the ICD .so
+          # gets the same treatment defensively.
+          chmod +x "/VK-GL-CTS-build/external/vulkancts/modules/vulkan/deqp-vk"
+          find "/mesa-prefix" -name "*.so*" -exec chmod +x {} +
+
       - name: Prepare ICD json for the extracted prefix
         run: |
           sudo apt-get update
