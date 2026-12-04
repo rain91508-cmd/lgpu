@@ -110,11 +110,11 @@ bin/lgpu_be2: be/lgpu_be2.c common/lgpu_block.h common/lgpu_bus.h common/lgpu_lo
 	@mkdir -p bin
 	$(CC) $(CFLAGS) $< -o $@
 
-bin/lgpu_tex: tex/lgpu_tex.c tex/lp_lgpu_tex.c tex/build_tex.py common/lgpu_bus.h common/lgpu_log.h common/lgpu_m2.h common/lgpu_m3.h
+bin/lgpu_tex: tex/lgpu_tex.c tex/lgpu_tex_sample.c tex/lgpu_tex_sample.h tex/build_tex.py common/lgpu_bus.h common/lgpu_log.h common/lgpu_m2.h common/lgpu_m3.h
 	@mkdir -p bin
 	tex/build_tex.sh
 
-bin/lgpu_tex_refd: checker/tex_refd.c tex/lp_lgpu_tex.c checker/build_refd.py common/lgpu_m2.h
+bin/lgpu_tex_refd: checker/tex_refd.c checker/build_refd.py common/lgpu_m2.h
 	@mkdir -p bin
 	checker/build_refd.sh
 

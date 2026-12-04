@@ -106,23 +106,25 @@ jobs may name the HOST and GPU spaces only, never REG.
 
 ### The window exception: `lgpu_bus_window`
 
-Two compiled-code paths cannot transact per access and are the
-**only** permitted uses of a checked raw pointer, granted once at
+One compiled-code path cannot transact per access and is the
+**only** permitted use of a checked raw pointer, granted once at
 setup time by `lgpu_bus_window(space, off, len)` (bounds-checked;
 a failed check is a hard fault):
 
-1. **TEX shell → JIT sampler.** The gallivm-compiled sampler
-   dereferences texel memory through base pointers the TEX shell
-   programs into its pipe texture state at request setup.
-2. **SH shell → interpreter fetch.** The shell resolves the
+1. **SH shell → interpreter fetch.** The shell resolves the
    shader program pointer once at launch; the interpreter's
    instruction fetch reads through it. Fetch is compiled-code
    execution, not a guest memory access.
 
 No other call site may use `lgpu_bus_window`; the header comment
-says so, and the v2 landing's grep proof lists exactly these two
-classes (one TEX site, four SH sites — VS, FS, and the two
-compute launch paths).
+says so, and the grep proof lists exactly this one class (four
+SH sites — VS, FS, and the two compute launch paths).
+
+The second v2 exception — the TEX shell's grant for the JIT
+sampler's texture bases — closed on 2026-12-04: the block's
+sampler is now a calculating sampler (plain C over the
+descriptor pair), and every texel fetch is an `lgpu_bus_read`
+transaction. See the audit's 2026-12-04 revision (F3).
 
 ## Logging: module debug flags
 
@@ -237,7 +239,7 @@ space. Address classes, in order:
    reinterpreted as a host pointer) is gone; an address in none
    of these classes faults in the bus.
 
-Instruction fetch is the window exception (ii) above: the shell
+Instruction fetch is the window exception above: the shell
 grants the program pointer via `lgpu_bus_window` at launch.
 
 The block copy of the interpreter therefore diverges from the
@@ -261,10 +263,15 @@ reads on the GPU space and its interface takes no base pointer.
   hardware blocks' memory system, not the host's.
 - **Checker tooling** (`blocks/checker/`, incl. `tex_refd` and
   `m1_harness.c`) — testbench, not blocks; not converted.
-- **The gallivm sampling service** (`blocks/tex/lp_lgpu_tex.c`,
-  the fork-mirrored file) — not converted. Its JIT-compiled
-  sampler dereferences texel memory through base pointers the
-  TEX shell programs into it via window exception (i). Compiled
-  code is the Spike class, not a block process.
+- **The TEX sampling service** — converted 2026-12-04, by
+  replacement: the block's sampler is now LGPU-owned
+  calculating code (`blocks/tex/lgpu_tex_sample.c`) that reads
+  texels through the bus; no window grant remains in the block.
+  The fork's gallivm JIT service (`lp_lgpu_tex.c`) is untouched
+  in the fork, where it serves the sim phase and the TEX
+  checker's reference driver. The block's service file is a
+  deliberate divergence from the fork mirror (recorded in the
+  audit's 2026-12-04 revision), in the same class as the
+  interpreter and traveller divergences above.
 - **Process-private heap memory** (malloc'd buffers inside the
   blocks) is not modeled space and stays native.

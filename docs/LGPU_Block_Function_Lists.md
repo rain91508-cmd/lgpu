@@ -381,15 +381,22 @@ block shell. One block serves all three stage roles.
 2. Bounds-check every handle (D-ISA-13): aligned to its
    descriptor size and fully inside the table's byte size;
    violations return FAULT and SH faults the warp (M2).
-3. Sample: gallivm's `lp_build_sample_soa_code` re-homed
-   verbatim behind the block interface — filtering arithmetic
-   is gallivm's by construction; derivatives/rho are computed
-   sampler-side from the request's full-quad coordinates
-   (M2). *Note (F-TEX): gallivm's sampler is a fixed-point s8
-   design, not float filtering; the checker's reference is the
-   in-process gallivm service, 40/40 bit-exact.*
-4. Synthesize static texture/sampler state from the LGPU
-   descriptors with gallium's own constructors (M2).
+3. Sample: the calculating sampler (`lgpu_tex_sample.c`,
+   LGPU-owned plain C) computes from the descriptor pair as
+   data — a bit-exact transcription of gallivm's
+   `lp_build_sample_soa_code` arithmetic for the covered set
+   (fixed-point s8 AoS path, plus the float SoA path for
+   min != mag with per-element LOD); derivatives/rho are
+   computed sampler-side from the request's full-quad
+   coordinates. Anything outside the covered set faults
+   (post-M6; the JIT service it replaced remains in the Mesa
+   fork for the sim phase and as the checker's reference).
+   *Note (F-TEX): gallivm's sampler is a fixed-point s8
+   design, not float filtering; the checker's reference is
+   the fork's gallivm service, 40/40 bit-exact.*
+4. Decode the LGPU descriptors into the sampler's per-level
+   table + sampler-state data (post-M6; gallium-constructor
+   state synthesis at M2).
 5. Answer `tex.size` from the descriptors directly (M2).
 6. `tex.load` / `tex.store`: direct level-0 descriptor access
    under the same handle rules; store data rides the pinned

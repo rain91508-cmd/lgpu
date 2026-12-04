@@ -12,6 +12,7 @@ if os.path.isdir("/Local/chenpeng/s5/libfix"):
                                   os.environ.get("LIBRARY_PATH", ""))
 
 MESABUILD = os.environ.get("MESABUILD", "/Local/chenpeng/mesa-lgpu-build/build")
+MESASRC = os.environ.get("MESASRC", "/Local/chenpeng/mesa-lgpu")
 BLOCKS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(BLOCKS, "build")
 os.makedirs(OUT, exist_ok=True)
@@ -45,10 +46,16 @@ while i < len(toks):
     flags.append(t)
     i += 1
 
-for src, obj in (("tex/lp_lgpu_tex.c", "refd_service.o"),
-                 ("checker/tex_refd.c", "refd_main.o")):
-    run([cc] + flags + ["-ffp-contract=off", "-c",
-                        os.path.join(BLOCKS, src),
+# The reference service is the fork's own (untouched) JIT sampler:
+# since the calculating-sampler landing the block no longer carries
+# a copy, so the checker compiles the fork's file directly and the
+# reference stays an independent gallivm oracle for the block.
+for src, obj in ((os.path.join(MESASRC,
+                               "src/gallium/drivers/llvmpipe/lp_lgpu_tex.c"),
+                  "refd_service.o"),
+                 (os.path.join(BLOCKS, "checker/tex_refd.c"),
+                  "refd_main.o")):
+    run([cc] + flags + ["-ffp-contract=off", "-c", src,
                         "-o", os.path.join(OUT, obj)])
 
 toks = shlex.split(ninja_commands(

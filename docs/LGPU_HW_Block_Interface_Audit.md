@@ -54,6 +54,33 @@ New totals: MEM-API 97 / STREAM 2 / EMBED 42 / CONFIG 37 /
 SCAFFOLD 15 = 193. Findings numbering is unchanged; F2, F3,
 F4, and F11 texts are updated to the v2 forms.
 
+Revision 2026-12-04 (calculating sampler): this revision
+accompanies the code change that replaces the TEX block's
+gallivm JIT sampling service with a calculating sampler
+(`tex/lgpu_tex_sample.{c,h}`, LGPU-owned plain C). Hardware
+cannot JIT (the user's ruling): the sampler now *computes*
+from the (texture state, sampler state) pair as data,
+transcribing the arithmetic of `lp_build_sample_soa_code`
+for the covered set (R8G8B8A8_UNORM, 2D, REPEAT /
+CLAMP_TO_EDGE, NEAREST/LINEAR filters, SAMPLE / SAMPLE_LOD /
+SAMPLE_BIAS) and faulting anything outside it. With the JIT
+go: all 37 CONFIG calls (TEX was all of CONFIG), the sampler
+cache and its `LP_LGPU_TEX_CACHE_SIZE` bound, the service's
+`pthread_mutex_lock` / `pthread_mutex_unlock` / `free`
+SCAFFOLD, the shell's `lgpu_bus_window` grant (texel reads
+are now `lgpu_bus_read` transactions), and the `lp_build_init`
+ordering dependency. F3 and F10 are RESOLVED; recommendation
+3 is landed by this change. The seam is re-pinned on LGPU
+types (the pinned descriptor structs plus a per-level table),
+per that recommendation. This is a deliberate divergence
+from the Mesa fork for this one file: the fork keeps its JIT
+service for the sim phase, and `checker/tex_refd.c` now
+compiles the fork's copy directly, so the checker remains a
+live gallivm oracle for the block (its 40 directed cases pass
+bit-exact, and the full M5 gate suite passes). New totals:
+MEM-API 96 / STREAM 2 / EMBED 45 / CONFIG 0 / SCAFFOLD 12
+= 155. TEX's SCAFFOLD residue is the shell's `usleep` only.
+
 Governing framing (the user's): a HW block's interface must be
 clearly defined — as call arguments, return data structures, or
 external function calls. An external function call is **embedded**
@@ -75,13 +102,13 @@ callback surfaces, and the classified call inventory.
 In scope (HW blocks only, `blocks/`): GEOM (`geom/lgpu_geom.c`,
 `geom/lgpu_geom2.c`), RAST (`rast/lgpu_rast.c`, `rast/lgpu_rast2.c`),
 BE (`be/lgpu_be.c`, `be/lgpu_be2.c`), TEX (`tex/lgpu_tex.c` shell +
-`tex/lp_lgpu_tex.{c,h}` sampling service), RT (`rt/lgpu_rt.c` +
+`tex/lgpu_tex_sample.{c,h}` calculating sampler), RT (`rt/lgpu_rt.c` +
 `rt/lgpu_trav.{c,h}`), SH (`sh/lgpu_sh.c` + `sh/lp_lgpu_interp.{c,h}`),
 DMA (`dma/lgpu_dma.c`), and `blocks/common/*.h` as the format/API
 source. Excluded: `blocks/host/`, `blocks/submission/`,
 `blocks/firmware/`, `blocks/checker/`, `blocks/harness/` (the TEX
-service's second consumer, `checker/tex_refd.c`, is noted where
-relevant; the service is audited once, under TEX).
+sampler's reference consumer, `checker/tex_refd.c`, is noted
+where relevant; the sampler is audited once, under TEX).
 
 ## Method
 
@@ -90,7 +117,7 @@ unit — the block objects compiled to a scratch directory with the
 `blocks/Makefile` flags (`gcc -O2 -Wall -Wextra -Icommon
 -ffp-contract=off`, `-Ish` / `-Irt` where the Makefile uses them),
 plus the retained TEX objects in `blocks/build/`
-(`lgpu_tex_main.o`, `lgpu_tex_service.o`). Cross-checked against a
+(`lgpu_tex_main.o`, `lgpu_tex_sample.o`). Cross-checked against a
 source scan of every in-scope file, so function-pointer calls,
 macro/builtin calls, and compiler-inlined calls (which leave no
 symbol) are not missed. Every call listed below traces to a symbol
@@ -179,7 +206,7 @@ Entry points, and which blocks call them:
 | `lgpu_bus_reg_rd` / `lgpu_bus_reg_wr` | `(uint32_t off) -> uint32_t` / `(uint32_t off, uint32_t v)` | reg_rd: DMA, GEOM v1, GEOM v2; reg_wr: all |
 | `lgpu_bus_fence` | `()` — full-barrier transaction (F11) | all blocks |
 | `lgpu_bus_range_ok` | `(int space, uint64_t off, uint64_t len) -> bool` — bounds query, touches no memory | DMA only |
-| `lgpu_bus_window` | `(int space, uint64_t off, uint64_t len) -> uint8_t *` — checked setup-time grant, exception-only (F2, F3) | TEX shell, SH shell |
+| `lgpu_bus_window` | `(int space, uint64_t off, uint64_t len) -> uint8_t *` — checked setup-time grant, exception-only (F2; the TEX use closed with F3) | SH shell |
 
 Spaces are `LGPU_BUS_HOST` / `LGPU_BUS_GPU` / `LGPU_BUS_REG`
 (`lgpu_bus.h`); `lgpu_bus_init` maps exactly the spaces in its
@@ -392,14 +419,18 @@ completed, `0xDEAD` = hard fault).
 | `rintf` | EMBED (1) | UNORM pack rounding in `pack_unorm` — gallivm's nearest-even conversion; compiler-inlined in both, source-traced |
 | `usleep` | SCAFFOLD (1) | block-called only: poll delays; ring ordering is `lgpu_bus_fence` (MEM-API, F11; fence sites: 3 in v1, 1 in v2); stderr logging goes through `LGPU_LOG` and is not counted |
 
-## 6. TEX — Texture Samplers (`tex/lgpu_tex.c` shell + `tex/lp_lgpu_tex.{c,h}` service)
+## 6. TEX — Texture Samplers (`tex/lgpu_tex.c` shell + `tex/lgpu_tex_sample.{c,h}` sampler)
 
 Two TUs: the block shell (`lgpu_tex.c`, built by
-`tex/build_tex.sh` with Mesa-tree flags) and the sampling service
-(`lp_lgpu_tex.c`, re-homed verbatim from the Mesa fork at M2).
-The service is also consumed, unchanged, by
-`checker/tex_refd.c` (out of scope; second consumer of the same
-interface).
+`tex/build_tex.sh` as plain C) and the calculating sampler
+(`lgpu_tex_sample.c`, LGPU-owned). The sampler is a
+transcription of the arithmetic of gallivm's
+`lp_build_sample_soa_code` for the covered set (see the
+2026-12-04 revision note); the fork's JIT service survives
+only in the fork (sim phase) and as the checker's reference
+(`checker/build_refd.py` compiles the fork's
+`lp_lgpu_tex.c` directly — the reference is again an
+independent implementation, not the block's own code).
 
 ### Process interface (shell)
 
@@ -416,9 +447,9 @@ interface).
 - Reads: the image/sampler descriptor tables named per request
   (`lgpu_img_desc` 32 B, `lgpu_samp_desc` 16 B; handles are
   entry-aligned byte offsets, validated D-ISA-13-style before
-  use) and texel data. Writes: texel data for `tex.store`
-  (through `lgpu_bus_write`, §Method) — but see F3 for the sampled
-  path.
+  use) and texel data — all through `lgpu_bus_read`. Writes:
+  texel data for `tex.store` (through `lgpu_bus_write`).
+  There is no window grant in this block anymore.
 - Registers: own doorbell (`BLOCK_DB + 8*LGPU_BLK_TEX` =
   response-ring head + 1, on each post), own status (1 = ready;
   then the last posted `request_id`).
@@ -427,74 +458,66 @@ interface).
   responses posted, c[8+funct3] per-op counts (documented across
   `lgpu_m2.h`/`lgpu_m3.h` — F7).
 
-### Cross-TU interface: shell ↔ sampling service (`lp_lgpu_tex.h`)
+### Cross-TU interface: shell ↔ sampler (`lgpu_tex_sample.h`)
 
 ```c
-typedef void (*lp_lgpu_sample_fn)(const struct lp_jit_resources *res,
-                                  const float *coords,   // SoA [4][8]
-                                  const float *lod,      // [8], may be NULL
-                                  float *out);           // SoA [4][8]
+struct lgpu_tex_level { uint64_t base_off; uint32_t row_stride, img_stride; };
+struct lgpu_tex_image {
+  uint8_t format, target, tiling;
+  uint32_t width, height, depth;   // level 0
+  uint32_t levels;                 // 1..16
+  struct lgpu_tex_level level[16];
+};
 
-lp_lgpu_sample_fn lp_lgpu_tex_get_fn(
-    const struct lp_static_texture_state *tex_state,
-    const struct lp_static_sampler_state *samp_state,
-    unsigned sample_key, unsigned tex_unit, unsigned samp_unit);
-    // process-lifetime fixed-size cache (LP_LGPU_TEX_CACHE_SIZE,
-    // default 64); NULL on build failure or full table
-
-unsigned lp_lgpu_tex_vector_length(void);   // == 8 on the reference host
+int lgpu_tex_sample(const struct lgpu_tex_image *img,
+                    const struct lgpu_samp_desc *samp,  // pinned, lgpu_m2.h
+                    unsigned funct3, unsigned aux,
+                    const float *coords,   // SoA [4][8]
+                    const float *lod,      // [8]
+                    float *out);           // SoA [4][8]
+    // 0 on success; -1 = outside the covered set (shell faults)
 ```
 
-What crosses: **gallium types, not LGPU types.** The shell
-synthesizes `lp_static_texture_state` / `lp_static_sampler_state`
-from the pinned LGPU descriptors by fabricating `pipe_resource` /
-`pipe_sampler_view` / `pipe_sampler_state` values and feeding
-them to gallium's own constructors (below); per group of lanes it
-builds a local `lp_jit_resources` whose `textures[0]` is an
-`lp_jit_texture` it fills field-by-field (base pointer, width,
-height, depth, first/last level, per-level `row_stride[]`,
-`img_stride[]`, `mip_offsets[]`) and whose `samplers[0]` is an
-`lp_jit_sampler`. The returned function is then invoked per
-8-lane block: `fn(&local_res, coords, lod, out)` — a
-function-pointer call into JIT-compiled code. The `sample_key`
-encoding is gallium's `LP_SAMPLER_*` bit packing, composed in the
-shell from the request's funct3/aux.
-
-Data-dependency (not a call): the service reads the global
-`lp_native_vector_width`, which is valid only after the shell's
-`lp_build_init()` call — an implicit ordering dependency between
-the TUs, enforced only by the shell's
-`lp_lgpu_tex_vector_length() != 8` fault check (F10).
+What crosses: **LGPU types only** (recommendation 3, landed).
+The shell decodes the pinned descriptors into a per-(image,
+sampler) cached entry and hands the sampler the level-0
+dimensions, the per-level (base offset, row stride, image
+stride) table, and the sampler descriptor bytes as
+`lgpu_samp_desc`. The sampler derives the static sampler
+state (filter/wrap/LOD-clamp configuration) from those bytes
+itself, reads texels with `lgpu_bus_read` at the descriptor
+offsets, and returns a status. No gallium types, no function
+pointers, no compiled code, no setup-ordering precondition
+(F10 closed). The covered set is pinned in
+`lgpu_tex_sample.h`; GATHER and FETCH return -1 (faulted) —
+they were never exercised by any gate, and the JIT's gather /
+fetch machinery is deliberately not transcribed.
 
 ### External calls — shell TU (`lgpu_tex_main.o`)
 
 | Call | Class | Note |
 |---|---|---|
-| `lgpu_bus_init`, `lgpu_bus_fence`, `lgpu_bus_rd32`, `lgpu_bus_rd64`, `lgpu_bus_read`, `lgpu_bus_reg_wr`, `lgpu_bus_window`, `lgpu_bus_wr32`, `lgpu_bus_wr64`, `lgpu_bus_write` | MEM-API (10) | `lgpu_bus_window` is the setup-time grant for the JIT sampler's texture base (F3) |
-| `lp_build_init` | CONFIG | one-time gallivm init; also sets `lp_native_vector_width` (F10). HW equivalent: none — the sampler is fixed logic |
-| `lp_sampler_static_texture_state`, `lp_sampler_static_sampler_state` | CONFIG | gallium constructors turning the fabricated pipe state into static sampler state. HW equivalent: the descriptor fields themselves, consumed by fixed logic |
-| `lp_jit_sampler_from_pipe` | CONFIG | builds the dynamic sampler state. HW equivalent: descriptor-parameterized logic |
-| `lp_lgpu_tex_get_fn`, `lp_lgpu_tex_vector_length` | CONFIG (2) | the service interface (§above): retrieval/configuration of the datapath; a miss triggers JIT compilation inside the service |
-| the returned `lp_lgpu_sample_fn` (function-pointer call) | EMBED (1) | the sampling datapath executing — gallivm `lp_build_sample_soa_code` output |
+| `lgpu_bus_init`, `lgpu_bus_fence`, `lgpu_bus_rd32`, `lgpu_bus_rd64`, `lgpu_bus_read`, `lgpu_bus_reg_wr`, `lgpu_bus_wr32`, `lgpu_bus_wr64`, `lgpu_bus_write` | MEM-API (9) | the `lgpu_bus_window` grant is gone with the JIT (F3 closed) |
+| `lgpu_tex_sample` | EMBED (1) | the sampling datapath executing — a direct call into the block's own sampler TU |
 | `floorf`, `isnan` | EMBED (2) | tex.store UNORM rounding / NaN clamp (FPU datapath) |
 | `memcpy`, `memset`, `memcmp` | EMBED (3) | descriptor marshaling; `memcmp` is the state-cache key compare |
 | `__builtin_ctz` | EMBED (1) | first-lane select in the 8-lane block packing |
-| `usleep` | SCAFFOLD (1) | block-called only: poll delay; ring ordering is `lgpu_bus_fence` (MEM-API, F11); stderr logging (the `TDBG` macro — now `LGPU_LOG(TEX, ...)` — ready/fault lines) goes through `LGPU_LOG` / `LGPU_ERR` and is not counted. The shell's former `LGPU_TEX_DEBUG` `getenv` is gone: the model's only `getenv` is the bus's `LGPU_DEBUG` parse (MEM-API plumbing) |
+| `usleep` | SCAFFOLD (1) | block-called only: poll delay; ring ordering is `lgpu_bus_fence` (MEM-API, F11); stderr logging (the `TDBG` macro — `LGPU_LOG(TEX, ...)` — ready/fault lines) goes through `LGPU_LOG` / `LGPU_ERR` and is not counted. The model's only `getenv` is the bus's `LGPU_DEBUG` parse (MEM-API plumbing) |
 
-### External calls — service TU (`lp_lgpu_tex_service.o`, identical in `refd_service.o`)
+### External calls — sampler TU (`lgpu_tex_sample.o`)
 
 | Call | Class | Note |
 |---|---|---|
-| `gallivm_create`, `gallivm_verify_function`, `gallivm_compile_module`, `gallivm_jit_function`, `gallivm_free_ir` | CONFIG (5) | the LLVM JIT pipeline that *builds* a sampler function on a cache miss. HW equivalent: none — in HW the sampler is fixed logic parameterized by the descriptor; the "build" is the descriptor decode |
-| `lp_context_create` | CONFIG | LLVM context setup (static-inline in gallium headers; source-traced — its `LLVMContextCreate` is the visible symbol) |
-| `lp_llvm_sampler_soa_create`, `lp_build_sampler_soa_dynamic_state` | CONFIG (2) | sampler codegen objects |
-| `lp_build_sample_soa_code` | CONFIG | the codegen whose *output* is the EMBED datapath above |
-| `lp_build_undef`, `lp_build_vec_type`, `lp_int_type`, `lp_jit_init_cs_types` | CONFIG (4) | IR type/value construction helpers |
-| LLVM C API (18): `LLVMAddFunction`, `LLVMAppendBasicBlockInContext`, `LLVMBuildGEP2`, `LLVMBuildLoad2`, `LLVMBuildRetVoid`, `LLVMBuildStore`, `LLVMConstInt`, `LLVMContextCreate`, `LLVMCreateBuilderInContext`, `LLVMDisposeBuilder`, `LLVMFloatTypeInContext`, `LLVMFunctionType`, `LLVMGetParam`, `LLVMInt32TypeInContext`, `LLVMInt8TypeInContext`, `LLVMPointerType`, `LLVMPositionBuilderAtEnd`, `LLVMVoidTypeInContext` | CONFIG (18) | wrapper-function IR construction |
-| `memset`, `memcmp` | EMBED (2) | combined-state zeroing; cache key compare |
-| `pthread_mutex_lock`, `pthread_mutex_unlock` | SCAFFOLD (2) | cache serialization — the block is single-threaded in service; the lock exists for the fork-shared form |
-| `free` | SCAFFOLD (1) | releases the codegen sampler object after a build (CONFIG-adjacent heap hygiene) |
+| `lgpu_bus_read` | MEM-API (1) | every texel fetch is a bus transaction on the GPU space (already in the shell's set; TEX union unchanged) |
+| `floorf`, `rintf`, `truncf` | EMBED (3) | the transcribed fixed-point coordinate conversion (`lp_build_ifloor` / `lp_build_iround` / itrunc semantics, incl. the SSE integer-indefinite result) |
+| `fmaf` | EMBED (1) | `lp_build_mad` in the SoA float filter path |
+| `isnan`, `memcpy` | EMBED (2) | conversion guards; float bit extraction for `fast_log2` / exponent extraction (both already in the shell's set) |
 
+The sampler TU has no CONFIG and no SCAFFOLD: no LLVM or
+gallivm symbols, no pthread, no heap (verified by `nm -u`).
+Its undefined symbols beyond the table are the bus header's
+own plumbing (`abort`, `__fprintf_chk`, the bus globals),
+counted as MEM-API plumbing per the legend.
 
 ## 7. RT — Ray Tracing Unit (`rt/lgpu_rt.c` shell + `rt/lgpu_trav.{c,h}` traveller)
 
@@ -725,17 +748,18 @@ Distinct external call names per block process, by class
 | RAST v2 (`lgpu_rast2`) | 9 | 0 | 1 | 0 | 1 | 11 |
 | BE v1 (`lgpu_be`) | 10 | 0 | 2 | 0 | 1 | 13 |
 | BE v2 (`lgpu_be2`) | 10 | 0 | 2 | 0 | 1 | 13 |
-| TEX (`lgpu_tex`: shell + service) | 10 | 0 | 7 | 37 | 4 | 58 |
+| TEX (`lgpu_tex`: shell + sampler) | 9 | 0 | 10 | 0 | 1 | 20 |
 | RT (`lgpu_rt`: shell + traveller) | 9 | 0 | 5 | 0 | 1 | 15 |
 | SH (`lgpu_sh`: shell + interpreter) | 10 | 2 | 14 | 0 | 3 | 29 |
-| **Total** | **97** | **2** | **42** | **37** | **15** | **193** |
+| **Total** | **96** | **2** | **45** | **0** | **12** | **155** |
 
 Reading of the table:
 
 - The memory interface is genuinely unified: every block's
   modeled-memory traffic goes through `lgpu_bus_*`, and no
   block holds a raw pointer into a modeled space outside the
-  two `lgpu_bus_window` grants (F2, F3). The per-block MEM-API
+  one remaining `lgpu_bus_window` grant (F2; TEX's closed
+  with F3). The per-block MEM-API
   sets grew under v2 (9–10 entry points, from 3–5): the single
   pointer accessor was replaced by the typed helpers at four
   widths, the bulk primitives, and the fence — one header, a
@@ -745,17 +769,17 @@ Reading of the table:
   the only calls that originate a stream are SH's two
   interpreter callbacks. No block process calls another block
   process.
-- CONFIG is entirely concentrated in TEX (37 of 37): the
-  gallivm/LLVM JIT machinery that manufactures sampler
-  functions. Everywhere else, what a block computes is already
-  in its source (EMBED).
+- CONFIG is now zero (2026-12-04): it was entirely TEX's
+  gallivm/LLVM JIT machinery (37 of 37), and it left with the
+  JIT. What every block computes is in its source (EMBED) or
+  transacted through the bus (MEM-API).
 - SCAFFOLD (15), after the 2026-12-03 attribution, LGPU_LOG,
   DMA audit-log, and bus-v2 revisions, counts only block-called
   names: one in every process (`usleep` poll delays — the
   residue of the one-process-per-block host realization, not of
   the HW design), plus a few block-specific
-  items (the TEX service's mutex pair + `free`; SH's
-  `exit` fatal path and `aligned_alloc`). Ring ordering left
+  items (SH's `exit` fatal path and `aligned_alloc`; the TEX
+  service's mutex pair + `free` left with the JIT). Ring ordering left
   SCAFFOLD with bus v2: it is the `lgpu_bus_fence` transaction
   (MEM-API; F11). `fprintf`
   logging is wrapped in `LGPU_LOG` and excluded under
@@ -767,7 +791,10 @@ Reading of the table:
 
 ### Bus bypasses (data crossing a boundary without `lgpu_bus_*`)
 
-- **F3 — JIT sampler texel reads (known, documented).** The TEX
+- **F3 — JIT sampler texel reads — RESOLVED 2026-12-04.**
+  The calculating sampler (§6) reads every texel through
+  `lgpu_bus_read`; the window grant is deleted. The original
+  finding read: the TEX
   shell programs `lp_jit_texture.base =
   lgpu_bus_window(LGPU_BUS_GPU, img0->base_va, 1)` (plus per-level
   strides/offsets) into the resources struct; the JIT-compiled
@@ -882,7 +909,10 @@ Reading of the table:
   `lgpu_m5.h` also pins, deliberately, to stay self-contained
   for the fork copy (stated in the traveller's header). Two
   definitions of one format, kept in agreement by hand.
-- **F10 — TEX service ordering dependency via a global.**
+- **F10 — TEX service ordering dependency via a global —
+  RESOLVED 2026-12-04.** The calculating sampler has no
+  gallivm state and no init call; the dependency left with
+  the JIT. The original finding read:
   `lp_lgpu_tex_vector_length()` (and every JIT build) depends
   on the gallivm global `lp_native_vector_width`, valid only
   after the shell's one `lp_build_init()` call. Nothing in
@@ -954,7 +984,11 @@ In priority order:
    count/offset, CS-desc push-extension offset, and the
    draw-state extension-record stacking rule.
 3. **Re-pin the TEX shell↔service boundary on LGPU types**
-   (F3, F10, §6): the de-facto sampler parameter set is the
+   (F3, F10, §6) — LANDED 2026-12-04 with the calculating
+   sampler (§6): the seam is the pinned descriptor set plus a
+   per-level table, the init precondition is gone, and texel
+   fetch reaches memory through the bus. The original text:
+   the de-facto sampler parameter set is the
    fields of `lp_static_texture_state` /
    `lp_static_sampler_state` / `lp_jit_texture` that the shell
    actually fills. Extract that list as the pinned "sampler

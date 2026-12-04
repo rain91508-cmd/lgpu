@@ -6,21 +6,17 @@
 // warp waits); the format is final — request ids are carried so the
 // M3 async discipline changes behavior, not formats.
 //
-// Sampling is gallivm's own code, by construction: the JIT-wrapper
-// service of the sim phase (lp_lgpu_tex.c, copied verbatim into this
-// directory) compiles lp_build_sample_soa_code wrappers keyed by the
-// static states, exactly as in S3. What the block adds is the state
-// synthesis the sim got from llvmpipe's live draw state: the static
-// texture/sampler states and the dynamic lp_jit_texture /
-// lp_jit_sampler are built HERE from the pinned LGPU descriptor
-// tables (D-ISA-13), using gallium's own constructors
-// (lp_sampler_static_texture_state / lp_sampler_static_sampler_state
-// / lp_jit_sampler_from_pipe) fed with fabricated pipe state that
-// carries exactly the descriptor's values. Descriptor base_va
-// fields are GPU-space offsets; the block reaches the descriptor
-// tables and texel data through bus transactions, and the JIT
-// sampler's base pointer is programmed through the bus's one
-// window grant for this block (bus exception (i), lgpu_bus.h).
+// Sampling is a calculation, not a compilation (hardware cannot
+// JIT): the calculating sampler in lgpu_tex_sample.c computes from
+// the (texture state, sampler state) pair as data, transcribing
+// the arithmetic of gallivm's lp_build_sample_soa_code for the
+// covered set and faulting anything outside it. What the block
+// adds is the descriptor decode the sim got from llvmpipe's live
+// draw state: the pinned LGPU descriptor tables (D-ISA-13) are
+// read here and handed to the sampler as plain data. Descriptor
+// base_va fields are GPU-space offsets; the block reaches the
+// descriptor tables and texel data through bus transactions
+// only -- no window grant.
 //
 // Handle validation is D-ISA-13's: a handle must be entry-aligned
 // and inside the table published in the request's launch state, or
@@ -56,13 +52,7 @@
 #include "../sh/lgpu_enc.h"
 #include <math.h>
 
-#include "pipe/p_state.h"
-#include "pipe/p_defines.h"
-#include "gallivm/lp_bld_sample.h"
-#include "gallivm/lp_bld_jit_types.h"
-#include "gallivm/lp_bld_init.h"
-#include "lp_jit.h"
-#include "lp_lgpu_tex.h"
+#include "lgpu_tex_sample.h"
 
 /* Bus v2: the stats counters live in GPU space and are reached
  * by typed read-modify-write transactions at their offsets. */
@@ -78,26 +68,9 @@ static void stat_set(unsigned i, uint64_t v) {
 }
 static void stat_inc(unsigned i) { stat_set(i, stat_get(i) + 1); }
 
-// ------------------------------------------------------------ synthesis
-static enum pipe_format desc_format_pipe(uint8_t f) {
-  switch (f) {
-    case 1: return PIPE_FORMAT_R8G8B8A8_UNORM;
-    case 2: return PIPE_FORMAT_R8G8B8A8_SRGB;
-    case 3: return PIPE_FORMAT_B8G8R8A8_UNORM;
-    case 4: return PIPE_FORMAT_B8G8R8A8_SRGB;
-    case 5: return PIPE_FORMAT_R8_UNORM;
-    case 6: return PIPE_FORMAT_R8G8_UNORM;
-    case 7: return PIPE_FORMAT_R16G16B16A16_FLOAT;
-    case 8: return PIPE_FORMAT_R32_FLOAT;
-    case 9: return PIPE_FORMAT_R32G32_FLOAT;
-    case 10: return PIPE_FORMAT_R32G32B32A32_FLOAT;
-    case 11: return PIPE_FORMAT_R8G8B8A8_SNORM;
-    case 12: return PIPE_FORMAT_Z32_FLOAT;
-    default: return PIPE_FORMAT_NONE;
-  }
-}
-
-// Per-(image,sampler) synthesized gallivm state, cached across
+// Descriptor format codes (lgpu_m2.h): 1..12 are defined.
+static int format_known(uint8_t f) { return f >= 1 && f <= 12; }
+// Per-(image,sampler) decoded descriptor state, cached across
 // requests (the descriptor tables are rebuilt per draw at M2's
 // scale; the cache key is the full descriptor set bytes).
 #define TEX_CACHE_MAX 64
@@ -105,10 +78,6 @@ struct tex_entry {
   uint8_t img0[32];        // level-0 image descriptor bytes
   uint32_t levels;
   uint8_t samp[16];        // sampler descriptor bytes (zero for fetch)
-  struct lp_static_texture_state tex_state;
-  struct lp_static_sampler_state samp_state;
-  struct lp_jit_texture jit_tex;
-  struct lp_jit_sampler jit_samp;
   uint64_t base_off;       // GPU offset of level-0 texel data
   uint32_t mip_offsets[16];
   uint32_t row_strides[16];
@@ -117,13 +86,7 @@ struct tex_entry {
 static struct tex_entry tex_cache[TEX_CACHE_MAX];
 static unsigned nr_tex_cache;
 
-static const float border_colors[6][4] = {
-  {0, 0, 0, 0}, {0, 0, 0, 0},              // transparent black (f/i)
-  {0, 0, 0, 1}, {0, 0, 0, 1},              // opaque black (f/i)
-  {1, 1, 1, 1}, {1, 1, 1, 1},              // opaque white (f/i)
-};
-
-// Build (or fetch) the synthesized state for one image entry.
+// Build (or fetch) the decoded state for one image entry.
 // img_handle is the validated byte offset into the image table.
 // Returns NULL on an unusable descriptor.
 static struct tex_entry *tex_synthesize(const struct lgpu_tex_req *rq,
@@ -135,8 +98,7 @@ static struct tex_entry *tex_synthesize(const struct lgpu_tex_req *rq,
                 sizeof(img0rec));
   const struct lgpu_img_desc *img0 = &img0rec;
   if (img0->levels == 0 || img0->levels > 16) return NULL;
-  const enum pipe_format pfmt = desc_format_pipe(img0->format);
-  if (pfmt == PIPE_FORMAT_NONE) return NULL;
+  if (!format_known(img0->format)) return NULL;
   // The handle names the level-0 entry; entries for the other
   // levels follow consecutively (the table construction contract).
   if (img_handle + (uint64_t)img0->levels * 32 > rq->img_table_bytes)
@@ -177,70 +139,6 @@ static struct tex_entry *tex_synthesize(const struct lgpu_tex_req *rq,
     e->img_strides[l] = d->img_stride;
   }
 
-  // Static texture state via gallium's own constructor, fed with a
-  // fabricated view carrying exactly the descriptor's values (the
-  // texquad-class view: identity component mapping, all levels).
-  struct pipe_resource res;
-  memset(&res, 0, sizeof(res));
-  res.target = (enum pipe_texture_target)img0->target;
-  res.format = pfmt;
-  res.width0 = img0->width;
-  res.height0 = img0->height;
-  res.depth0 = img0->depth;
-  res.array_size = 1;
-  res.last_level = img0->levels - 1;
-  struct pipe_sampler_view view;
-  memset(&view, 0, sizeof(view));
-  view.format = pfmt;
-  view.target = (enum pipe_texture_target)img0->target;
-  view.texture = &res;
-  view.swizzle_r = PIPE_SWIZZLE_X;
-  view.swizzle_g = PIPE_SWIZZLE_Y;
-  view.swizzle_b = PIPE_SWIZZLE_Z;
-  view.swizzle_a = PIPE_SWIZZLE_W;
-  view.u.tex.first_level = 0;
-  view.u.tex.last_level = img0->levels - 1;
-  lp_sampler_static_texture_state(&e->tex_state, &view);
-
-  // Dynamic texture state (lp_jit_texture_from_pipe's field recipe,
-  // with our GPU-space layout in place of llvmpipe's allocation).
-  memset(&e->jit_tex, 0, sizeof(e->jit_tex));
-  // Bus window exception (i): the JIT sampler dereferences this
-  // base per texel inside compiled code; it cannot transact.
-  e->jit_tex.base = lgpu_bus_window(LGPU_BUS_GPU, img0->base_va, 1);
-  e->jit_tex.width = img0->width;
-  e->jit_tex.height = (uint16_t)img0->height;
-  e->jit_tex.depth = (uint16_t)img0->depth;
-  e->jit_tex.first_level = 0;
-  e->jit_tex.last_level = (uint8_t)(img0->levels - 1);
-  for (uint32_t l = 0; l < img0->levels; l++) {
-    e->jit_tex.row_stride[l] = e->row_strides[l];
-    e->jit_tex.img_stride[l] = e->img_strides[l];
-    e->jit_tex.mip_offsets[l] = e->mip_offsets[l];
-  }
-
-  if (!is_fetch) {
-    struct pipe_sampler_state ps;
-    memset(&ps, 0, sizeof(ps));
-    ps.wrap_s = sd->wrap_s;
-    ps.wrap_t = sd->wrap_t;
-    ps.wrap_r = sd->wrap_r;
-    ps.min_img_filter = sd->min_filter;
-    ps.mag_img_filter = sd->mag_filter;
-    ps.min_mip_filter = sd->mip_filter;
-    ps.compare_mode = sd->compare_func ? PIPE_TEX_COMPARE_R_TO_TEXTURE
-                                        : PIPE_TEX_COMPARE_NONE;
-    ps.compare_func = sd->compare_func ? sd->compare_func - 1 : 0;
-    ps.max_anisotropy = sd->max_aniso;
-    ps.lod_bias = sd->lod_bias;
-    ps.min_lod = sd->min_lod_x16 / 16.0f;
-    ps.max_lod = sd->max_lod_x16 / 16.0f;
-    const float *bc = border_colors[sd->border_color_idx < 6
-                                        ? sd->border_color_idx : 0];
-    memcpy(ps.border_color.f, bc, sizeof(ps.border_color.f));
-    lp_sampler_static_sampler_state(&e->samp_state, &ps);
-    lp_jit_sampler_from_pipe(&e->jit_samp, &ps);
-  }
   nr_tex_cache++;
   return e;
 }
@@ -345,55 +243,20 @@ static int tex_exec(const struct lgpu_tex_req *rq,
   }
 
   const int is_fetch = f3 == LGPU_TEX_F3_FETCH;
-  const int has_lod = f3 == LGPU_TEX_F3_SAMPLE_LOD ||
-                      f3 == LGPU_TEX_F3_SAMPLE_BIAS || is_fetch;
-  unsigned sample_key;
-  switch (f3) {
-    case LGPU_TEX_F3_SAMPLE:
-      sample_key = (LP_SAMPLER_OP_TEXTURE << LP_SAMPLER_OP_TYPE_SHIFT) |
-                   (LP_SAMPLER_LOD_IMPLICIT << LP_SAMPLER_LOD_CONTROL_SHIFT) |
-                   (LP_SAMPLER_LOD_SCALAR << LP_SAMPLER_LOD_PROPERTY_SHIFT);
-      break;
-    case LGPU_TEX_F3_SAMPLE_LOD:
-      sample_key = (LP_SAMPLER_OP_TEXTURE << LP_SAMPLER_OP_TYPE_SHIFT) |
-                   (LP_SAMPLER_LOD_EXPLICIT << LP_SAMPLER_LOD_CONTROL_SHIFT) |
-                   (LP_SAMPLER_LOD_PER_QUAD << LP_SAMPLER_LOD_PROPERTY_SHIFT);
-      break;
-    case LGPU_TEX_F3_SAMPLE_BIAS:
-      sample_key = (LP_SAMPLER_OP_TEXTURE << LP_SAMPLER_OP_TYPE_SHIFT) |
-                   (LP_SAMPLER_LOD_BIAS << LP_SAMPLER_LOD_CONTROL_SHIFT) |
-                   (LP_SAMPLER_LOD_PER_QUAD << LP_SAMPLER_LOD_PROPERTY_SHIFT);
-      break;
-    case LGPU_TEX_F3_GATHER:
-      sample_key = (LP_SAMPLER_OP_GATHER << LP_SAMPLER_OP_TYPE_SHIFT) |
-                   (LP_SAMPLER_LOD_IMPLICIT << LP_SAMPLER_LOD_CONTROL_SHIFT) |
-                   (LP_SAMPLER_LOD_SCALAR << LP_SAMPLER_LOD_PROPERTY_SHIFT) |
-                   ((rq->aux & 3) << LP_SAMPLER_GATHER_COMP_SHIFT);
-      break;
-    case LGPU_TEX_F3_FETCH:
-      sample_key = (LP_SAMPLER_OP_FETCH << LP_SAMPLER_OP_TYPE_SHIFT) |
-                   (LP_SAMPLER_LOD_EXPLICIT << LP_SAMPLER_LOD_CONTROL_SHIFT) |
-                   (LP_SAMPLER_LOD_PER_ELEMENT << LP_SAMPLER_LOD_PROPERTY_SHIFT);
-      break;
-    default:
-      return LGPU_TEX_FAULT;
-  }
-  (void)has_lod;
-  if (lp_lgpu_tex_vector_length() != 8) {
-    TDBG("tex: vector length %u != 8\n", lp_lgpu_tex_vector_length());
+  if (f3 != LGPU_TEX_F3_SAMPLE && f3 != LGPU_TEX_F3_SAMPLE_LOD &&
+      f3 != LGPU_TEX_F3_SAMPLE_BIAS && !is_fetch &&
+      f3 != LGPU_TEX_F3_GATHER)
     return LGPU_TEX_FAULT;
-  }
 
   // Group participating lanes by (image entry, sampler entry), as
-  // the sim callback did: the JIT function is compiled per state
-  // pair and invoked with a local resources struct for the group.
+  // the sim callback did: the calculating sampler is invoked per
+  // state pair with the group's decoded descriptor data.
   struct {
     uint32_t img_entry, samp_entry, lanes;
-    lp_lgpu_sample_fn fn;
-    struct lp_jit_resources local_res;
+    struct tex_entry *e;
+    struct lgpu_tex_image img;
   } groups[32];
   unsigned nr_groups = 0;
-  static const struct lp_static_sampler_state zero_samp_state;
   for (unsigned l = 0; l < 32; l++) {
     if (!(part & (1u << l))) continue;
     const uint64_t img_h = rq->img_handle[l];
@@ -416,19 +279,26 @@ static int tex_exec(const struct lgpu_tex_req *rq,
     if (g == nr_groups) {
       struct tex_entry *e = tex_synthesize(rq, img_h, samp_h, is_fetch);
       if (!e) { TDBG("tex: synthesize failed\n"); return LGPU_TEX_FAULT; }
+      const struct lgpu_img_desc *img0 =
+          (const struct lgpu_img_desc *)e->img0;
       groups[g].img_entry = img_entry;
       groups[g].samp_entry = samp_entry;
       groups[g].lanes = 0;
-      groups[g].fn = lp_lgpu_tex_get_fn(
-          &e->tex_state, is_fetch ? &zero_samp_state : &e->samp_state,
-          sample_key, 0, 0);
-      if (!groups[g].fn) {
-        TDBG("tex: get_fn failed key=%x\n", sample_key);
-        return LGPU_TEX_FAULT;
+      groups[g].e = e;
+      memset(&groups[g].img, 0, sizeof(groups[g].img));
+      groups[g].img.format = img0->format;
+      groups[g].img.target = img0->target;
+      groups[g].img.tiling = img0->tiling;
+      groups[g].img.width = img0->width;
+      groups[g].img.height = img0->height;
+      groups[g].img.depth = img0->depth;
+      groups[g].img.levels = e->levels;
+      for (uint32_t lv = 0; lv < e->levels; lv++) {
+        groups[g].img.level[lv].base_off =
+            e->base_off + e->mip_offsets[lv];
+        groups[g].img.level[lv].row_stride = e->row_strides[lv];
+        groups[g].img.level[lv].img_stride = e->img_strides[lv];
       }
-      memset(&groups[g].local_res, 0, sizeof(groups[g].local_res));
-      groups[g].local_res.textures[0] = e->jit_tex;
-      if (!is_fetch) groups[g].local_res.samplers[0] = e->jit_samp;
       nr_groups++;
     }
     groups[g].lanes |= 1u << l;
@@ -454,7 +324,15 @@ static int tex_exec(const struct lgpu_tex_req *rq,
         for (unsigned c = 0; c < 4; c++) coords[c][i] = rq->coords[l][c];
         lod[i] = rq->lod[l];
       }
-      groups[g].fn(&groups[g].local_res, &coords[0][0], lod, &out[0][0]);
+      if (lgpu_tex_sample(&groups[g].img,
+                          is_fetch ? NULL
+                                   : (const struct lgpu_samp_desc *)
+                                         groups[g].e->samp,
+                          f3, rq->aux, &coords[0][0], lod,
+                          &out[0][0]) != 0) {
+        TDBG("tex: sample out of coverage funct3 %u\n", f3);
+        return LGPU_TEX_FAULT;
+      }
       for (unsigned i = 0; i < 8; i++) {
         if (!(block_lanes & (1u << i))) continue;
         const unsigned l = block * 8 + i;
@@ -474,11 +352,6 @@ int main(int argc, char **argv) {
   lgpu_bus_init(LGPU_BUS_MAP_GPU | LGPU_BUS_MAP_REG,
                   NULL, argv[1], argv[2]);
   stats_off = LGPU_GPU_OFF_STATS + 128 * LGPU_BLK_TEX;
-  // gallivm one-time init (the sim got this from llvmpipe's screen
-  // creation): sets lp_native_vector_width, which the sampling
-  // service's vector length depends on.
-  lp_build_init();
-  TDBG("tex: vector length %u\n", lp_lgpu_tex_vector_length());
 
   const uint64_t req_ring_off = LGPU_GPU_OFF_Q2_TEXREQ;
   const uint64_t req_slots_base = req_ring_off + sizeof(struct lgpu_ring_hdr);
