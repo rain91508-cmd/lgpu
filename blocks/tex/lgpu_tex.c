@@ -49,8 +49,8 @@
 #define LGPU_BUS_GLOBALS
 #include "../common/lgpu_bus.h"
 #include "../common/lgpu_m3.h"
+#include "../common/lgpu_sfp.h"
 #include "../sh/lgpu_enc.h"
-#include <math.h>
 
 #include "lgpu_tex_sample.h"
 
@@ -183,8 +183,11 @@ static int tex_exec(const struct lgpu_tex_req *rq,
         uint8_t px[4];
         lgpu_bus_read(LGPU_BUS_GPU, px_off, px, sizeof(px));
         for (unsigned c = 0; c < 4; c++) {
-          float v = px[c] / 255.0f;
-          memcpy(&rp->rgba[l][c], &v, 4);
+          /* unorm8 -> float is a true division by 255.0f (not a
+           * reciprocal multiply); soft-FP via lgpu_sfp.h. */
+          const uint32_t vb = lgpu_sf_div(lgpu_sf_from_ui32(px[c]),
+                                          LGPU_SF_255);
+          memcpy(&rp->rgba[l][c], &vb, 4);
         }
       } else {
         float data[4];
@@ -194,10 +197,12 @@ static int tex_exec(const struct lgpu_tex_req *rq,
         memcpy(&data[3], &rq->level[l], 4);
         uint8_t px[4];
         for (unsigned c = 0; c < 4; c++) {
-          float v = data[c];
-          if (isnan(v)) v = 0.0f;
-          v = v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v;
-          px[c] = (uint8_t)floorf(v * 255.0f + 0.5f);
+          uint32_t vb = lgpu_sfp_bits(data[c]);
+          if (lgpu_sf_isnan(vb)) vb = LGPU_SF_0;
+          if (lgpu_sf_lt(vb, LGPU_SF_0)) vb = LGPU_SF_0;
+          else if (lgpu_sf_lt(LGPU_SF_1, vb)) vb = LGPU_SF_1;
+          px[c] = (uint8_t)lgpu_sf_cvt_i32(lgpu_sf_floor(lgpu_sf_add(
+              lgpu_sf_mul(vb, LGPU_SF_255), LGPU_SF_HALF)));
         }
         lgpu_bus_write(LGPU_BUS_GPU, px_off, px, sizeof(px));
       }
@@ -351,6 +356,7 @@ int main(int argc, char **argv) {
   }
   lgpu_bus_init(LGPU_BUS_MAP_GPU | LGPU_BUS_MAP_REG,
                   NULL, argv[1], argv[2]);
+  lgpu_sfp_init();
   stats_off = LGPU_GPU_OFF_STATS + 128 * LGPU_BLK_TEX;
 
   lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_TEX) + 4, 1);

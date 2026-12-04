@@ -1,16 +1,17 @@
 /* LGPU RT traversal core. See lgpu_trav.h for the contract and the
  * provenance (a scalar-C transcription of Mesa's lvp ray-query
  * traversal builder). All floating-point expressions follow the
- * builder's operation order exactly; this file must be compiled
- * with FP contraction off (the blocks Makefile does) so the order
- * is preserved bit for bit.
+ * builder's operation order exactly, and every operation is
+ * soft-FP (lgpu_sfp.h: Berkeley SoftFloat, IEEE-exact) -- the RT
+ * block has no FPU, so contraction is impossible by construction
+ * and the order is preserved bit for bit. Float values are data;
+ * arithmetic routes through the SoftFloat seam on bit patterns.
  */
 
 #include "lgpu_trav.h"
 #include "../common/lgpu_bus.h"
+#include "../common/lgpu_sfp.h"
 
-#include <float.h>
-#include <math.h>
 #include <string.h>
 
 /* Node layout (Lavapipe BVH format; blocks/common/lgpu_m5.h pins
@@ -74,12 +75,13 @@ mul_vec3_mat(const float vec[3], const float m[3][4], int translation,
              float out[3])
 {
    for (int i = 0; i < 3; i++) {
-      float r = m[i][3];
+      uint32_t r = lgpu_sfp_bits(m[i][3]);
       for (int j = 0; j < 3; j++) {
-         float v = vec[j] * m[i][j];
-         r = (translation || j) ? r + v : v;
+         uint32_t v = lgpu_sf_mul(lgpu_sfp_bits(vec[j]),
+                                  lgpu_sfp_bits(m[i][j]));
+         r = (translation || j) ? lgpu_sf_add(r, v) : v;
       }
-      out[i] = r;
+      out[i] = lgpu_sfp_float(r);
    }
 }
 
@@ -92,11 +94,14 @@ intersect_ray_box(uint64_t node_addr,
                   const float inv_dir_in[3], float ray_tmax,
                   uint32_t out_idx[2])
 {
-   float distances[2] = { INFINITY, INFINITY };
+   float distances[2] = { lgpu_sfp_float(LGPU_SF_INF),
+                          lgpu_sfp_float(LGPU_SF_INF) };
    uint32_t indices[2] = { BVH_INVALID_NODE, BVH_INVALID_NODE };
-   float inv_dir[3];
+   uint32_t inv_dir_b[3];
    for (int c = 0; c < 3; c++)
-      inv_dir[c] = (dir[c] == 0.0f) ? FLT_MAX : inv_dir_in[c];
+      inv_dir_b[c] = lgpu_sf_eq(lgpu_sfp_bits(dir[c]), LGPU_SF_0)
+                         ? LGPU_SF_FLT_MAX
+                         : lgpu_sfp_bits(inv_dir_in[c]);
 
    for (int i = 0; i < 2; i++) {
       uint32_t child = rd32(node_addr + 48 + 4 * i);
@@ -105,24 +110,33 @@ intersect_ray_box(uint64_t node_addr,
          mn[c] = rdf(node_addr + i * 24 + c * 4);
          mx[c] = rdf(node_addr + i * 24 + 12 + c * 4);
       }
-      int min_x_not_nan = !(mn[0] != mn[0]);
-      float bound0[3], bound1[3];
+      int min_x_not_nan = !lgpu_sf_isnan(lgpu_sfp_bits(mn[0]));
+      uint32_t bound0[3], bound1[3];
       for (int c = 0; c < 3; c++) {
-         bound0[c] = (mn[c] - origin[c]) * inv_dir[c];
-         bound1[c] = (mx[c] - origin[c]) * inv_dir[c];
+         bound0[c] = lgpu_sf_mul(
+            lgpu_sf_sub(lgpu_sfp_bits(mn[c]), lgpu_sfp_bits(origin[c])),
+            inv_dir_b[c]);
+         bound1[c] = lgpu_sf_mul(
+            lgpu_sf_sub(lgpu_sfp_bits(mx[c]), lgpu_sfp_bits(origin[c])),
+            inv_dir_b[c]);
       }
-      float tmin = fmaxf(fmaxf(fminf(bound0[0], bound1[0]),
-                               fminf(bound0[1], bound1[1])),
-                         fminf(bound0[2], bound1[2]));
-      float tmax = fminf(fminf(fmaxf(bound0[0], bound1[0]),
-                               fmaxf(bound0[1], bound1[1])),
-                         fmaxf(bound0[2], bound1[2]));
-      if (min_x_not_nan && tmax >= fmaxf(0.0f, tmin) && tmin < ray_tmax) {
+      uint32_t tmin =
+         lgpu_sf_maxnum(lgpu_sf_maxnum(lgpu_sf_minnum(bound0[0], bound1[0]),
+                                       lgpu_sf_minnum(bound0[1], bound1[1])),
+                        lgpu_sf_minnum(bound0[2], bound1[2]));
+      uint32_t tmax =
+         lgpu_sf_minnum(lgpu_sf_minnum(lgpu_sf_maxnum(bound0[0], bound1[0]),
+                                       lgpu_sf_maxnum(bound0[1], bound1[1])),
+                        lgpu_sf_maxnum(bound0[2], bound1[2]));
+      if (min_x_not_nan &&
+          !lgpu_sf_lt(tmax, lgpu_sf_maxnum(LGPU_SF_0, tmin)) &&
+          lgpu_sf_lt(tmin, lgpu_sfp_bits(ray_tmax))) {
          indices[i] = child;
-         distances[i] = tmin;
+         distances[i] = lgpu_sfp_float(tmin);
       }
    }
-   if (distances[1] < distances[0]) {
+   if (lgpu_sf_lt(lgpu_sfp_bits(distances[1]),
+                  lgpu_sfp_bits(distances[0]))) {
       uint32_t t = indices[0];
       indices[0] = indices[1];
       indices[1] = t;
@@ -134,18 +148,18 @@ intersect_ray_box(uint64_t node_addr,
 static int
 intersect_edge(float v0_x, float v0_y, float v1_x, float v1_y)
 {
-   float t_x = v1_x - v0_x;
-   int test_y = (t_x == 0.0f);
-   float t_y = v1_y - v0_y;
-   return test_y ? (t_y < 0.0f) : (t_x < 0.0f);
+   uint32_t t_x = lgpu_sf_sub(lgpu_sfp_bits(v1_x), lgpu_sfp_bits(v0_x));
+   int test_y = lgpu_sf_eq(t_x, LGPU_SF_0);
+   uint32_t t_y = lgpu_sf_sub(lgpu_sfp_bits(v1_y), lgpu_sfp_bits(v0_y));
+   return test_y ? lgpu_sf_lt(t_y, LGPU_SF_0) : lgpu_sf_lt(t_x, LGPU_SF_0);
 }
 
 static int
 intersect_vertex(float v0_x, float v1_x, float v2_x)
 {
-   float edge0 = v1_x - v0_x;
-   float edge1 = v2_x - v0_x;
-   return (edge0 <= 0.0f) && (edge1 > 0.0f);
+   uint32_t edge0 = lgpu_sf_sub(lgpu_sfp_bits(v1_x), lgpu_sfp_bits(v0_x));
+   uint32_t edge1 = lgpu_sf_sub(lgpu_sfp_bits(v2_x), lgpu_sfp_bits(v0_x));
+   return lgpu_sf_le(edge0, LGPU_SF_0) && lgpu_sf_lt(LGPU_SF_0, edge1);
 }
 
 /* lvp_build_intersect_ray_tri (watertight). Result = (t, det, v, w)
@@ -160,65 +174,87 @@ intersect_ray_tri(uint64_t node_addr,
       for (int c = 0; c < 3; c++)
          coords[v][c] = rdf(node_addr + v * 12 + c * 4);
 
-   result[0] = INFINITY;
+   result[0] = lgpu_sfp_float(LGPU_SF_INF);
    result[1] = 1.0f;
    result[2] = 0.0f;
    result[3] = 0.0f;
 
-   float abs_dir[3] = { fabsf(dir[0]), fabsf(dir[1]), fabsf(dir[2]) };
-   int kz = (abs_dir[0] >= abs_dir[1])
-               ? ((abs_dir[0] >= abs_dir[2]) ? 0 : 2)
-               : ((abs_dir[1] >= abs_dir[2]) ? 1 : 2);
+   uint32_t abs_dir[3] = { lgpu_sf_fabs(lgpu_sfp_bits(dir[0])),
+                           lgpu_sf_fabs(lgpu_sfp_bits(dir[1])),
+                           lgpu_sf_fabs(lgpu_sfp_bits(dir[2])) };
+   int kz = (!lgpu_sf_lt(abs_dir[0], abs_dir[1]))
+               ? ((!lgpu_sf_lt(abs_dir[0], abs_dir[2])) ? 0 : 2)
+               : ((!lgpu_sf_lt(abs_dir[1], abs_dir[2])) ? 1 : 2);
    int kx = (kz + 1) % 3;
    int ky = (kx + 1) % 3;
-   if (dir[kz] < 0.0f) {
+   if (lgpu_sf_lt(lgpu_sfp_bits(dir[kz]), LGPU_SF_0)) {
       int t = kx;
       kx = ky;
       ky = t;
    }
 
-   float sz = 1.0f / dir[kz];
-   float sx = dir[kx] * sz;
-   float sy = dir[ky] * sz;
+   uint32_t sz = lgpu_sf_div(LGPU_SF_1, lgpu_sfp_bits(dir[kz]));
+   uint32_t sx = lgpu_sf_mul(lgpu_sfp_bits(dir[kx]), sz);
+   uint32_t sy = lgpu_sf_mul(lgpu_sfp_bits(dir[ky]), sz);
 
-   float va[3], vb[3], vc[3];
+   uint32_t va[3], vb[3], vc[3];
    for (int c = 0; c < 3; c++) {
-      va[c] = coords[0][c] - origin[c];
-      vb[c] = coords[1][c] - origin[c];
-      vc[c] = coords[2][c] - origin[c];
+      va[c] = lgpu_sf_sub(lgpu_sfp_bits(coords[0][c]),
+                          lgpu_sfp_bits(origin[c]));
+      vb[c] = lgpu_sf_sub(lgpu_sfp_bits(coords[1][c]),
+                          lgpu_sfp_bits(origin[c]));
+      vc[c] = lgpu_sf_sub(lgpu_sfp_bits(coords[2][c]),
+                          lgpu_sfp_bits(origin[c]));
    }
 
-   float ax = va[kx] - sx * va[kz];
-   float ay = va[ky] - sy * va[kz];
-   float bx = vb[kx] - sx * vb[kz];
-   float by = vb[ky] - sy * vb[kz];
-   float cx = vc[kx] - sx * vc[kz];
-   float cy = vc[ky] - sy * vc[kz];
+   uint32_t ax = lgpu_sf_sub(va[kx], lgpu_sf_mul(sx, va[kz]));
+   uint32_t ay = lgpu_sf_sub(va[ky], lgpu_sf_mul(sy, va[kz]));
+   uint32_t bx = lgpu_sf_sub(vb[kx], lgpu_sf_mul(sx, vb[kz]));
+   uint32_t by = lgpu_sf_sub(vb[ky], lgpu_sf_mul(sy, vb[kz]));
+   uint32_t cx = lgpu_sf_sub(vc[kx], lgpu_sf_mul(sx, vc[kz]));
+   uint32_t cy = lgpu_sf_sub(vc[ky], lgpu_sf_mul(sy, vc[kz]));
 
-   float u = cx * by - cy * bx;
-   float v = ax * cy - ay * cx;
-   float w = bx * ay - by * ax;
+   uint32_t u = lgpu_sf_sub(lgpu_sf_mul(cx, by), lgpu_sf_mul(cy, bx));
+   uint32_t v = lgpu_sf_sub(lgpu_sf_mul(ax, cy), lgpu_sf_mul(ay, cx));
+   uint32_t w = lgpu_sf_sub(lgpu_sf_mul(bx, ay), lgpu_sf_mul(by, ax));
 
-   int cond_back = (u < 0.0f) || (v < 0.0f) || (w < 0.0f);
-   int cond_front = (u > 0.0f) || (v > 0.0f) || (w > 0.0f);
+   int cond_back = lgpu_sf_lt(u, LGPU_SF_0) || lgpu_sf_lt(v, LGPU_SF_0) ||
+                   lgpu_sf_lt(w, LGPU_SF_0);
+   int cond_front = lgpu_sf_lt(LGPU_SF_0, u) || lgpu_sf_lt(LGPU_SF_0, v) ||
+                    lgpu_sf_lt(LGPU_SF_0, w);
    int cond = !(cond_back && cond_front);
 
-   int is_edge_a = (u == 0.0f);
-   int is_edge_b = (v == 0.0f);
-   int is_edge_c = (w == 0.0f);
+   int is_edge_a = lgpu_sf_eq(u, LGPU_SF_0);
+   int is_edge_b = lgpu_sf_eq(v, LGPU_SF_0);
+   int is_edge_c = lgpu_sf_eq(w, LGPU_SF_0);
    if (is_edge_a || is_edge_b || is_edge_c) {
       int ie = cond;
-      int ie_a = is_edge_a && intersect_edge(bx, by, cx, cy);
-      int ie_b = is_edge_b && intersect_edge(cx, cy, ax, ay);
-      int ie_c = is_edge_c && intersect_edge(ax, ay, bx, by);
+      int ie_a = is_edge_a && intersect_edge(lgpu_sfp_float(bx),
+                                             lgpu_sfp_float(by),
+                                             lgpu_sfp_float(cx),
+                                             lgpu_sfp_float(cy));
+      int ie_b = is_edge_b && intersect_edge(lgpu_sfp_float(cx),
+                                             lgpu_sfp_float(cy),
+                                             lgpu_sfp_float(ax),
+                                             lgpu_sfp_float(ay));
+      int ie_c = is_edge_c && intersect_edge(lgpu_sfp_float(ax),
+                                             lgpu_sfp_float(ay),
+                                             lgpu_sfp_float(bx),
+                                             lgpu_sfp_float(by));
       ie = ie && (ie_a || ie_b || ie_c);
 
       int is_vertex_a = is_edge_b && is_edge_c;
       int is_vertex_b = is_edge_a && is_edge_c;
       int is_vertex_c = is_edge_a && is_edge_b;
-      int iv_a = is_vertex_a && intersect_vertex(ax, bx, cx);
-      int iv_b = is_vertex_b && intersect_vertex(bx, cx, ax);
-      int iv_c = is_vertex_c && intersect_vertex(cx, ax, bx);
+      int iv_a = is_vertex_a && intersect_vertex(lgpu_sfp_float(ax),
+                                                 lgpu_sfp_float(bx),
+                                                 lgpu_sfp_float(cx));
+      int iv_b = is_vertex_b && intersect_vertex(lgpu_sfp_float(bx),
+                                                 lgpu_sfp_float(cx),
+                                                 lgpu_sfp_float(ax));
+      int iv_c = is_vertex_c && intersect_vertex(lgpu_sfp_float(cx),
+                                                 lgpu_sfp_float(ax),
+                                                 lgpu_sfp_float(bx));
       int is_vertex = is_vertex_a || is_vertex_b || is_vertex_c;
       int iv = iv_a || iv_b || iv_c;
       iv = (!is_vertex) || iv;
@@ -227,18 +263,23 @@ intersect_ray_tri(uint64_t node_addr,
    }
 
    if (cond) {
-      float det = u + (v + w);
-      float az = sz * va[kz];
-      float bz = sz * vb[kz];
-      float cz = sz * vc[kz];
-      float t = (u * az + v * bz) + w * cz;
-      float sign = (det > 0.0f) ? 1.0f : (det < 0.0f) ? -1.0f : 0.0f;
-      float t_signed = sign * t;
-      if (!(t_signed < 0.0f)) {
-         result[0] = t / det;
-         result[1] = det;
-         result[2] = v / det;
-         result[3] = w / det;
+      uint32_t det = lgpu_sf_add(u, lgpu_sf_add(v, w));
+      uint32_t az = lgpu_sf_mul(sz, va[kz]);
+      uint32_t bz = lgpu_sf_mul(sz, vb[kz]);
+      uint32_t cz = lgpu_sf_mul(sz, vc[kz]);
+      uint32_t t = lgpu_sf_add(
+         lgpu_sf_add(lgpu_sf_mul(u, az), lgpu_sf_mul(v, bz)),
+         lgpu_sf_mul(w, cz));
+      uint32_t sign = lgpu_sf_lt(LGPU_SF_0, det)
+                         ? LGPU_SF_1
+                         : lgpu_sf_lt(det, LGPU_SF_0) ? LGPU_SF_NEG_1
+                                                      : LGPU_SF_0;
+      uint32_t t_signed = lgpu_sf_mul(sign, t);
+      if (!lgpu_sf_lt(t_signed, LGPU_SF_0)) {
+         result[0] = lgpu_sfp_float(lgpu_sf_div(t, det));
+         result[1] = lgpu_sfp_float(det);
+         result[2] = lgpu_sfp_float(lgpu_sf_div(v, det));
+         result[3] = lgpu_sfp_float(lgpu_sf_div(w, det));
       }
    }
 }
@@ -287,7 +328,8 @@ lgpu_trav_query(uint64_t tlas,
    float dir[3] = { dir_in[0], dir_in[1], dir_in[2] };
    float inv_dir[3];
    for (int c = 0; c < 3; c++)
-      inv_dir[c] = 1.0f / dir[c];
+      inv_dir[c] = lgpu_sfp_float(lgpu_sf_div(LGPU_SF_1,
+                                              lgpu_sfp_bits(dir[c])));
 
    /* Committed-closest state. */
    float closest_t = tmax_in;
@@ -311,7 +353,8 @@ lgpu_trav_query(uint64_t tlas,
             for (int c = 0; c < 3; c++) {
                origin[c] = origin_in[c];
                dir[c] = dir_in[c];
-               inv_dir[c] = 1.0f / dir_in[c];
+               inv_dir[c] = lgpu_sfp_float(
+                  lgpu_sf_div(LGPU_SF_1, lgpu_sfp_bits(dir_in[c])));
             }
          }
          current_node = stack[--stack_ptr];
@@ -356,7 +399,8 @@ lgpu_trav_query(uint64_t tlas,
          for (int c = 0; c < 3; c++) {
             origin[c] = o2[c];
             dir[c] = d2[c];
-            inv_dir[c] = 1.0f / d2[c];
+            inv_dir[c] = lgpu_sfp_float(
+               lgpu_sf_div(LGPU_SF_1, lgpu_sfp_bits(d2[c])));
          }
       } else if (node_type == BVH_NODE_AABB) {
          uint32_t gflags = rd32(node_addr + 28);
@@ -384,16 +428,17 @@ lgpu_trav_query(uint64_t tlas,
             stats->tri_tests++;
          intersect_ray_tri(node_addr, origin, dir, result);
          float t = result[0];
-         if (!(t < closest_t))
+         if (!lgpu_sf_lt(lgpu_sfp_bits(t), lgpu_sfp_bits(closest_t)))
             continue;
-         int frontface = (result[1] > 0.0f);
+         int frontface = lgpu_sf_lt(LGPU_SF_0, lgpu_sfp_bits(result[1]));
          if (sbt_offset_and_flags & INST_FLIP_FACING)
             frontface ^= 1;
          int facing_ok = frontface ? no_cull_front : no_cull_back;
          int not_cull = no_skip_triangles &&
                         (facing_ok ||
                          (sbt_offset_and_flags & INST_CULL_DISABLE));
-         if (!(tmin < t) || !not_cull)
+         if (!lgpu_sf_lt(lgpu_sfp_bits(tmin), lgpu_sfp_bits(t)) ||
+             !not_cull)
             continue;
          uint32_t gflags = rd32(node_addr + 44);
          int opaque = hit_is_opaque(gflags, sbt_offset_and_flags, flags);

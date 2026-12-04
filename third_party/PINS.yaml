@@ -36,6 +36,13 @@ deps:
     role: single-shader-thread scalar semantics oracle (Spike; based on latest upstream master, pinned at 6e188877 (2026-11-25); independent of the gem5 cosim pin (473e57d8), which it no longer tracks)
     status: active
     dev_branch: lgpu-dev
+  - name: berkeley-softfloat-3
+    upstream: https://github.com/ucb-bar/berkeley-softfloat-3.git
+    fork: none
+    pin: afdc157e71f0d97508301ac0965defead49c679b
+    local: /Local/chenpeng/berkeley-softfloat-3
+    role: IEEE-exact binary32 soft-FP core for the fixed-function blocks (Release 3e; used unmodified, f32 subset only, via blocks/common/lgpu_sfp.h)
+    status: active
   - name: gem5
     upstream: none
     fork: https://github.com/rain91508-cmd/gem5

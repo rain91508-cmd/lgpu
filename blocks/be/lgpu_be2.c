@@ -24,7 +24,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <math.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <fcntl.h>
@@ -32,6 +31,7 @@
 #include <sys/mman.h>
 
 #include "../common/lgpu_m2.h"
+#include "../common/lgpu_sfp.h"
 #define LGPU_BUS_GLOBALS
 #include "../common/lgpu_bus.h"
 
@@ -53,16 +53,18 @@ static void stat_add(unsigned i, uint64_t d) {
 }
 
 static uint8_t pack_unorm(float f) {
-  if (!(f > 0.0f)) return 0;
-  if (f >= 1.0f) return 255;
+  const uint32_t fb = lgpu_sfp_bits(f);
+  if (!lgpu_sf_lt(LGPU_SF_0, fb)) return 0;
+  if (!lgpu_sf_lt(fb, LGPU_SF_1)) return 255;
   /* llvmpipe's float->unorm conversion (gallivm lp_bld_conv.c)
    * scales by 255 and rounds with lp_build_iround --
    * round-to-nearest-EVEN (SSE2). The M2-era (f*255 + 0.5f)
    * truncation rounds half-UP and differs on exact .5 ties
    * (f*255 landing on k+0.5 in f32): the M3 fractal gate met
-   * seven such pixels. rintf uses the default nearest-even
-   * mode, mirroring gallivm. */
-  return (uint8_t)rintf(f * 255.0f);
+   * seven such pixels. lgpu_sf_rint_i32 uses SoftFloat's
+   * nearest-even round-to-int, mirroring gallivm. All arithmetic
+   * here is soft-FP (lgpu_sfp.h): this block has no FPU. */
+  return (uint8_t)lgpu_sf_rint_i32(lgpu_sf_mul(fb, LGPU_SF_255));
 }
 
 static int resident_tile = -1;
@@ -162,16 +164,17 @@ static void do_clear(const struct lgpu_be2_req *r) {
   stat_inc(LGPU_STAT_REQ);
 }
 
-static int depth_pass(uint32_t func, float z, float stored) {
+/* Depth compare on bit patterns (soft-FP; see pack_unorm). */
+static int depth_pass(uint32_t func, uint32_t z, uint32_t stored) {
   switch (func) {
-    case 0: return 0;                    // PIPE_FUNC_NEVER
-    case 1: return z < stored;           // LESS
-    case 2: return z == stored;          // EQUAL
-    case 3: return z <= stored;          // LEQUAL
-    case 4: return z > stored;           // GREATER
-    case 5: return z != stored;          // NOTEQUAL
-    case 6: return z >= stored;          // GEQUAL
-    case 7: return 1;                    // ALWAYS
+    case 0: return 0;                          // PIPE_FUNC_NEVER
+    case 1: return lgpu_sf_lt(z, stored);      // LESS
+    case 2: return lgpu_sf_eq(z, stored);      // EQUAL
+    case 3: return lgpu_sf_le(z, stored);      // LEQUAL
+    case 4: return lgpu_sf_lt(stored, z);      // GREATER
+    case 5: return !lgpu_sf_eq(z, stored);     // NOTEQUAL
+    case 6: return lgpu_sf_le(stored, z);      // GEQUAL
+    case 7: return 1;                          // ALWAYS
     default: return 0;
   }
 }
@@ -203,7 +206,8 @@ static void do_frag(const struct lgpu_be2_req *r) {
           ((uint64_t)ly * LGPU_TILE + lx) * 4;
       float stored;
       lgpu_bus_read(LGPU_BUS_GPU, doff, &stored, sizeof(stored));
-      if (!depth_pass(func, r->depth[l], stored)) continue;
+      if (!depth_pass(func, lgpu_sfp_bits(r->depth[l]),
+                      lgpu_sfp_bits(stored))) continue;
       if (dwrite)
         lgpu_bus_write(LGPU_BUS_GPU, doff, &r->depth[l],
                        sizeof(r->depth[l]));
@@ -237,6 +241,7 @@ int main(int argc, char **argv) {
   }
   lgpu_bus_init(LGPU_BUS_MAP_GPU | LGPU_BUS_MAP_REG,
                   NULL, argv[1], argv[2]);
+  lgpu_sfp_init();
   lgpu_bus_watch_set_self(LGPU_BLK_BE);
   stats_off = LGPU_GPU_OFF_STATS + 128 * LGPU_BLK_BE;
   const uint64_t ring_off = LGPU_GPU_OFF_Q2_BE;

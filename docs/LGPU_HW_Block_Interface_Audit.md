@@ -107,6 +107,24 @@ The firmware/host-posted rings are untouched, as is the
 GEOM→SH doorbell rendezvous. New totals: MEM-API 89 /
 STREAM 15 / EMBED 45 / CONFIG 0 / SCAFFOLD 12 = 161.
 
+Revision 2026-12-04 (soft-FP): this revision accompanies the
+soft-FP landing — the fixed-function blocks' floating-point
+datapath is now Berkeley SoftFloat (Release 3e, pinned in
+`third_party/PINS.yaml`), reached through the seam in
+`blocks/common/lgpu_sfp.h` (see `docs/LGPU_SoftFP_Adoption.md`).
+Every native FP external in GEOM, BE, TEX, and RT is replaced
+by the seam's SoftFloat entry points, classified EMBED: the FP
+datapath is internal HW logic, now in its pinned form. The
+seam's classification helpers (isnan / isinf / finite, sign)
+are bit operations and make no calls; `fminf` / `fmaxf` are
+composed in the seam from `f32_lt` and are not separate
+symbols; the seam's `softfloat_roundingMode` data reference
+(the init pin in each converted block process) is named here
+and not counted, per the plumbing precedent. SH's interpreter
+FP externals are untouched (SH is a processor; the ruling's
+scope is the fixed-function blocks). New totals: MEM-API 105 /
+STREAM 15 / EMBED 80 / CONFIG 0 / SCAFFOLD 5 = 205.
+
 Governing framing (the user's): a HW block's interface must be
 clearly defined — as call arguments, return data structures, or
 external function calls. An external function call is **embedded**
@@ -372,7 +390,7 @@ firmware's boot table (fabric spec §2.7).
 |---|---|---|
 | `lgpu_bus_init`, `lgpu_bus_fence`, `lgpu_bus_rd32`, `lgpu_bus_rd64`, `lgpu_bus_read`, `lgpu_bus_reg_rd`, `lgpu_bus_reg_wr`, `lgpu_bus_watch_set_self`, `lgpu_bus_watch_wait`, `lgpu_bus_wr32`, `lgpu_bus_wr64`, `lgpu_bus_write` | MEM-API (12) | reg_rd used only for the SH status poll; the input-head waits and the SH doorbell-ack rendezvous wait are `lgpu_bus_watch_wait` on the boot assignment (fabric spec §2.7; the rendezvous protocol is unchanged) |
 | `lgpu_bus_stream_push` | STREAM (1) | the VS dispatch to SH (VS_DISPATCH1 at v1, VS_DISPATCH2 at v2) |
-| `fmaf`, `lrintf` | EMBED (2) | viewport transform + fixed-point snap (FPU datapath) |
+| `f32_add`, `f32_sub`, `f32_mul`, `f32_div`, `f32_mulAdd`, `f32_eq`, `f32_le`, `f32_lt`, `f32_roundToInt`, `f32_to_i32_r_minMag` | EMBED (10) | the SoftFloat seam (`lgpu_sfp.h`): viewport transform, clip test, fixed-point snap, setup coefficients — the FP datapath is Berkeley SoftFloat (IEEE-exact), no FPU |
 | `memcpy`, `memset` | EMBED (2) | record marshaling (compiler-inlined in v1; `__memcpy_chk` symbol in v2) |
 | `__builtin_ffs` | EMBED (1, v2 only) | clip-plane priority walk in `clip_tri` |
 | `usleep` | — | no longer block-called: the poll delays left with fabric stage 2 (the waits are `lgpu_bus_watch_wait`, MEM-API); `usleep` survives only as bus plumbing inside the watch wait. Ring ordering is `lgpu_bus_fence` (MEM-API, F11); stderr logging goes through `LGPU_LOG` and is not counted |
@@ -481,7 +499,8 @@ firmware's boot table (fabric spec §2.7).
 | `lgpu_bus_init`, `lgpu_bus_copy`, `lgpu_bus_fence`, `lgpu_bus_rd32`, `lgpu_bus_rd64`, `lgpu_bus_read`, `lgpu_bus_reg_wr`, `lgpu_bus_watch_set_self`, `lgpu_bus_watch_wait`, `lgpu_bus_wr32`, `lgpu_bus_wr64`, `lgpu_bus_write` | MEM-API (12) | the residue-ring head wait is `lgpu_bus_watch_wait` beside the FRAG try-pop (fabric spec §2.7) |
 | `lgpu_bus_stream_try_pop` | STREAM (1) | the FRAG tunnel (FRAG1 at v1, FRAG2 at v2), polled beside the residue ring |
 | `memcpy` | EMBED (1) | tile load/flush row movement (symbol in v1, inlined in v2) |
-| `rintf` | EMBED (1) | UNORM pack rounding in `pack_unorm` — gallivm's nearest-even conversion; compiler-inlined in both, source-traced |
+| `f32_lt`, `f32_mul`, `f32_roundToInt`, `f32_to_i32_r_minMag` | EMBED (4) | the SoftFloat seam: UNORM pack in `pack_unorm` (gallivm's nearest-even conversion, via the seam's round-to-int) + the depth-compare ordering (the v1 set; v2 adds the row below) |
+| `f32_eq`, `f32_le` | EMBED (2, v2 only) | the seam's remaining `depth_pass` comparisons (EQUAL / LEQUAL / GEQUAL) |
 | `usleep` | — | no longer block-called: the poll delays left with fabric stage 2 (the waits are `lgpu_bus_watch_wait`, MEM-API); `usleep` survives only as bus plumbing inside the watch wait. Ring ordering is `lgpu_bus_fence` (MEM-API, F11; fence sites: 3 in v1, 1 in v2); stderr logging goes through `LGPU_LOG` and is not counted |
 
 ## 6. TEX — Texture Samplers (`tex/lgpu_tex.c` shell + `tex/lgpu_tex_sample.{c,h}` sampler)
@@ -566,7 +585,7 @@ fetch machinery is deliberately not transcribed.
 | `lgpu_bus_init`, `lgpu_bus_rd64`, `lgpu_bus_read`, `lgpu_bus_reg_wr`, `lgpu_bus_wr64`, `lgpu_bus_write` | MEM-API (6) | the ring-era fence/rd32/wr32 sites left with the rings — publication ordering lives inside the stream layer now (plumbing); the `lgpu_bus_window` grant is gone with the JIT (F3 closed) |
 | `lgpu_bus_stream_try_pop`, `lgpu_bus_stream_try_push` | STREAM (2) | TEX_REQ ingest (try-pop into the in-flight table); TEX_RESP response post (try-push, retried by the service loop while the tunnel is full) |
 | `lgpu_tex_sample` | EMBED (1) | the sampling datapath executing — a direct call into the block's own sampler TU |
-| `floorf`, `isnan` | EMBED (2) | tex.store UNORM rounding / NaN clamp (FPU datapath) |
+| `f32_add`, `f32_div`, `f32_lt`, `f32_mul`, `f32_roundToInt`, `f32_to_i32_r_minMag`, `ui32_to_f32` | EMBED (7) | the SoftFloat seam: tex.load's unorm→float division by 255; tex.store's clamp + round-nearest pack; the NaN clamp is a bit-pattern test in the seam, not a call |
 | `memcpy`, `memset`, `memcmp` | EMBED (3) | descriptor marshaling; `memcmp` is the state-cache key compare |
 | `__builtin_ctz` | EMBED (1) | first-lane select in the 8-lane block packing |
 | `usleep` | SCAFFOLD (1) | block-called only: poll delay; ring ordering is `lgpu_bus_fence` (MEM-API, F11); stderr logging (the `TDBG` macro — `LGPU_LOG(TEX, ...)` — ready/fault lines) goes through `LGPU_LOG` / `LGPU_ERR` and is not counted. The model's only `getenv` is the bus's `LGPU_DEBUG` parse (MEM-API plumbing) |
@@ -576,9 +595,8 @@ fetch machinery is deliberately not transcribed.
 | Call | Class | Note |
 |---|---|---|
 | `lgpu_bus_read` | MEM-API (1) | every texel fetch is a bus transaction on the GPU space (already in the shell's set; TEX union unchanged) |
-| `floorf`, `rintf`, `truncf` | EMBED (3) | the transcribed fixed-point coordinate conversion (`lp_build_ifloor` / `lp_build_iround` / itrunc semantics, incl. the SSE integer-indefinite result) |
-| `fmaf` | EMBED (1) | `lp_build_mad` in the SoA float filter path |
-| `isnan`, `memcpy` | EMBED (2) | conversion guards; float bit extraction for `fast_log2` / exponent extraction (both already in the shell's set) |
+| `f32_add`, `f32_div`, `f32_eq`, `f32_lt`, `f32_mul`, `f32_mulAdd`, `f32_roundToInt`, `f32_sub`, `f32_to_i32_r_minMag`, `i32_to_f32`, `ui32_to_f32` | EMBED (11; 4 unique beyond the shell's set) | the SoftFloat seam: the transcribed coordinate conversion (`lp_build_ifloor` / `lp_build_iround` / itrunc semantics, incl. the integer-indefinite result), `lp_build_mad` in the SoA float path, the LOD / rho arithmetic; the conversion guards and the `fast_log2` bit extraction are bit operations in the seam |
+| `memcpy` | EMBED (1) | float bit extraction for the exponent helpers (already in the shell's set) |
 
 The sampler TU has no CONFIG and no SCAFFOLD: no LLVM or
 gallivm symbols, no pthread, no heap (verified by `nm -u`).
@@ -652,7 +670,7 @@ the fork copy (F9).
 | `lgpu_bus_stream_try_pop`, `lgpu_bus_stream_try_push` | shell | STREAM (2) | RT_REQ ingest (try-pop into the in-flight table); RT_RESP response post (try-push, retried while the tunnel is full) |
 | `lgpu_bus_rd32`, `lgpu_bus_rd64` | traveller | MEM-API (2) | all AS fetch (rd64 is in the shell's set, rd32 is the traveller's alone; block-level MEM-API union is 5) |
 | `lgpu_trav_query` | shell→trav | EMBED (1) | internal cross-TU entry; the traveller core is the RT datapath |
-| `fmaxf`, `fminf` | traveller | EMBED (2) | slab-test datapath |
+| `f32_add`, `f32_div`, `f32_eq`, `f32_le`, `f32_lt`, `f32_mul`, `f32_sub` | traveller | EMBED (7) | the SoftFloat seam: the whole traversal datapath (slab test, watertight triangle test, instance transforms); `fminf` / `fmaxf` are composed in the seam from `f32_lt` + bit classification, not separate calls |
 | `memcpy`, `memset` | both | EMBED (2) | hit-record copy; request/response zeroing |
 | `usleep` | shell | SCAFFOLD (1) | block-called only: poll delay; ring ordering is `lgpu_bus_fence` (MEM-API, F11); stderr logging goes through `LGPU_LOG` and is not counted. The traveller TU contributes no SCAFFOLD — its `abort` undefined (and, in a normal build, the `fprintf` behind `LGPU_LOG`) comes from the bus fault path inlined from `lgpu_bus.h` (MEM-API plumbing; absent under `LGPU_NO_LOG`) |
 
@@ -821,16 +839,16 @@ Distinct external call names per block process, by class
 | Block process | MEM-API | STREAM | EMBED | CONFIG | SCAFFOLD | Total |
 |---|---:|---:|---:|---:|---:|---:|
 | DMA (`lgpu_dma`) | 12 | 0 | 1 | 0 | 0 | 13 |
-| GEOM v1 (`lgpu_geom`) | 12 | 1 | 4 | 0 | 0 | 17 |
-| GEOM v2 (`lgpu_geom2`) | 12 | 1 | 5 | 0 | 0 | 18 |
+| GEOM v1 (`lgpu_geom`) | 12 | 1 | 12 | 0 | 0 | 25 |
+| GEOM v2 (`lgpu_geom2`) | 12 | 1 | 13 | 0 | 0 | 26 |
 | RAST v1 (`lgpu_rast`) | 11 | 1 | 1 | 0 | 0 | 13 |
 | RAST v2 (`lgpu_rast2`) | 11 | 1 | 1 | 0 | 0 | 13 |
-| BE v1 (`lgpu_be`) | 12 | 1 | 2 | 0 | 0 | 15 |
-| BE v2 (`lgpu_be2`) | 12 | 1 | 2 | 0 | 0 | 15 |
-| TEX (`lgpu_tex`: shell + sampler) | 6 | 2 | 10 | 0 | 1 | 19 |
-| RT (`lgpu_rt`: shell + traveller) | 5 | 2 | 5 | 0 | 1 | 13 |
+| BE v1 (`lgpu_be`) | 12 | 1 | 5 | 0 | 0 | 18 |
+| BE v2 (`lgpu_be2`) | 12 | 1 | 7 | 0 | 0 | 20 |
+| TEX (`lgpu_tex`: shell + sampler) | 6 | 2 | 16 | 0 | 1 | 25 |
+| RT (`lgpu_rt`: shell + traveller) | 5 | 2 | 10 | 0 | 1 | 18 |
 | SH (`lgpu_sh`: shell + interpreter) | 12 | 5 | 14 | 0 | 3 | 34 |
-| **Total** | **105** | **15** | **45** | **0** | **5** | **170** |
+| **Total** | **105** | **15** | **80** | **0** | **5** | **205** |
 
 Reading of the table:
 

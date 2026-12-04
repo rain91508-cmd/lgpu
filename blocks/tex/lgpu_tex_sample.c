@@ -6,10 +6,10 @@
 
 #include "lgpu_tex_sample.h"
 
-#include <math.h>
 #include <string.h>
 
 #include "../common/lgpu_bus.h"
+#include "../common/lgpu_sfp.h"
 #include "../sh/lgpu_enc.h"  // LGPU_TEX_F3_*
 
 /* Descriptor bytes already carry pipe enum values (E-S3-1). */
@@ -24,20 +24,27 @@ enum { MIP_NEAREST = 0, MIP_LINEAR = 1, MIP_NONE = 2 };
 
 /* cvtps2dq / FPToSI: round-to-nearest-even (lp_build_iround) resp.
  * floor (lp_build_ifloor), converting to int32; out-of-range or NaN
- * yields the SSE integer-indefinite value 0x80000000. */
+ * yields the SSE integer-indefinite value 0x80000000. All float
+ * arithmetic in this file is soft-FP (lgpu_sfp.h): the TEX block
+ * has no FPU. Float values are data; operations route through
+ * the SoftFloat seam on bit patterns. */
 static int32_t f2i_rint(float x) {
-  float r;
-  if (isnan(x)) return INT32_MIN;
-  r = rintf(x);
-  if (r >= 2147483648.0f || r < -2147483648.0f) return INT32_MIN;
-  return (int32_t)r;
+  const uint32_t xb = lgpu_sfp_bits(x);
+  uint32_t r;
+  if (lgpu_sf_isnan(xb)) return INT32_MIN;
+  r = lgpu_sf_rint(xb);
+  if (!lgpu_sf_lt(r, LGPU_SF_2P31) || lgpu_sf_lt(r, LGPU_SF_NEG_2P31))
+    return INT32_MIN;
+  return lgpu_sf_cvt_i32(r);
 }
 static int32_t f2i_floor(float x) {
-  float r;
-  if (isnan(x)) return INT32_MIN;
-  r = floorf(x);
-  if (r >= 2147483648.0f || r < -2147483648.0f) return INT32_MIN;
-  return (int32_t)r;
+  const uint32_t xb = lgpu_sfp_bits(x);
+  uint32_t r;
+  if (lgpu_sf_isnan(xb)) return INT32_MIN;
+  r = lgpu_sf_floor(xb);
+  if (!lgpu_sf_lt(r, LGPU_SF_2P31) || lgpu_sf_lt(r, LGPU_SF_NEG_2P31))
+    return INT32_MIN;
+  return lgpu_sf_cvt_i32(r);
 }
 
 /* lp_build_extract_exponent: unbiased exponent field + bias. */
@@ -52,11 +59,10 @@ static int32_t extract_exponent(float x, int bias) {
  * two, piecewise-linear between them. */
 static float fast_log2(float x) {
   uint32_t bits, mbits;
-  float fpart;
   memcpy(&bits, &x, sizeof bits);
   mbits = (bits & 0x7fffffu) | 0x3f800000u;
-  memcpy(&fpart, &mbits, sizeof fpart);
-  return (float)extract_exponent(x, -1) + fpart;
+  return lgpu_sfp_float(lgpu_sf_add(
+      lgpu_sf_from_i32(extract_exponent(x, -1)), mbits));
 }
 
 /* lp_build_lerp on the u8n type with PRESCALED_WEIGHTS and
@@ -128,16 +134,20 @@ static void sample_image(const struct lgpu_tex_image *img,
   uint32_t h = minify(img->height, level);
   if (filter == FILT_NEAREST) {
     /* unnormalize by the level size, floor to int */
-    int32_t x = f2i_floor(s * (float)w);
-    int32_t y = f2i_floor(t * (float)h);
+    int32_t x = f2i_floor(lgpu_sfp_float(lgpu_sf_mul(
+        lgpu_sfp_bits(s), lgpu_sf_from_ui32(w))));
+    int32_t y = f2i_floor(lgpu_sfp_float(lgpu_sf_mul(
+        lgpu_sfp_bits(t), lgpu_sf_from_ui32(h))));
     x = wrap_nearest(x, (int32_t)w, ss->wrap_s);
     y = wrap_nearest(y, (int32_t)h, ss->wrap_t);
     fetch_texel(img, level, x, y, rgba);
   } else {
     /* fixed point with 8 fractional bits: scale, round-to-nearest-
      * even, recentre by half a texel (128), split int/frac */
-    int32_t fx = f2i_rint(s * (float)(w << 8)) - 128;
-    int32_t fy = f2i_rint(t * (float)(h << 8)) - 128;
+    int32_t fx = f2i_rint(lgpu_sfp_float(lgpu_sf_mul(
+        lgpu_sfp_bits(s), lgpu_sf_from_ui32(w << 8)))) - 128;
+    int32_t fy = f2i_rint(lgpu_sfp_float(lgpu_sf_mul(
+        lgpu_sfp_bits(t), lgpu_sf_from_ui32(h << 8)))) - 128;
     int32_t x0 = fx >> 8, y0 = fy >> 8;
     unsigned wx = (unsigned)fx & 0xffu, wy = (unsigned)fy & 0xffu;
     int32_t xa, xb, ya, yb;
@@ -169,7 +179,8 @@ static void sample_mipmap(const struct lgpu_tex_image *img,
                           uint8_t rgba[4]) {
   sample_image(img, ss, filter, level0, s, t, rgba);
   if (mip_filter == MIP_LINEAR) {
-    int32_t w = (int32_t)(fpart * 256.0f);  // FPToSI: truncates
+    int32_t w = lgpu_sf_cvt_i32(lgpu_sf_mul(lgpu_sfp_bits(fpart),
+                                            LGPU_SF_256));  // FPToSI: truncates
     uint8_t c1[4];
     int ch;
     if (w < 0) w = 0;
@@ -193,34 +204,35 @@ static void sample_mipmap(const struct lgpu_tex_image *img,
  * 0/1 by the (fpart > 0.5) rule; if no lane needs LINEAR, a plain
  * float mipmap-nearest pass runs instead. */
 
-static float texel_float(const struct lgpu_tex_image *img, uint32_t level,
-                         int32_t x, int32_t y, int ch) {
+static uint32_t texel_float(const struct lgpu_tex_image *img, uint32_t level,
+                            int32_t x, int32_t y, int ch) {
   uint8_t rgba[4];
   fetch_texel(img, level, x, y, rgba);
-  return (float)rgba[ch] * (1.0f / 255.0f);
+  return lgpu_sf_mul(lgpu_sf_from_ui32(rgba[ch]), LGPU_SF_INV_255);
 }
 
-/* lp_build_sample_wrap_linear (float coords) */
+/* lp_build_sample_wrap_linear (float coords); the weight is
+ * returned as a bit pattern. */
 static void soa_wrap_linear(float u, int32_t len, uint8_t wrap,
-                            int32_t *i0, int32_t *i1, float *w) {
-  float len_f = (float)len;
-  float c, fl;
+                            int32_t *i0, int32_t *i1, uint32_t *w) {
+  const uint32_t len_b = lgpu_sf_from_i32(len);
+  uint32_t c, fl;
   if (wrap == WRAP_REPEAT) {
-    c = u * len_f - 0.5f;
-    fl = floorf(c);
-    *i0 = f2i_floor(c);
-    *w = c - fl;
+    c = lgpu_sf_sub(lgpu_sf_mul(lgpu_sfp_bits(u), len_b), LGPU_SF_HALF);
+    fl = lgpu_sf_floor(c);
+    *i0 = f2i_floor(lgpu_sfp_float(c));
+    *w = lgpu_sf_sub(c, fl);
     *i1 = *i0 + 1;
     *i0 &= len - 1;
     *i1 &= len - 1;
   } else {  // CLAMP_TO_EDGE
-    c = u * len_f;
-    if (c > len_f) c = len_f;  // lp_build_min_ext
-    c = c - 0.5f;
-    if (c < 0.0f) c = 0.0f;    // lp_build_max
-    fl = floorf(c);
-    *i0 = f2i_floor(c);
-    *w = c - fl;
+    c = lgpu_sf_mul(lgpu_sfp_bits(u), len_b);
+    if (lgpu_sf_lt(len_b, c)) c = len_b;  // lp_build_min_ext
+    c = lgpu_sf_sub(c, LGPU_SF_HALF);
+    if (lgpu_sf_lt(c, LGPU_SF_0)) c = LGPU_SF_0;    // lp_build_max
+    fl = lgpu_sf_floor(c);
+    *i0 = f2i_floor(lgpu_sfp_float(c));
+    *w = lgpu_sf_sub(c, fl);
     *i1 = *i0 + 1;
     if (*i1 > len - 1) *i1 = len - 1;
   }
@@ -228,16 +240,17 @@ static void soa_wrap_linear(float u, int32_t len, uint8_t wrap,
 
 /* lp_build_sample_wrap_nearest (float coords) */
 static int32_t soa_wrap_nearest(float u, int32_t len, uint8_t wrap) {
-  float c = u * (float)len;
-  if (wrap == WRAP_REPEAT) return f2i_floor(c) & (len - 1);
+  const uint32_t c = lgpu_sf_mul(lgpu_sfp_bits(u), lgpu_sf_from_i32(len));
+  if (wrap == WRAP_REPEAT) return f2i_floor(lgpu_sfp_float(c)) & (len - 1);
   // CLAMP_TO_EDGE: itrunc (toward zero), then clamp
   {
     int32_t i;
-    if (isnan(c)) i = INT32_MIN;
+    if (lgpu_sf_isnan(c)) i = INT32_MIN;
     else {
-      float r = truncf(c);
-      i = (r >= 2147483648.0f || r < -2147483648.0f) ? INT32_MIN
-                                                     : (int32_t)r;
+      const uint32_t r = lgpu_sf_trunc(c);
+      i = (!lgpu_sf_lt(r, LGPU_SF_2P31) || lgpu_sf_lt(r, LGPU_SF_NEG_2P31))
+              ? INT32_MIN
+              : lgpu_sf_cvt_i32(r);
     }
     return i < 0 ? 0 : (i > len - 1 ? len - 1 : i);
   }
@@ -252,22 +265,22 @@ static void soa_sample_linear(const struct lgpu_tex_image *img,
   uint32_t w = minify(img->width, level);
   uint32_t h = minify(img->height, level);
   int32_t x0, x1, y0, y1;
-  float wx, wy;
+  uint32_t wx, wy;
   int ch;
   soa_wrap_linear(s, (int32_t)w, ss->wrap_s, &x0, &x1, &wx);
   soa_wrap_linear(t, (int32_t)h, ss->wrap_t, &y0, &y1, &wy);
   if (!linear_lane) {
-    wx = wx > 0.5f ? 1.0f : 0.0f;
-    wy = wy > 0.5f ? 1.0f : 0.0f;
+    wx = lgpu_sf_lt(LGPU_SF_HALF, wx) ? LGPU_SF_1 : LGPU_SF_0;
+    wy = lgpu_sf_lt(LGPU_SF_HALF, wy) ? LGPU_SF_1 : LGPU_SF_0;
   }
   for (ch = 0; ch < 4; ch++) {
-    float c00 = texel_float(img, level, x0, y0, ch);
-    float c10 = texel_float(img, level, x1, y0, ch);
-    float c01 = texel_float(img, level, x0, y1, ch);
-    float c11 = texel_float(img, level, x1, y1, ch);
-    float v0 = fmaf(wx, c10 - c00, c00);  // lp_build_mad
-    float v1 = fmaf(wx, c11 - c01, c01);
-    out[ch] = fmaf(wy, v1 - v0, v0);
+    uint32_t c00 = texel_float(img, level, x0, y0, ch);
+    uint32_t c10 = texel_float(img, level, x1, y0, ch);
+    uint32_t c01 = texel_float(img, level, x0, y1, ch);
+    uint32_t c11 = texel_float(img, level, x1, y1, ch);
+    uint32_t v0 = lgpu_sf_muladd(wx, lgpu_sf_sub(c10, c00), c00);  // lp_build_mad
+    uint32_t v1 = lgpu_sf_muladd(wx, lgpu_sf_sub(c11, c01), c01);
+    out[ch] = lgpu_sfp_float(lgpu_sf_muladd(wy, lgpu_sf_sub(v1, v0), v0));
   }
 }
 
@@ -280,7 +293,8 @@ static void soa_sample_nearest(const struct lgpu_tex_image *img,
   int32_t x = soa_wrap_nearest(s, (int32_t)w, ss->wrap_s);
   int32_t y = soa_wrap_nearest(t, (int32_t)h, ss->wrap_t);
   int ch;
-  for (ch = 0; ch < 4; ch++) out[ch] = texel_float(img, level, x, y, ch);
+  for (ch = 0; ch < 4; ch++)
+    out[ch] = lgpu_sfp_float(texel_float(img, level, x, y, ch));
 }
 
 /* ------------------------------------------------------------------ */
@@ -326,8 +340,10 @@ int lgpu_tex_sample(const struct lgpu_tex_image *img,
     return -1;
 
   /* ---- static sampler state (lp_sampler_static_sampler_state) ---- */
-  min_lod = sd->min_lod_x16 / 16.0f;
-  max_lod = sd->max_lod_x16 / 16.0f;
+  min_lod = lgpu_sfp_float(lgpu_sf_div(lgpu_sf_from_ui32(sd->min_lod_x16),
+                                       LGPU_SF_16));
+  max_lod = lgpu_sfp_float(lgpu_sf_div(lgpu_sf_from_ui32(sd->max_lod_x16),
+                                       LGPU_SF_16));
   ss.min_filter = sd->min_filter;
   ss.mag_filter = sd->mag_filter;
   mip_static = sd->mip_filter;
@@ -336,21 +352,26 @@ int lgpu_tex_sample(const struct lgpu_tex_image *img,
   ss.lod_bias = sd->lod_bias;
   ss.min_lod = min_lod;
   ss.max_lod = max_lod;
-  ss.lod_bias_non_zero = sd->lod_bias != 0.0f;
+  ss.lod_bias_non_zero = !lgpu_sf_eq(lgpu_sfp_bits(sd->lod_bias), LGPU_SF_0);
   ss.min_max_lod_equal = 0;
   ss.apply_min_lod = 0;
   ss.apply_max_lod = 0;
   if (mip_static != MIP_NONE || ss.min_filter != ss.mag_filter) {
-    if (min_lod == max_lod) {
+    if (lgpu_sf_eq(lgpu_sfp_bits(min_lod), lgpu_sfp_bits(max_lod))) {
       ss.min_max_lod_equal = 1;
     } else {
-      ss.apply_min_lod = min_lod > 0.0f;
-      ss.apply_max_lod = max_lod < (float)(PIPE_MAX_TEXTURE_LEVELS - 1);
+      ss.apply_min_lod = lgpu_sf_lt(LGPU_SF_0, lgpu_sfp_bits(min_lod));
+      ss.apply_max_lod = lgpu_sf_lt(
+          lgpu_sfp_bits(max_lod),
+          lgpu_sf_from_i32(PIPE_MAX_TEXTURE_LEVELS - 1));
     }
   }
   /* derived state (lp_build_sample_soa_code): a single-level view
    * with a positive max_lod collapses the mip filter to NONE */
-  ss.mip_filter = (img->levels == 1 && max_lod > 0.0f) ? MIP_NONE : mip_static;
+  ss.mip_filter = (img->levels == 1 &&
+                   lgpu_sf_lt(LGPU_SF_0, lgpu_sfp_bits(max_lod)))
+                      ? MIP_NONE
+                      : mip_static;
   last_level = (int)img->levels - 1;
 
   /* ---- LOD (lp_build_sample_common + lp_build_lod_selector) ---- */
@@ -363,7 +384,8 @@ int lgpu_tex_sample(const struct lgpu_tex_image *img,
       sample_image(img, &ss, ss.min_filter, 0, coords[i], coords[8 + i],
                    rgba);
       for (ch = 0; ch < 4; ch++)
-        out[ch * 8 + i] = (float)rgba[ch] * (1.0f / 255.0f);
+        out[ch * 8 + i] = lgpu_sfp_float(lgpu_sf_mul(
+            lgpu_sf_from_ui32(rgba[ch]), LGPU_SF_INV_255));
     }
     return 0;
   }
@@ -388,13 +410,25 @@ int lgpu_tex_sample(const struct lgpu_tex_image *img,
     for (q = 0; q < 2; q++) {
       const float *sv = coords + 4 * q;
       const float *tv = coords + 8 + 4 * q;
-      float dsdx = sv[1] - sv[0], dsdy = sv[2] - sv[0];
-      float dtdx = tv[1] - tv[0], dtdy = tv[2] - tv[0];
-      float w = (float)img->width, h = (float)img->height;
-      float ax = dsdx * w, ay = dsdy * w;
-      float bx = dtdx * h, by = dtdy * h;
-      float rx = ax * ax + bx * bx, ry = ay * ay + by * by;
-      rho2[q] = rx > ry ? rx : ry;
+      const uint32_t dsdx = lgpu_sf_sub(lgpu_sfp_bits(sv[1]),
+                                        lgpu_sfp_bits(sv[0]));
+      const uint32_t dsdy = lgpu_sf_sub(lgpu_sfp_bits(sv[2]),
+                                        lgpu_sfp_bits(sv[0]));
+      const uint32_t dtdx = lgpu_sf_sub(lgpu_sfp_bits(tv[1]),
+                                        lgpu_sfp_bits(tv[0]));
+      const uint32_t dtdy = lgpu_sf_sub(lgpu_sfp_bits(tv[2]),
+                                        lgpu_sfp_bits(tv[0]));
+      const uint32_t wb = lgpu_sf_from_ui32(img->width);
+      const uint32_t hb = lgpu_sf_from_ui32(img->height);
+      const uint32_t ax = lgpu_sf_mul(dsdx, wb);
+      const uint32_t ay = lgpu_sf_mul(dsdy, wb);
+      const uint32_t bx = lgpu_sf_mul(dtdx, hb);
+      const uint32_t by = lgpu_sf_mul(dtdy, hb);
+      const uint32_t rx = lgpu_sf_add(lgpu_sf_mul(ax, ax),
+                                      lgpu_sf_mul(bx, bx));
+      const uint32_t ry = lgpu_sf_add(lgpu_sf_mul(ay, ay),
+                                      lgpu_sf_mul(by, by));
+      rho2[q] = lgpu_sfp_float(lgpu_sf_lt(ry, rx) ? rx : ry);
     }
     if (funct3 == LGPU_TEX_F3_SAMPLE && !ss.lod_bias_non_zero &&
         !ss.apply_min_lod && !ss.apply_max_lod &&
@@ -403,7 +437,7 @@ int lgpu_tex_sample(const struct lgpu_tex_image *img,
        * squared rho is the integer lod directly */
       for (i = 0; i < 8; i++) {
         int32_t ip = extract_exponent(rho2[i / 4], 1) >> 1;
-        lodpos[i] = rho2[i / 4] > 1.0f;
+        lodpos[i] = lgpu_sf_lt(LGPU_SF_1, lgpu_sfp_bits(rho2[i / 4]));
         ilevel0[i] = ss.mip_filter == MIP_NEAREST
                          ? (ip < 0 ? 0 : (ip > last_level ? last_level : ip))
                          : 0;
@@ -415,33 +449,42 @@ int lgpu_tex_sample(const struct lgpu_tex_image *img,
     /* general path: lod = fast_log2(rho^2) / 2 (+ the bias op's
      * per-element operand) */
     for (i = 0; i < 8; i++) {
-      float l = fast_log2(rho2[i / 4]) * 0.5f;
-      if (funct3 == LGPU_TEX_F3_SAMPLE_BIAS) l += lod[i];
-      lodv[i] = l;
+      uint32_t lb = lgpu_sf_mul(lgpu_sfp_bits(fast_log2(rho2[i / 4])),
+                                LGPU_SF_HALF);
+      if (funct3 == LGPU_TEX_F3_SAMPLE_BIAS)
+        lb = lgpu_sf_add(lb, lgpu_sfp_bits(lod[i]));
+      lodv[i] = lgpu_sfp_float(lb);
     }
   }
   /* sampler lod bias, then the lod clamps (the min_max_lod_equal
    * branch above takes neither, as in the selector) */
   if (!ss.min_max_lod_equal) {
     for (i = 0; i < 8; i++) {
-      if (ss.lod_bias_non_zero) lodv[i] += ss.lod_bias;
-      if (ss.apply_max_lod && lodv[i] > ss.max_lod) lodv[i] = ss.max_lod;
-      if (ss.apply_min_lod && lodv[i] < ss.min_lod) lodv[i] = ss.min_lod;
+      if (ss.lod_bias_non_zero)
+        lodv[i] = lgpu_sfp_float(lgpu_sf_add(lgpu_sfp_bits(lodv[i]),
+                                             lgpu_sfp_bits(ss.lod_bias)));
+      if (ss.apply_max_lod &&
+          lgpu_sf_lt(lgpu_sfp_bits(ss.max_lod), lgpu_sfp_bits(lodv[i])))
+        lodv[i] = ss.max_lod;
+      if (ss.apply_min_lod &&
+          lgpu_sf_lt(lgpu_sfp_bits(lodv[i]), lgpu_sfp_bits(ss.min_lod)))
+        lodv[i] = ss.min_lod;
     }
   }
   for (i = 0; i < 8; i++) {
-    lodpos[i] = lodv[i] > 0.0f;
+    lodpos[i] = lgpu_sf_lt(LGPU_SF_0, lgpu_sfp_bits(lodv[i]));
     if (ss.mip_filter == MIP_LINEAR) {
       /* lp_build_ifloor_fract + lp_build_linear_mip_levels */
-      float fl = floorf(lodv[i]);
+      const uint32_t lb = lgpu_sfp_bits(lodv[i]);
+      const uint32_t fl = lgpu_sf_floor(lb);
       int32_t ip = f2i_floor(lodv[i]);
-      float fp = lodv[i] - fl;
+      uint32_t fp = lgpu_sf_sub(lb, fl);
       int32_t l0 = ip, l1 = ip + 1;
-      if (l0 < 0) { l0 = 0; l1 = 0; fp = 0.0f; }
-      if (l0 >= last_level) { l0 = last_level; l1 = last_level; fp = 0.0f; }
+      if (l0 < 0) { l0 = 0; l1 = 0; fp = LGPU_SF_0; }
+      if (l0 >= last_level) { l0 = last_level; l1 = last_level; fp = LGPU_SF_0; }
       ilevel0[i] = l0;
       ilevel1[i] = l1;
-      fpart[i] = fp;
+      fpart[i] = lgpu_sfp_float(fp);
     } else {
       int32_t ip = f2i_rint(lodv[i]);  // lp_build_iround
       ilevel0[i] = ss.mip_filter == MIP_NEAREST
@@ -472,11 +515,16 @@ int lgpu_tex_sample(const struct lgpu_tex_image *img,
                           coords[8 + i], lane_linear, rgba);
         if (ss.mip_filter == MIP_LINEAR) {
           float c1[4];
-          float wgt = fpart[i] < 0.0f ? 0.0f : fpart[i];
+          const uint32_t wgt = lgpu_sf_lt(lgpu_sfp_bits(fpart[i]), LGPU_SF_0)
+                                   ? LGPU_SF_0
+                                   : lgpu_sfp_bits(fpart[i]);
           soa_sample_linear(img, &ss, (uint32_t)ilevel1[i], coords[i],
                             coords[8 + i], lane_linear, c1);
           for (ch = 0; ch < 4; ch++)
-            rgba[ch] = fmaf(wgt, c1[ch] - rgba[ch], rgba[ch]);
+            rgba[ch] = lgpu_sfp_float(lgpu_sf_muladd(
+                wgt, lgpu_sf_sub(lgpu_sfp_bits(c1[ch]),
+                                 lgpu_sfp_bits(rgba[ch])),
+                lgpu_sfp_bits(rgba[ch])));
         }
       } else {
         /* lp_build_sample_mipmap with the NEAREST image filter */
@@ -484,11 +532,16 @@ int lgpu_tex_sample(const struct lgpu_tex_image *img,
                            coords[8 + i], rgba);
         if (ss.mip_filter == MIP_LINEAR) {
           float c1[4];
-          float wgt = fpart[i] < 0.0f ? 0.0f : fpart[i];
+          const uint32_t wgt = lgpu_sf_lt(lgpu_sfp_bits(fpart[i]), LGPU_SF_0)
+                                   ? LGPU_SF_0
+                                   : lgpu_sfp_bits(fpart[i]);
           soa_sample_nearest(img, &ss, (uint32_t)ilevel1[i], coords[i],
                              coords[8 + i], c1);
           for (ch = 0; ch < 4; ch++)
-            rgba[ch] = fmaf(wgt, c1[ch] - rgba[ch], rgba[ch]);
+            rgba[ch] = lgpu_sfp_float(lgpu_sf_muladd(
+                wgt, lgpu_sf_sub(lgpu_sfp_bits(c1[ch]),
+                                 lgpu_sfp_bits(rgba[ch])),
+                lgpu_sfp_bits(rgba[ch])));
         }
       }
       for (ch = 0; ch < 4; ch++) out[ch * 8 + i] = rgba[ch];
@@ -517,7 +570,8 @@ sample_lanes:
     }
     /* lp_build_unsigned_norm_to_float: byte * (1/255) */
     for (ch = 0; ch < 4; ch++)
-      out[ch * 8 + i] = (float)rgba[ch] * (1.0f / 255.0f);
+      out[ch * 8 + i] = lgpu_sfp_float(lgpu_sf_mul(
+          lgpu_sf_from_ui32(rgba[ch]), LGPU_SF_INV_255));
   }
   (void)per_element;  // granularity is encoded in lodv/ilevel layout
   return 0;

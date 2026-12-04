@@ -6,6 +6,10 @@ each lives as its own checkout, sibling to this repo under
 path, role, status). `tools/fetch_deps.py` verifies the checkouts are at
 their pins (and clones the missing ones from the fork, else upstream).
 
+berkeley-softfloat-3 is used unmodified and read-only: the blocks
+build compiles the needed f32 subset straight from its checkout
+(see blocks/Makefile); none of its source is copied into this repo.
+
 ## Branch policy
 
 Development on an external repo is done on a dedicated branch created

@@ -23,7 +23,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <math.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <fcntl.h>
@@ -31,6 +30,7 @@
 #include <sys/mman.h>
 
 #include "../common/lgpu_m1.h"
+#include "../common/lgpu_sfp.h"
 #define LGPU_BUS_GLOBALS
 #include "../common/lgpu_bus.h"
 
@@ -52,18 +52,20 @@ static void stat_add(unsigned i, uint64_t d) {
 }
 
 // R8G8B8A8_UNORM pack, util_format_pack_rgba semantics for UNORM:
-// clamp to [0,1], scale by 255, round to nearest.
+// clamp to [0,1], scale by 255, round to nearest. All arithmetic
+// is soft-FP (lgpu_sfp.h): this block has no FPU.
 static uint8_t pack_unorm(float f) {
-  if (!(f > 0.0f)) return 0;          // NaN and <= 0 -> 0
-  if (f >= 1.0f) return 255;
+  const uint32_t fb = lgpu_sfp_bits(f);
+  if (!lgpu_sf_lt(LGPU_SF_0, fb)) return 0;      // NaN and <= 0 -> 0
+  if (!lgpu_sf_lt(fb, LGPU_SF_1)) return 255;
   /* llvmpipe's float->unorm conversion (gallivm lp_bld_conv.c)
    * scales by 255 and rounds with lp_build_iround --
    * round-to-nearest-EVEN (SSE2). The M2-era (f*255 + 0.5f)
    * truncation rounds half-UP and differs on exact .5 ties
    * (f*255 landing on k+0.5 in f32): the M3 fractal gate met
-   * seven such pixels. rintf uses the default nearest-even
-   * mode, mirroring gallivm. */
-  return (uint8_t)rintf(f * 255.0f);
+   * seven such pixels. lgpu_sf_rint_i32 uses SoftFloat's
+   * nearest-even round-to-int, mirroring gallivm. */
+  return (uint8_t)lgpu_sf_rint_i32(lgpu_sf_mul(fb, LGPU_SF_255));
 }
 
 static int resident_tile = -1;  // tile_id currently in the tile buffer
@@ -193,6 +195,7 @@ int main(int argc, char **argv) {
   }
   lgpu_bus_init(LGPU_BUS_MAP_GPU | LGPU_BUS_MAP_REG,
                   NULL, argv[1], argv[2]);
+  lgpu_sfp_init();
   lgpu_bus_watch_set_self(LGPU_BLK_BE);
   stats_off = LGPU_GPU_OFF_STATS + 128 * LGPU_BLK_BE;
 

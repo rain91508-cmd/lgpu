@@ -39,12 +39,12 @@
 #include <string.h>
 #include <stdint.h>
 #include <stddef.h>
-#include <math.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/mman.h>
 
 #include "../common/lgpu_m2.h"
+#include "../common/lgpu_sfp.h"
 #define LGPU_BUS_GLOBALS
 #include "../common/lgpu_bus.h"
 
@@ -74,15 +74,19 @@ static void stat_add(unsigned i, uint64_t d) {
 
 static uint32_t geom_seq = 100;
 
+/* All float arithmetic in this block is soft-FP (lgpu_sfp.h):
+ * the fixed-function HW has no FPU. Float values are data; every
+ * operation routes through the SoftFloat seam on bit patterns. */
 static uint32_t clipmask(const float pos[4]) {
   unsigned mask = 0;
-  const float x = pos[0], y = pos[1], z = pos[2], w = pos[3];
-  if (!(x <= w)) mask |= 1u << 0;
-  if (!(0.0f <= x + w)) mask |= 1u << 1;
-  if (!(y <= w)) mask |= 1u << 2;
-  if (!(0.0f <= y + w)) mask |= 1u << 3;
-  if (!(0.0f <= z)) mask |= 1u << 4;      // clip_halfz (Vulkan)
-  if (!(z <= w)) mask |= 1u << 5;
+  const uint32_t x = lgpu_sfp_bits(pos[0]), y = lgpu_sfp_bits(pos[1]);
+  const uint32_t z = lgpu_sfp_bits(pos[2]), w = lgpu_sfp_bits(pos[3]);
+  if (!lgpu_sf_le(x, w)) mask |= 1u << 0;
+  if (!lgpu_sf_le(LGPU_SF_0, lgpu_sf_add(x, w))) mask |= 1u << 1;
+  if (!lgpu_sf_le(y, w)) mask |= 1u << 2;
+  if (!lgpu_sf_le(LGPU_SF_0, lgpu_sf_add(y, w))) mask |= 1u << 3;
+  if (!lgpu_sf_le(LGPU_SF_0, z)) mask |= 1u << 4;  // clip_halfz (Vulkan)
+  if (!lgpu_sf_le(z, w)) mask |= 1u << 5;
   return mask;
 }
 
@@ -102,7 +106,15 @@ static const float clip_planes[6][4] = {
 };
 
 static float dot4(const float *a, const float *b) {
-  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+  uint32_t s = lgpu_sf_add(lgpu_sf_mul(lgpu_sfp_bits(a[0]),
+                                       lgpu_sfp_bits(b[0])),
+                           lgpu_sf_mul(lgpu_sfp_bits(a[1]),
+                                       lgpu_sfp_bits(b[1])));
+  s = lgpu_sf_add(s, lgpu_sf_mul(lgpu_sfp_bits(a[2]),
+                                 lgpu_sfp_bits(b[2])));
+  s = lgpu_sf_add(s, lgpu_sf_mul(lgpu_sfp_bits(a[3]),
+                                 lgpu_sfp_bits(b[3])));
+  return lgpu_sfp_float(s);
 }
 
 // draw_pipe_clip.c interp(): dst = out + t * (in - out) per
@@ -112,10 +124,17 @@ static float dot4(const float *a, const float *b) {
 static void clip_interp(struct cvert *dst, float t,
                         const struct cvert *in,
                         const struct cvert *out) {
+  const uint32_t tb = lgpu_sfp_bits(t);
   for (int c = 0; c < 4; c++)
-    dst->clip[c] = out->clip[c] + t * (in->clip[c] - out->clip[c]);
+    dst->clip[c] = lgpu_sfp_float(lgpu_sf_add(
+        lgpu_sfp_bits(out->clip[c]),
+        lgpu_sf_mul(tb, lgpu_sf_sub(lgpu_sfp_bits(in->clip[c]),
+                                    lgpu_sfp_bits(out->clip[c])))));
   for (int c = 0; c < 4; c++)
-    dst->vary[c] = out->vary[c] + t * (in->vary[c] - out->vary[c]);
+    dst->vary[c] = lgpu_sfp_float(lgpu_sf_add(
+        lgpu_sfp_bits(out->vary[c]),
+        lgpu_sf_mul(tb, lgpu_sf_sub(lgpu_sfp_bits(in->vary[c]),
+                                    lgpu_sfp_bits(out->vary[c])))));
 }
 
 // draw's viewport recompute for created vertices, in its mul form
@@ -123,11 +142,13 @@ static void clip_interp(struct cvert *dst, float t,
 // used for the original vertices).
 static void clip_viewport(struct cvert *v, const float vp_scale[3],
                           const float vp_translate[3]) {
-  const float oow = 1.0f / v->clip[3];
-  v->scr[0] = v->clip[0] * oow * vp_scale[0] + vp_translate[0];
-  v->scr[1] = v->clip[1] * oow * vp_scale[1] + vp_translate[1];
-  v->scr[2] = v->clip[2] * oow * vp_scale[2] + vp_translate[2];
-  v->scr[3] = oow;
+  const uint32_t oow = lgpu_sf_div(LGPU_SF_1, lgpu_sfp_bits(v->clip[3]));
+  for (int c = 0; c < 3; c++)
+    v->scr[c] = lgpu_sfp_float(lgpu_sf_add(
+        lgpu_sf_mul(lgpu_sf_mul(lgpu_sfp_bits(v->clip[c]), oow),
+                    lgpu_sfp_bits(vp_scale[c])),
+        lgpu_sfp_bits(vp_translate[c])));
+  v->scr[3] = lgpu_sfp_float(oow);
 }
 
 // do_clip_tri transcribed: planes in ffs order of the primitive
@@ -150,37 +171,44 @@ static int clip_tri(struct cvert *out, const struct cvert in[3],
     struct cvert *outlist = lists[cur ^ 1];
     inlist[n] = inlist[0];  // prevent rotation of vertices
     float dp_prev = dot4(inlist[0].clip, plane);
-    if (!isfinite(dp_prev)) return 0;  // draw discards on inf/nan
+    if (!lgpu_sf_isfinite(lgpu_sfp_bits(dp_prev))) return 0;  // draw discards on inf/nan
     const struct cvert *vert_prev = &inlist[0];
     int outcount = 0;
     for (int i = 1; i <= n; i++) {
       const struct cvert *vert = &inlist[i];
       const float dp = dot4(vert->clip, plane);
-      if (!isfinite(dp)) return 0;
+      if (!lgpu_sf_isfinite(lgpu_sfp_bits(dp))) return 0;
       int different_sign;
-      if (dp_prev >= 0.0f) {
+      if (!lgpu_sf_lt(lgpu_sfp_bits(dp_prev), LGPU_SF_0)) {
         outlist[outcount++] = *vert_prev;
-        different_sign = dp < 0.0f;
+        different_sign = lgpu_sf_lt(lgpu_sfp_bits(dp), LGPU_SF_0);
       } else {
-        different_sign = !(dp < 0.0f);
+        different_sign = !lgpu_sf_lt(lgpu_sfp_bits(dp), LGPU_SF_0);
       }
       if (different_sign) {
         struct cvert *nv = &outlist[outcount++];
-        const float denom = dp - dp_prev;
-        if (dp < 0.0f) {           // going out of bounds
-          if (-dp < dp_prev) {
-            const float t = dp / denom;
+        const uint32_t denom = lgpu_sf_sub(lgpu_sfp_bits(dp),
+                                           lgpu_sfp_bits(dp_prev));
+        if (lgpu_sf_lt(lgpu_sfp_bits(dp), LGPU_SF_0)) {  // going out of bounds
+          if (lgpu_sf_lt(lgpu_sf_neg(lgpu_sfp_bits(dp)),
+                         lgpu_sfp_bits(dp_prev))) {
+            const float t = lgpu_sfp_float(lgpu_sf_div(
+                lgpu_sfp_bits(dp), denom));
             clip_interp(nv, t, vert_prev, vert);
           } else {
-            const float t = -dp_prev / denom;
+            const float t = lgpu_sfp_float(lgpu_sf_div(
+                lgpu_sf_neg(lgpu_sfp_bits(dp_prev)), denom));
             clip_interp(nv, t, vert, vert_prev);
           }
         } else {                   // coming back in
-          if (-dp_prev < dp) {
-            const float t = -dp_prev / denom;
+          if (lgpu_sf_lt(lgpu_sf_neg(lgpu_sfp_bits(dp_prev)),
+                         lgpu_sfp_bits(dp))) {
+            const float t = lgpu_sfp_float(lgpu_sf_div(
+                lgpu_sf_neg(lgpu_sfp_bits(dp_prev)), denom));
             clip_interp(nv, t, vert, vert_prev);
           } else {
-            const float t = dp / denom;
+            const float t = lgpu_sfp_float(lgpu_sf_div(
+                lgpu_sfp_bits(dp), denom));
             clip_interp(nv, t, vert_prev, vert);
           }
         }
@@ -231,17 +259,24 @@ static void setup_tri(uint32_t prim_id, const struct cvert v_in[3],
   // locally swapped copy so the rasterizer's coverage convention
   // (all plane values > 0 inside) is unchanged.
   int frontfacing = 1;
-  float area2;
+  uint32_t area2;
   {
-    const float adx01 = scr[0][0] - scr[1][0], ady01 = scr[0][1] - scr[1][1];
-    const float adx20 = scr[2][0] - scr[0][0], ady20 = scr[2][1] - scr[0][1];
-    area2 = adx01 * ady20 - ady01 * adx20;
-    if (area2 == 0.0f) {
+    const uint32_t adx01 = lgpu_sf_sub(lgpu_sfp_bits(scr[0][0]),
+                                       lgpu_sfp_bits(scr[1][0]));
+    const uint32_t ady01 = lgpu_sf_sub(lgpu_sfp_bits(scr[0][1]),
+                                       lgpu_sfp_bits(scr[1][1]));
+    const uint32_t adx20 = lgpu_sf_sub(lgpu_sfp_bits(scr[2][0]),
+                                       lgpu_sfp_bits(scr[0][0]));
+    const uint32_t ady20 = lgpu_sf_sub(lgpu_sfp_bits(scr[2][1]),
+                                       lgpu_sfp_bits(scr[0][1]));
+    area2 = lgpu_sf_sub(lgpu_sf_mul(adx01, ady20),
+                        lgpu_sf_mul(ady01, adx20));
+    if (lgpu_sf_eq(area2, LGPU_SF_0)) {
       s->n_tiles = 0;
       lgpu_bus_write(LGPU_BUS_GPU, slot_off, s, sizeof(*s));
       return;
     }
-    if (area2 < 0.0f) frontfacing = 0;
+    if (lgpu_sf_lt(area2, LGPU_SF_0)) frontfacing = 0;
   }
 
   // Fixed-point edge planes + bbox from a locally swapped copy
@@ -251,15 +286,17 @@ static void setup_tri(uint32_t prim_id, const struct cvert v_in[3],
     fscr[i][0] = scr[i][0];
     fscr[i][1] = scr[i][1];
   }
-  if (area2 < 0.0f) {
+  if (lgpu_sf_lt(area2, LGPU_SF_0)) {
     float t0 = fscr[0][0], t1 = fscr[0][1];
     fscr[0][0] = fscr[1][0]; fscr[0][1] = fscr[1][1];
     fscr[1][0] = t0; fscr[1][1] = t1;
   }
   int32_t fx[3], fy[3];
   for (int i = 0; i < 3; i++) {
-    fx[i] = (int32_t)lrintf(256.0f * (fscr[i][0] - 0.5f));
-    fy[i] = (int32_t)lrintf(256.0f * (fscr[i][1] - 0.5f));
+    fx[i] = lgpu_sf_rint_i32(lgpu_sf_mul(
+        LGPU_SF_256, lgpu_sf_sub(lgpu_sfp_bits(fscr[i][0]), LGPU_SF_HALF)));
+    fy[i] = lgpu_sf_rint_i32(lgpu_sf_mul(
+        LGPU_SF_256, lgpu_sf_sub(lgpu_sfp_bits(fscr[i][1]), LGPU_SF_HALF)));
   }
   const int32_t dx01 = fx[0] - fx[1], dy01 = fy[0] - fy[1];
   const int32_t dx20 = fx[2] - fx[0], dy20 = fy[2] - fy[0];
@@ -290,22 +327,40 @@ static void setup_tri(uint32_t prim_id, const struct cvert v_in[3],
   }
   for (int i = 0; i < 3; i++)
     for (int ch = 4; ch < 4 + n_channels; ch++)
-      attr[i][ch] = attr[i][ch] * scr[i][3];
+      attr[i][ch] = lgpu_sfp_float(lgpu_sf_mul(lgpu_sfp_bits(attr[i][ch]),
+                                               lgpu_sfp_bits(scr[i][3])));
 
-  const float dx01f = scr[0][0] - scr[1][0], dy01f = scr[0][1] - scr[1][1];
-  const float dx20f = scr[2][0] - scr[0][0], dy20f = scr[2][1] - scr[0][1];
-  const float ooa = 1.0f / (dx01f * dy20f - dy01f * dx20f);
-  const float dx01_ooa = dx01f * ooa, dy01_ooa = dy01f * ooa;
-  const float dx20_ooa = dx20f * ooa, dy20_ooa = dy20f * ooa;
-  const float x0c = scr[0][0] - 0.5f, y0c = scr[0][1] - 0.5f;
+  const uint32_t dx01f = lgpu_sf_sub(lgpu_sfp_bits(scr[0][0]),
+                                     lgpu_sfp_bits(scr[1][0]));
+  const uint32_t dy01f = lgpu_sf_sub(lgpu_sfp_bits(scr[0][1]),
+                                     lgpu_sfp_bits(scr[1][1]));
+  const uint32_t dx20f = lgpu_sf_sub(lgpu_sfp_bits(scr[2][0]),
+                                     lgpu_sfp_bits(scr[0][0]));
+  const uint32_t dy20f = lgpu_sf_sub(lgpu_sfp_bits(scr[2][1]),
+                                     lgpu_sfp_bits(scr[0][1]));
+  const uint32_t ooa = lgpu_sf_div(
+      LGPU_SF_1, lgpu_sf_sub(lgpu_sf_mul(dx01f, dy20f),
+                             lgpu_sf_mul(dy01f, dx20f)));
+  const uint32_t dx01_ooa = lgpu_sf_mul(dx01f, ooa);
+  const uint32_t dy01_ooa = lgpu_sf_mul(dy01f, ooa);
+  const uint32_t dx20_ooa = lgpu_sf_mul(dx20f, ooa);
+  const uint32_t dy20_ooa = lgpu_sf_mul(dy20f, ooa);
+  const uint32_t x0c = lgpu_sf_sub(lgpu_sfp_bits(scr[0][0]), LGPU_SF_HALF);
+  const uint32_t y0c = lgpu_sf_sub(lgpu_sfp_bits(scr[0][1]), LGPU_SF_HALF);
   for (int ch = 0; ch < 4 + n_channels; ch++) {
-    const float da01 = attr[0][ch] - attr[1][ch];
-    const float da20 = attr[2][ch] - attr[0][ch];
-    const float dadx = da01 * dy20_ooa - da20 * dy01_ooa;
-    const float dady = da20 * dx01_ooa - da01 * dx20_ooa;
-    s->coef_dadx[ch] = dadx;
-    s->coef_dady[ch] = dady;
-    s->coef_a0[ch] = attr[0][ch] - (dadx * x0c + dady * y0c);
+    const uint32_t da01 = lgpu_sf_sub(lgpu_sfp_bits(attr[0][ch]),
+                                      lgpu_sfp_bits(attr[1][ch]));
+    const uint32_t da20 = lgpu_sf_sub(lgpu_sfp_bits(attr[2][ch]),
+                                      lgpu_sfp_bits(attr[0][ch]));
+    const uint32_t dadx = lgpu_sf_sub(lgpu_sf_mul(da01, dy20_ooa),
+                                      lgpu_sf_mul(da20, dy01_ooa));
+    const uint32_t dady = lgpu_sf_sub(lgpu_sf_mul(da20, dx01_ooa),
+                                      lgpu_sf_mul(da01, dx20_ooa));
+    s->coef_dadx[ch] = lgpu_sfp_float(dadx);
+    s->coef_dady[ch] = lgpu_sfp_float(dady);
+    s->coef_a0[ch] = lgpu_sfp_float(lgpu_sf_sub(
+        lgpu_sfp_bits(attr[0][ch]),
+        lgpu_sf_add(lgpu_sf_mul(dadx, x0c), lgpu_sf_mul(dady, y0c))));
   }
 
   int32_t minx = fx[0] < fx[1] ? (fx[0] < fx[2] ? fx[0] : fx[2])
@@ -470,11 +525,20 @@ static int do_draw(const struct lgpu_geom2_req *q) {
       memcpy(cv[i].vary, var, 16);
       vmasks[i] = clipmask(pos);
       prim_mask |= vmasks[i];
-      const float invw = 1.0f / pos[3];
-      cv[i].scr[0] = fmaf(pos[0] * invw, q->vp_scale[0], q->vp_translate[0]);
-      cv[i].scr[1] = fmaf(pos[1] * invw, q->vp_scale[1], q->vp_translate[1]);
-      cv[i].scr[2] = fmaf(pos[2] * invw, q->vp_scale[2], q->vp_translate[2]);
-      cv[i].scr[3] = invw;
+      const uint32_t invw = lgpu_sf_div(LGPU_SF_1, lgpu_sfp_bits(pos[3]));
+      cv[i].scr[0] = lgpu_sfp_float(lgpu_sf_muladd(
+          lgpu_sf_mul(lgpu_sfp_bits(pos[0]), invw),
+          lgpu_sfp_bits(q->vp_scale[0]),
+          lgpu_sfp_bits(q->vp_translate[0])));
+      cv[i].scr[1] = lgpu_sfp_float(lgpu_sf_muladd(
+          lgpu_sf_mul(lgpu_sfp_bits(pos[1]), invw),
+          lgpu_sfp_bits(q->vp_scale[1]),
+          lgpu_sfp_bits(q->vp_translate[1])));
+      cv[i].scr[2] = lgpu_sfp_float(lgpu_sf_muladd(
+          lgpu_sf_mul(lgpu_sfp_bits(pos[2]), invw),
+          lgpu_sfp_bits(q->vp_scale[2]),
+          lgpu_sfp_bits(q->vp_translate[2])));
+      cv[i].scr[3] = lgpu_sfp_float(invw);
     }
     if (prim_id >= LGPU_ARENA2_MAX_PRIMS) return -1;
     if ((vmasks[0] & vmasks[1] & vmasks[2]) != 0) {
@@ -527,6 +591,7 @@ int main(int argc, char **argv) {
   }
   lgpu_bus_init(LGPU_BUS_MAP_GPU | LGPU_BUS_MAP_REG,
                   NULL, argv[1], argv[2]);
+  lgpu_sfp_init();
   lgpu_bus_watch_set_self(LGPU_BLK_GEOM);
   stats_off = LGPU_GPU_OFF_STATS + 128 * LGPU_BLK_GEOM;
   const uint64_t ring_off = LGPU_GPU_OFF_Q2_GEOM;

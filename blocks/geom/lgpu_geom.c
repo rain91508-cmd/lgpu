@@ -29,12 +29,12 @@
 #include <string.h>
 #include <stdint.h>
 #include <stddef.h>
-#include <math.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/mman.h>
 
 #include "../common/lgpu_m1.h"
+#include "../common/lgpu_sfp.h"
 #define LGPU_BUS_GLOBALS
 #include "../common/lgpu_bus.h"
 
@@ -52,15 +52,19 @@ static void stat_set(unsigned i, uint64_t v) {
 }
 static void stat_inc(unsigned i) { stat_set(i, stat_get(i) + 1); }
 
+/* All float arithmetic in this block is soft-FP (lgpu_sfp.h):
+ * the fixed-function HW has no FPU. Float values are data; every
+ * operation routes through the SoftFloat seam on bit patterns. */
 static uint32_t clipmask(const float pos[4]) {
   unsigned mask = 0;
-  const float x = pos[0], y = pos[1], z = pos[2], w = pos[3];
-  if (!(x <= w)) mask |= 1u << 0;
-  if (!(0.0f <= x + w)) mask |= 1u << 1;
-  if (!(y <= w)) mask |= 1u << 2;
-  if (!(0.0f <= y + w)) mask |= 1u << 3;
-  if (!(0.0f <= z)) mask |= 1u << 4;      // clip_halfz (Vulkan)
-  if (!(z <= w)) mask |= 1u << 5;
+  const uint32_t x = lgpu_sfp_bits(pos[0]), y = lgpu_sfp_bits(pos[1]);
+  const uint32_t z = lgpu_sfp_bits(pos[2]), w = lgpu_sfp_bits(pos[3]);
+  if (!lgpu_sf_le(x, w)) mask |= 1u << 0;
+  if (!lgpu_sf_le(LGPU_SF_0, lgpu_sf_add(x, w))) mask |= 1u << 1;
+  if (!lgpu_sf_le(y, w)) mask |= 1u << 2;
+  if (!lgpu_sf_le(LGPU_SF_0, lgpu_sf_add(y, w))) mask |= 1u << 3;
+  if (!lgpu_sf_le(LGPU_SF_0, z)) mask |= 1u << 4;  // clip_halfz (Vulkan)
+  if (!lgpu_sf_le(z, w)) mask |= 1u << 5;
   return mask;
 }
 
@@ -123,11 +127,17 @@ static int do_draw(const struct lgpu_geom_req *q) {
     const float *pos = outs + i * 8;
     const float *col = outs + i * 8 + 4;
     masks[i] = clipmask(pos);
-    const float invw = 1.0f / pos[3];
-    scr[i][0] = fmaf(pos[0] * invw, q->vp_scale[0], q->vp_translate[0]);
-    scr[i][1] = fmaf(pos[1] * invw, q->vp_scale[1], q->vp_translate[1]);
-    scr[i][2] = fmaf(pos[2] * invw, q->vp_scale[2], q->vp_translate[2]);
-    scr[i][3] = invw;
+    const uint32_t invw = lgpu_sf_div(LGPU_SF_1, lgpu_sfp_bits(pos[3]));
+    scr[i][0] = lgpu_sfp_float(lgpu_sf_muladd(
+        lgpu_sf_mul(lgpu_sfp_bits(pos[0]), invw),
+        lgpu_sfp_bits(q->vp_scale[0]), lgpu_sfp_bits(q->vp_translate[0])));
+    scr[i][1] = lgpu_sfp_float(lgpu_sf_muladd(
+        lgpu_sf_mul(lgpu_sfp_bits(pos[1]), invw),
+        lgpu_sfp_bits(q->vp_scale[1]), lgpu_sfp_bits(q->vp_translate[1])));
+    scr[i][2] = lgpu_sfp_float(lgpu_sf_muladd(
+        lgpu_sf_mul(lgpu_sfp_bits(pos[2]), invw),
+        lgpu_sfp_bits(q->vp_scale[2]), lgpu_sfp_bits(q->vp_translate[2])));
+    scr[i][3] = lgpu_sfp_float(invw);
     memcpy(vary[i], col, sizeof(vary[i]));
   }
   if ((masks[0] & masks[1] & masks[2]) != 0) {
@@ -157,10 +167,17 @@ static int do_draw(const struct lgpu_geom_req *q) {
   // all coordinates are exact multiples of 1/256 after snapping).
   int frontfacing = 1;
   {
-    const float adx01 = scr[0][0] - scr[1][0], ady01 = scr[0][1] - scr[1][1];
-    const float adx20 = scr[2][0] - scr[0][0], ady20 = scr[2][1] - scr[0][1];
-    const float area2 = adx01 * ady20 - ady01 * adx20;
-    if (area2 == 0.0f) {
+    const uint32_t adx01 = lgpu_sf_sub(lgpu_sfp_bits(scr[0][0]),
+                                       lgpu_sfp_bits(scr[1][0]));
+    const uint32_t ady01 = lgpu_sf_sub(lgpu_sfp_bits(scr[0][1]),
+                                       lgpu_sfp_bits(scr[1][1]));
+    const uint32_t adx20 = lgpu_sf_sub(lgpu_sfp_bits(scr[2][0]),
+                                       lgpu_sfp_bits(scr[0][0]));
+    const uint32_t ady20 = lgpu_sf_sub(lgpu_sfp_bits(scr[2][1]),
+                                       lgpu_sfp_bits(scr[0][1]));
+    const uint32_t area2 = lgpu_sf_sub(lgpu_sf_mul(adx01, ady20),
+                                       lgpu_sf_mul(ady01, adx20));
+    if (lgpu_sf_eq(area2, LGPU_SF_0)) {
       struct lgpu_setup_rec s0rec;
       struct lgpu_setup_rec *s0 = &s0rec;
       memset(s0, 0, sizeof(*s0));
@@ -169,7 +186,7 @@ static int do_draw(const struct lgpu_geom_req *q) {
       stat_inc(LGPU_STAT_ITEMS);
       return 0;  // degenerate: zero coverage, zero tiles
     }
-    if (area2 < 0.0f) {
+    if (lgpu_sf_lt(area2, LGPU_SF_0)) {
       frontfacing = 0;
       for (int c = 0; c < 4; c++) {
         float tf = scr[0][c]; scr[0][c] = scr[1][c]; scr[1][c] = tf;
@@ -183,8 +200,10 @@ static int do_draw(const struct lgpu_geom_req *q) {
   // matching the SSE cvtps path for these values).
   int32_t fx[3], fy[3];
   for (int i = 0; i < 3; i++) {
-    fx[i] = (int32_t)lrintf(256.0f * (scr[i][0] - 0.5f));
-    fy[i] = (int32_t)lrintf(256.0f * (scr[i][1] - 0.5f));
+    fx[i] = lgpu_sf_rint_i32(lgpu_sf_mul(
+        LGPU_SF_256, lgpu_sf_sub(lgpu_sfp_bits(scr[i][0]), LGPU_SF_HALF)));
+    fy[i] = lgpu_sf_rint_i32(lgpu_sf_mul(
+        LGPU_SF_256, lgpu_sf_sub(lgpu_sfp_bits(scr[i][1]), LGPU_SF_HALF)));
   }
   const int32_t dx01 = fx[0] - fx[1], dy01 = fy[0] - fy[1];
   const int32_t dx20 = fx[2] - fx[0], dy20 = fy[2] - fy[0];
@@ -219,22 +238,41 @@ static int do_draw(const struct lgpu_geom_req *q) {
   // Perspective premultiply for the varying slot (channels 4..7):
   // attribv[i] *= v_i[0][3] (= invw), apply_perspective_corr.
   for (int i = 0; i < 3; i++)
-    for (int ch = 4; ch < 8; ch++) attr[i][ch] = attr[i][ch] * scr[i][3];
+    for (int ch = 4; ch < 8; ch++)
+      attr[i][ch] = lgpu_sfp_float(lgpu_sf_mul(lgpu_sfp_bits(attr[i][ch]),
+                                               lgpu_sfp_bits(scr[i][3])));
 
-  const float dx01f = scr[0][0] - scr[1][0], dy01f = scr[0][1] - scr[1][1];
-  const float dx20f = scr[2][0] - scr[0][0], dy20f = scr[2][1] - scr[0][1];
-  const float ooa = 1.0f / (dx01f * dy20f - dy01f * dx20f);
-  const float dx01_ooa = dx01f * ooa, dy01_ooa = dy01f * ooa;
-  const float dx20_ooa = dx20f * ooa, dy20_ooa = dy20f * ooa;
-  const float x0c = scr[0][0] - 0.5f, y0c = scr[0][1] - 0.5f;
+  const uint32_t dx01f = lgpu_sf_sub(lgpu_sfp_bits(scr[0][0]),
+                                     lgpu_sfp_bits(scr[1][0]));
+  const uint32_t dy01f = lgpu_sf_sub(lgpu_sfp_bits(scr[0][1]),
+                                     lgpu_sfp_bits(scr[1][1]));
+  const uint32_t dx20f = lgpu_sf_sub(lgpu_sfp_bits(scr[2][0]),
+                                     lgpu_sfp_bits(scr[0][0]));
+  const uint32_t dy20f = lgpu_sf_sub(lgpu_sfp_bits(scr[2][1]),
+                                     lgpu_sfp_bits(scr[0][1]));
+  const uint32_t ooa = lgpu_sf_div(
+      LGPU_SF_1, lgpu_sf_sub(lgpu_sf_mul(dx01f, dy20f),
+                             lgpu_sf_mul(dy01f, dx20f)));
+  const uint32_t dx01_ooa = lgpu_sf_mul(dx01f, ooa);
+  const uint32_t dy01_ooa = lgpu_sf_mul(dy01f, ooa);
+  const uint32_t dx20_ooa = lgpu_sf_mul(dx20f, ooa);
+  const uint32_t dy20_ooa = lgpu_sf_mul(dy20f, ooa);
+  const uint32_t x0c = lgpu_sf_sub(lgpu_sfp_bits(scr[0][0]), LGPU_SF_HALF);
+  const uint32_t y0c = lgpu_sf_sub(lgpu_sfp_bits(scr[0][1]), LGPU_SF_HALF);
   for (int ch = 0; ch < 8; ch++) {
-    const float da01 = attr[0][ch] - attr[1][ch];
-    const float da20 = attr[2][ch] - attr[0][ch];
-    const float dadx = da01 * dy20_ooa - da20 * dy01_ooa;
-    const float dady = da20 * dx01_ooa - da01 * dx20_ooa;
-    s->coef_dadx[ch] = dadx;
-    s->coef_dady[ch] = dady;
-    s->coef_a0[ch] = attr[0][ch] - (dadx * x0c + dady * y0c);
+    const uint32_t da01 = lgpu_sf_sub(lgpu_sfp_bits(attr[0][ch]),
+                                      lgpu_sfp_bits(attr[1][ch]));
+    const uint32_t da20 = lgpu_sf_sub(lgpu_sfp_bits(attr[2][ch]),
+                                      lgpu_sfp_bits(attr[0][ch]));
+    const uint32_t dadx = lgpu_sf_sub(lgpu_sf_mul(da01, dy20_ooa),
+                                      lgpu_sf_mul(da20, dy01_ooa));
+    const uint32_t dady = lgpu_sf_sub(lgpu_sf_mul(da20, dx01_ooa),
+                                      lgpu_sf_mul(da01, dx20_ooa));
+    s->coef_dadx[ch] = lgpu_sfp_float(dadx);
+    s->coef_dady[ch] = lgpu_sfp_float(dady);
+    s->coef_a0[ch] = lgpu_sfp_float(lgpu_sf_sub(
+        lgpu_sfp_bits(attr[0][ch]),
+        lgpu_sf_add(lgpu_sf_mul(dadx, x0c), lgpu_sf_mul(dady, y0c))));
   }
 
   // ---- BIN: bbox (lp_setup_tri.c form) + touched tiles + cost.
@@ -295,6 +333,7 @@ int main(int argc, char **argv) {
   }
   lgpu_bus_init(LGPU_BUS_MAP_GPU | LGPU_BUS_MAP_REG,
                   NULL, argv[1], argv[2]);
+  lgpu_sfp_init();
   lgpu_bus_watch_set_self(LGPU_BLK_GEOM);
   stats_off = LGPU_GPU_OFF_STATS + 128 * LGPU_BLK_GEOM;
 

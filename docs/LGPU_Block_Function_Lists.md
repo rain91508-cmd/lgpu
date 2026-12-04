@@ -469,7 +469,7 @@ block shell. One block serves all three stage roles.
 4. Commit covered lanes into the resident tile color buffer
    (one resident tile, loaded on first touch — a harness
    configuration, F4, not a grouping statement) (M1).
-5. Float→UNORM pack with round-to-nearest-even (`rintf`) —
+5. Float→UNORM pack with round-to-nearest-even (the soft-FP seam's round-to-int, `lgpu_sfp.h`; originally `rintf`) —
    gallivm's conversion, not round-half-up (M3, F-BE-UNORM:
    latent from M1, exposed by the fractal's exact .5 ties).
 6. CLEAR: fill the framebuffer region with the packed clear

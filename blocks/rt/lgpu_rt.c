@@ -37,6 +37,7 @@
 #include "../common/lgpu_m5.h"
 #define LGPU_BUS_GLOBALS
 #include "../common/lgpu_bus.h"
+#include "../common/lgpu_sfp.h"
 #include "lgpu_trav.h"
 
 /* The traversal core's hit record is the pinned response record. */
@@ -110,6 +111,7 @@ int main(int argc, char **argv) {
   }
   lgpu_bus_init(LGPU_BUS_MAP_GPU | LGPU_BUS_MAP_REG,
                   NULL, argv[1], argv[2]);
+  lgpu_sfp_init();
   stats_off = LGPU_GPU_OFF_STATS + 128 * LGPU_BLK_RT;
 
   lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_RT) + 4, 1);
