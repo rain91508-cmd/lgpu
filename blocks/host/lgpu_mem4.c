@@ -33,8 +33,13 @@
 //                 completes, so the DMA ring stays
 //                 single-producer-at-a-time), then post the input
 //                 migration: staging (pattern stream 1) -> GPU
-//                 CS_IN, asynchronously. FE4 may then refill the
-//                 staging area with stream 2.
+//                 CS_IN, and wait for the job to complete before
+//                 returning. FE4 refills the staging area with
+//                 stream 2 only after this process exits, so the
+//                 completion wait is what orders the refill after
+//                 the copy — posting asynchronously here let the
+//                 refill tear the in-flight copy (stream 1 up to a
+//                 tear point, stream 2 after it, in CS_IN).
 //   migrate2      Post the second migration: staging (stream 2)
 //                 -> GPU CS_Y, asynchronously. SAXPY only.
 //                 Ordering is safe: EXEC cannot finish (and
@@ -83,9 +88,12 @@ static uint32_t dma_submit(struct lgpu_dma_job *job) {
   exit(1);
 }
 
-// Post without waiting (the migration form): the job is queued
-// in ring order; completion is observed by the firmware through
-// LGPU_REG_DMA_STATUS (the watermark), not by MEM4.
+// Post without waiting (the migrate2 form only): the job is
+// queued in ring order; completion is observed by the firmware
+// through LGPU_REG_DMA_STATUS (the watermark), not by MEM4.
+// Safe there because the staging area is never refilled after
+// migrate2 posts; migrate1's buffer IS refilled, so migrate1
+// waits for completion instead (dma_submit).
 static void dma_post(struct lgpu_dma_job *job) {
   job->seq = ++dma_seq;
   job->status = LGPU_JOB_PENDING;
@@ -352,9 +360,12 @@ int main(int argc, char **argv) {
     job.dst_off = LGPU_GPU_OFF_CS_IN;
     job.len = LGPU_CS_BUF_BYTES;
     job.requester = LGPU_REQ_MEM;
-    dma_post(&job);
-    printf("mem4 migrate1: input migration posted (host 0x%llx -> GPU "
-           "CS_IN 0x%llx, %llu bytes, async)\n",
+    if (dma_submit(&job) != LGPU_JOB_DONE) {
+      fprintf(stderr, "mem4 migrate1: input migration failed\n");
+      return 1;
+    }
+    printf("mem4 migrate1: input migration complete (host 0x%llx -> GPU "
+           "CS_IN 0x%llx, %llu bytes)\n",
            (unsigned long long)LGPU_HOST_OFF_CSDATA4,
            (unsigned long long)LGPU_GPU_OFF_CS_IN,
            (unsigned long long)LGPU_CS_BUF_BYTES);
