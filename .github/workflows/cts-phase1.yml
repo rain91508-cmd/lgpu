@@ -113,8 +113,14 @@ jobs:
         env:
           LLVM_HOME: ${{ github.workspace }}/llvm
           CCACHE_DIR: ${{ github.workspace }}/.ccache
-          CC: "ccache gcc"
-          CXX: "ccache g++"
+          # The tarball's own clang, not GCC: the whss5 reference
+          # build uses this toolchain, and its linker (ld.lld,
+          # found in the tarball's bin) reads the release
+          # archives that GNU ld rejects at the ICD link
+          # ("libLLVMPasses.a: error adding symbols: file format
+          # not recognized" — runs 3 and 4, GCC + ld.bfd 2.42).
+          CC: "ccache ${{ github.workspace }}/llvm/bin/clang"
+          CXX: "ccache ${{ github.workspace }}/llvm/bin/clang++"
         run: |
           lgpu/tests/cts/ci/build_mesa.sh \
             mesa mesa-build "$GITHUB_WORKSPACE/mesa-prefix"

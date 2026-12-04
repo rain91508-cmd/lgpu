@@ -45,7 +45,7 @@ Governing rulings (user, 2026-12-04):
 | `baselines/` | Mesa's lvp curation (priors, verbatim) + LGPU-owned baselines — see `baselines/README.md` |
 | `ci/fetch_cts.sh` | Fetch VK-GL-CTS at the `third_party/PINS.yaml` pin (CI form of `tools/fetch_deps.py`) |
 | `ci/build_cts.sh` | Build `deqp-vk` from a CTS checkout + assemble `mustpass/vk-main.txt` |
-| `ci/build_mesa.sh` | Build the fork's Lavapipe ICD for CI (GCC + official LLVM 20.1.8 tarball) |
+| `ci/build_mesa.sh` | Build the fork's Lavapipe ICD for CI (the LLVM tarball's clang + official LLVM 20.1.8 tarball) |
 | `runs/` | Recorded run notes (smoke runs, first CI run) |
 
 ## Why not deqp-runner itself
