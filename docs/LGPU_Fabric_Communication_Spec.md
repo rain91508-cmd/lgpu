@@ -55,22 +55,29 @@ Decision rule, applied per channel in §4:
 ### 2.1 Role and placement
 
 The watch unit is a new hardware block resident in the bus fabric.
-It snoops **every bus write transaction** — both data spaces
-(HOST, GPU) and the register page; reads are never snooped — and
+It snoops **every write transaction issued on the GPU-side bus**
+— targeting GPU space, the register page, or host space; reads
+are never snooped — and
 compares the write's address range against a table of watched
 ranges. A write that overlaps an active entry *trips* it: the unit
 sets the owner block's pending bit for that entry and bumps the
 owner's wake counter. A block learns of trips only as the return
 value of its wait call (§2.5); the unit makes no calls into blocks.
 
-Because the snoop sits in the fabric's write path, it sees writes
-by block processes and by the DMA block (whose transfers are bus
-transactions). It does **not** see writes by the RISC-V firmware
-(which executes on Spike and writes through Spike's memory system,
-outside the bus API) or by host SW (which maps the spaces
-directly). Waits on locations those producers write can therefore
-never trip; they are covered by the backstop (§2.6), and §2.7/§4
-mark each such wait explicitly.
+The snoop domain is exactly the set of GPU-side bus writes,
+whatever space they target. In particular, a watch entry naming
+host space can only ever be tripped by a GPU-side writer — in
+practice the DMA block, the one block whose bus transactions
+target host space. Host-originated writes are outside the domain
+by construction: the watch unit resides on the GPU, host memory
+traffic stays on the host side, and the host forwards no snoop
+information to the GPU, so no host write is observable in
+principle. Firmware writes are likewise unseen, for a different,
+model-specific reason: the RISC-V firmware executes on Spike and
+writes through Spike's memory system, outside the bus API. Waits
+on locations those producers write can therefore never trip;
+they are covered by the backstop (§2.6), and §2.7/§4 mark each
+such wait explicitly.
 
 ### 2.2 Watch table and entry format
 
