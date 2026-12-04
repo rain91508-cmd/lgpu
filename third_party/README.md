@@ -10,6 +10,12 @@ berkeley-softfloat-3 is used unmodified and read-only: the blocks
 build compiles the needed f32 subset straight from its checkout
 (see blocks/Makefile); none of its source is copied into this repo.
 
+vk-gl-cts is likewise used unmodified (read-only apart from the
+Mesa-CI backport commits its pin records, applied by
+tools/fetch_deps.py at fetch time): the alignment suite
+(tests/cts/) builds deqp-vk from its checkout and reads its
+mustpass lists; none of its source is copied into this repo.
+
 ## Branch policy
 
 Development on an external repo is done on a dedicated branch created

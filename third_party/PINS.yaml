@@ -7,6 +7,9 @@
 # preferred, else upstream). Flat structure: one list of flat mappings.
 #
 # Fields: name, upstream, fork, pin, local, role, status, dev_branch.
+# Optional fetch controls (see tools/fetch_deps.py): ref (shallow-fetch
+# a single ref instead of a full clone), backports (upstream commits
+# applied with git am after checkout, Mesa-CI style).
 #
 # Branch policy (user rule, 2026-11-28): development on an external repo
 # is done on a dedicated branch created from that repo's stable base --
@@ -42,6 +45,15 @@ deps:
     pin: afdc157e71f0d97508301ac0965defead49c679b
     local: /Local/chenpeng/berkeley-softfloat-3
     role: IEEE-exact binary32 soft-FP core for the fixed-function blocks (Release 3e; used unmodified, f32 subset only, via blocks/common/lgpu_sfp.h)
+    status: active
+  - name: vk-gl-cts
+    upstream: https://github.com/KhronosGroup/VK-GL-CTS.git
+    fork: none
+    pin: vulkan-cts-1.4.6.2 (f6a29701220f34dd1407513bfe80d74ca7b392ce) + Mesa CI backports
+    ref: vulkan-cts-1.4.6.2
+    backports: 6368ee8503dd9ca46eabfa2df293075d9034a214 541ed0874565d642069c59fe3b31fc42f495a470 ded32883bf36e5bdf7ac6b0512d5314adc0849d4 b1a2490aaa2cc0429dca4f8efcce7e0d4a9e619f
+    local: /Local/chenpeng/VK-GL-CTS
+    role: Vulkan conformance suite (dEQP-VK) driving the LGPU<->Lavapipe alignment suite (tests/cts). Version evidence: Mesa 26.3.1's own CI pin for lavapipe, .gitlab-ci/container/build-deqp.sh in the mesa fork -- DEQP_VK_VERSION=1.4.6.2 (the vulkan-cts-1.4.6.2 release tag) with vk_cts_commits_to_backport applied on top, exactly as Mesa's test-vk container builds it. Fetched shallow at the tag; the CTS's own external/ sources are fetched by its external/fetch_sources.py at build time (tests/cts/ci/build_cts.sh), not by fetch_deps.
     status: active
   - name: gem5
     upstream: none
