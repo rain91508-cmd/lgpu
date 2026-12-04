@@ -220,8 +220,8 @@ jobs:
           # with PermissionError before a single case runs (run 8:
           # all 20 shards, 0 results). Restore it here; the ICD .so
           # gets the same treatment defensively.
-          chmod +x "/VK-GL-CTS-build/external/vulkancts/modules/vulkan/deqp-vk"
-          find "/mesa-prefix" -name "*.so*" -exec chmod +x {} +
+          chmod +x "${{ github.workspace }}/VK-GL-CTS-build/external/vulkancts/modules/vulkan/deqp-vk"
+          find "${{ github.workspace }}/mesa-prefix" -name "*.so*" -exec chmod +x {} +
 
       - name: Prepare ICD json for the extracted prefix
         run: |
