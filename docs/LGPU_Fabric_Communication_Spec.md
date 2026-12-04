@@ -48,7 +48,9 @@ Decision rule, applied per channel in §4:
   starts), or if an endpoint is not a block process — the firmware
   and host SW cannot be tunnel endpoints, so every firmware- or
   host-posted queue stays a memory ring, and the waits on those
-  rings are served by the watch unit's backstop (§2.6).
+  rings are served by the watch unit (§2) — firmware writes reach
+  it through the Spike snoop hook (§2.1); host-posted waits rest
+  on the backstop alone (§2.6).
 
 ## 2. The watch unit
 
@@ -57,27 +59,46 @@ Decision rule, applied per channel in §4:
 The watch unit is a new hardware block resident in the bus fabric.
 It snoops **every write transaction issued on the GPU-side bus**
 — targeting GPU space, the register page, or host space; reads
-are never snooped — and
+are never snooped — **plus every firmware write reported to it
+by the Spike platform hook (§2.1)**, and
 compares the write's address range against a table of watched
 ranges. A write that overlaps an active entry *trips* it: the unit
 sets the owner block's pending bit for that entry and bumps the
 owner's wake counter. A block learns of trips only as the return
 value of its wait call (§2.5); the unit makes no calls into blocks.
 
-The snoop domain is exactly the set of GPU-side bus writes,
-whatever space they target. In particular, a watch entry naming
+The snoop domain is the set of GPU-side bus writes, whatever
+space they target, plus the firmware writes reported by the
+Spike hook below. In particular, a watch entry naming
 host space can only ever be tripped by a GPU-side writer — in
 practice the DMA block, the one block whose bus transactions
 target host space. Host-originated writes are outside the domain
 by construction: the watch unit resides on the GPU, host memory
 traffic stays on the host side, and the host forwards no snoop
 information to the GPU, so no host write is observable in
-principle. Firmware writes are likewise unseen, for a different,
-model-specific reason: the RISC-V firmware executes on Spike and
-writes through Spike's memory system, outside the bus API. Waits
-on locations those producers write can therefore never trip;
-they are covered by the backstop (§2.6), and §2.7/§4 mark each
-such wait explicitly.
+principle. Host SW is therefore the only producer class outside
+the domain; waits on locations it writes can never trip and
+rest on the backstop alone (§2.6), and §2.7/§4 mark each such
+wait explicitly.
+
+**The firmware is inside the domain, via Spike.** Architecturally
+the GPU's RISC-V controller has a memory port on the same fabric,
+so its writes are snoopable like any block's; that they do not
+traverse this model's bus API is an artifact of the Spike
+platform seam, not an architectural property. Spike's LGPU
+platform therefore reports them: it hooks (a) the shared-memory
+device's store path — the GPU-space window, which is exactly the
+firmware's communication writes; firmware-local memory is
+unaffected — and (b) the register-page device's write path,
+which carries the firmware's doorbell writes. On each hooked
+write the platform evaluates the watch table — the table lives
+in GPU space (§2.2), so Spike can read it — and on a trip sets
+the owner block's pending bit and bumps its wake counter in the
+register page, exactly as a fabric-tripped bus write does. A
+firmware write thus wakes its waiter as promptly as a block
+write; the backstop (§2.6) remains underneath as the guarantee,
+but it is no longer the primary coverage for firmware-posted
+waits.
 
 ### 2.2 Watch table and entry format
 
@@ -202,9 +223,12 @@ only:
 
 - a **tripped** wait is woken as soon as the producer's write
   reaches the fabric;
-- an **untrippable** wait — its producer is the firmware or host
-  SW, whose writes bypass the bus — is woken by the backstop
-  alone, one backstop interval late at worst;
+- an **untrippable** wait — its producer is host SW, the one
+  producer class outside the snoop domain (§2.1) — is woken by
+  the backstop alone, one backstop interval late at worst.
+  Firmware-produced waits are no longer in this class: the Spike
+  hook (§2.1) reports firmware writes, so they trip like block
+  writes, with the backstop underneath;
 - a wait whose channel later converts to a tunnel (§3) leaves
   the watch unit entirely; until conversion it is an ordinary
   watched wait.
@@ -214,25 +238,25 @@ only:
 Every wait a block performs in the current sources, its producer,
 and its coverage under this spec. "Watched" = an entry can trip
 it; "backstop-only" = no entry can trip it (producer outside the
-bus); "tunnel" = the wait is retired when its channel converts
+snoop domain, §2.1); "tunnel" = the wait is retired when its channel converts
 (§4) — until then it is a watched wait like any other.
 
 | Block | # | Wait (current site) | Producer | Coverage |
 |---|---|---|---|---|
-| GEOM | 2 | Q_GEOM ring head (`geom/lgpu_geom.c:315`) | Firmware | Backstop-only |
+| GEOM | 2 | Q_GEOM ring head (`geom/lgpu_geom.c:315`) | Firmware | **Watched** (Spike hook, §2.1) |
 | | | SH doorbell-acknowledge word (`geom/lgpu_geom.c:112`) | SH | **Watched** (§4.2) |
-| GEOM2 | 2 | Q2_GEOM ring head (`geom/lgpu_geom2.c:549`) | Firmware | Backstop-only |
+| GEOM2 | 2 | Q2_GEOM ring head (`geom/lgpu_geom2.c:549`) | Firmware | **Watched** (Spike hook, §2.1) |
 | | | SH doorbell-acknowledge word (`geom/lgpu_geom2.c:381`) | SH | **Watched** (§4.2) |
-| RAST | 1 | Q_RAST ring head (`rast/lgpu_rast.c:183`) | Firmware | Backstop-only |
-| RAST2 | 2 | Q2_RAST ring head (`rast/lgpu_rast2.c:197`) | Firmware | Backstop-only |
+| RAST | 1 | Q_RAST ring head (`rast/lgpu_rast.c:183`) | Firmware | **Watched** (Spike hook, §2.1) |
+| RAST2 | 2 | Q2_RAST ring head (`rast/lgpu_rast2.c:197`) | Firmware | **Watched** (Spike hook, §2.1) |
 | | | Q2_SH ring tail — backpressure (`rast/lgpu_rast2.c:134`) | SH | Tunnel (blocking push replaces it) |
-| BE | 1 | Q_BE ring head (`be/lgpu_be.c:208`) | SH (FRAG) + firmware (CLEAR) | Tunnel for FRAG; the ring residue is backstop-only (§4.3) |
-| BE2 | 1 | Q2_BE ring head (`be/lgpu_be2.c:251`) | SH (FRAG2) + firmware (CLEAR2/FLUSH) | Tunnel for FRAG2; ring residue backstop-only (§4.3) |
+| BE | 1 | Q_BE ring head (`be/lgpu_be.c:208`) | SH (FRAG) + firmware (CLEAR) | Tunnel for FRAG; the ring residue is watched (firmware CLEAR, Spike hook §2.1; §4.3) |
+| BE2 | 1 | Q2_BE ring head (`be/lgpu_be2.c:251`) | SH (FRAG2) + firmware (CLEAR2/FLUSH) | Tunnel for FRAG2; ring residue watched (firmware CLEAR2/FLUSH, Spike hook §2.1; §4.3) |
 | TEX | 1 | TEXREQ ring head, as the service loop's no-progress wait (`tex/lgpu_tex.c:477`) | SH | Tunnel (blocked pop replaces it) |
 | RT | 1 | RTREQ ring head, as the service loop's no-progress wait (`rt/lgpu_rt.c:216`) | SH | Tunnel (blocked pop replaces it) |
 | DMA | 1 | DMA job ring head (`dma/lgpu_dma.c:174`) | Host SW (SUBMISSION, MEM) | Backstop-only |
 | SH | 5 | Graphics input ring head — Q_SH / Q2_SH (`sh/lgpu_sh.c:1347`) | GEOM/GEOM2 + RAST/RAST2 | Tunnel (pop-any) |
-| | | Compute input ring head — Q4_SH (same service loop) | Firmware | Backstop-only |
+| | | Compute input ring head — Q4_SH (same service loop) | Firmware | **Watched** (Spike hook, §2.1) |
 | | | TEXRESP ring head (warp-scheduler park wait, `sh/lgpu_sh.c:1048`) | TEX | Tunnel (pop-any) |
 | | | RTRESP ring head (same park wait) | RT | Tunnel (pop-any) |
 | | | Q2_BE ring tail — backpressure (`sh/lgpu_sh.c:342`) | BE2 | Tunnel (blocking push replaces it) |
@@ -245,11 +269,15 @@ blocks' inventories are fixed. The firmware itself is not a watch
 client: its waits (CT H2G head, the DMA watermark, `wg_done`) go
 through its HAL poll by the G4 design and are unchanged.
 
-Steady state after tunnel conversion, the table's only permanent
-entries are the two doorbell-acknowledge watches; the pool's
-remaining capacity is headroom for memory-resident waits of
-future channels, and for the pre-conversion operation of every
-watched wait above.
+Steady state after tunnel conversion, the table's permanent
+entries are the two doorbell-acknowledge watches plus the five
+firmware-posted head watches (Q_GEOM, Q2_GEOM, Q_RAST, Q2_RAST,
+Q4_SH — all tripped through the Spike hook, §2.1) and BE/BE2's
+ring-residue watches; the pool's remaining capacity is headroom
+for memory-resident waits of future channels, and for the
+pre-conversion operation of every watched wait above. The only
+backstop-only block wait left is DMA's job-ring head (host
+producer, §2.1).
 
 ## 3. Stream tunnels
 
@@ -421,18 +449,18 @@ rule and the §2/§3 mechanisms.
 |---|---|---|---|---|
 | CT H2G | GPU `0x1000000` (`lgpu_block.h:22`) | DMA block (CT_POST job, for host SW) → Firmware | `lgpu_ct_msg` (128 B × 64) | **Stays a ring.** Consumer is the firmware — not a watch client (HAL poll, §2.7). The DMA's post is a bus write, but there is no block wait to wake. |
 | CT G2H | GPU `0x1010000` (`lgpu_block.h:23`) | Firmware → Host SW | `lgpu_ct_msg` (128 B × 64) | **Stays a ring.** Both endpoints are outside the block fabric; the host's wait is SW's own. |
-| DMA job ring | HOST `0x0` (`lgpu_block.h:27`) | Host SW (SUBMISSION, MEM) → DMA | `lgpu_dma_job` (192 B × 64) | **Stays a ring.** DMA's head wait is **backstop-only** (producers bypass the bus). |
-| Q_GEOM | GPU `0x1C00000` (`lgpu_m1.h:29`) | Firmware → GEOM | `lgpu_geom_req` (128 B × 16) | **Stays a ring.** GEOM's head wait is **backstop-only**. |
-| Q_RAST | GPU `0x1C10000` (`lgpu_m1.h:30`) | Firmware → RAST | `lgpu_rast_req` (128 B × 256) | **Stays a ring.** RAST's head wait is **backstop-only**. (Producer is EXEC's D2 pull queue — §4.3.) |
+| DMA job ring | HOST `0x0` (`lgpu_block.h:27`) | Host SW (SUBMISSION, MEM) → DMA | `lgpu_dma_job` (192 B × 64) | **Stays a ring.** DMA's head wait is **backstop-only** (host producers are outside the snoop domain, §2.1). |
+| Q_GEOM | GPU `0x1C00000` (`lgpu_m1.h:29`) | Firmware → GEOM | `lgpu_geom_req` (128 B × 16) | **Stays a ring.** GEOM's head wait is **watched** (firmware producer, via the Spike hook, §2.1). |
+| Q_RAST | GPU `0x1C10000` (`lgpu_m1.h:30`) | Firmware → RAST | `lgpu_rast_req` (128 B × 256) | **Stays a ring.** RAST's head wait is **watched** (firmware producer, via the Spike hook, §2.1). (Producer is EXEC's D2 pull queue — §4.3.) |
 | Q_SH | GPU `0x1C20000` (`lgpu_m1.h:31`) | GEOM (VS) + RAST (FS) → SH | `lgpu_sh_req` (256 B × 8192) | **Becomes tunnels** `VS_DISPATCH1` + `FS_STAMP1`. SH's head wait becomes pop-any over both. |
-| Q_BE | GPU `0x1E40000` (`lgpu_m1.h:32`) | SH (FRAG) + Firmware (CLEAR) → BE | `lgpu_be_req` (384 B × 8192) | **Split** (§4.3): FRAG becomes tunnel `FRAG1`; the ring stays for firmware CLEAR posts, BE's wait on it **backstop-only**. |
-| Q2_GEOM | GPU `0x2300000` (`lgpu_m2.h:24`) | Firmware → GEOM2 | `lgpu_geom2_req` (128 B × 16) | **Stays a ring.** Head wait **backstop-only**. |
-| Q2_RAST | GPU `0x2310000` (`lgpu_m2.h:25`) | Firmware → RAST2 | `lgpu_rast2_req` (128 B × 256) | **Stays a ring.** Head wait **backstop-only**; RAST2's Q2_SH tail wait is retired by `FS_STAMP2`'s blocking push. |
+| Q_BE | GPU `0x1E40000` (`lgpu_m1.h:32`) | SH (FRAG) + Firmware (CLEAR) → BE | `lgpu_be_req` (384 B × 8192) | **Split** (§4.3): FRAG becomes tunnel `FRAG1`; the ring stays for firmware CLEAR posts, BE's wait on it **watched** (firmware producer, via the Spike hook, §2.1). |
+| Q2_GEOM | GPU `0x2300000` (`lgpu_m2.h:24`) | Firmware → GEOM2 | `lgpu_geom2_req` (128 B × 16) | **Stays a ring.** Head wait **watched** (firmware producer, via the Spike hook, §2.1). |
+| Q2_RAST | GPU `0x2310000` (`lgpu_m2.h:25`) | Firmware → RAST2 | `lgpu_rast2_req` (128 B × 256) | **Stays a ring.** Head wait **watched** (firmware producer, via the Spike hook, §2.1); RAST2's Q2_SH tail wait is retired by `FS_STAMP2`'s blocking push. |
 | Q2_SH | GPU `0x2320000` (`lgpu_m2.h:26`) | GEOM2 (VS) + RAST2 (FS) → SH | `lgpu_sh2_req` (320 B × 8192) | **Becomes tunnels** `VS_DISPATCH2` + `FS_STAMP2`. |
-| Q2_BE | GPU `0x25C0000` (`lgpu_m2.h:27`) | SH (FRAG2) + Firmware (CLEAR2, FLUSH) → BE2 | `lgpu_be2_req` (512 B × 8192) | **Split** (§4.3): FRAG2 becomes tunnel `FRAG2`; the ring stays for CLEAR2/FLUSH, BE2's wait on it **backstop-only**. |
+| Q2_BE | GPU `0x25C0000` (`lgpu_m2.h:27`) | SH (FRAG2) + Firmware (CLEAR2, FLUSH) → BE2 | `lgpu_be2_req` (512 B × 8192) | **Split** (§4.3): FRAG2 becomes tunnel `FRAG2`; the ring stays for CLEAR2/FLUSH, BE2's wait on it **watched** (firmware producer, via the Spike hook, §2.1). |
 | Q2_TEXREQ | GPU `0x29C1000` (`lgpu_m2.h:33`) | SH → TEX | `lgpu_tex_req` (1408 B × 64) | **Becomes tunnel** `TEX_REQ`. TEX's head wait becomes a blocked pop. |
 | Q2_TEXRESP | GPU `0x29D9000` (`lgpu_m2.h:34`) | TEX → SH | `lgpu_tex_resp` (1024 B × 64) | **Becomes tunnel** `TEX_RESP`. SH's park wait becomes a pop. |
-| Q4_SH | GPU `0x3610000` (`lgpu_m4.h:62`) | Firmware → SH | `lgpu_sh4_req` (256 B × 1024) | **Stays a ring.** SH's head wait is **backstop-only**. |
+| Q4_SH | GPU `0x3610000` (`lgpu_m4.h:62`) | Firmware → SH | `lgpu_sh4_req` (256 B × 1024) | **Stays a ring.** SH's head wait is **watched** (firmware producer, via the Spike hook, §2.1). |
 | RTREQ | GPU `0x3F50000` (`lgpu_m5.h:26`) | SH → RT | `lgpu_rt_req` (1088 B × 64) | **Becomes tunnel** `RT_REQ`. |
 | RTRESP | GPU `0x3F70000` (`lgpu_m5.h:27`) | RT → SH | `lgpu_rt_resp` (1088 B × 64) | **Becomes tunnel** `RT_RESP`. |
 
@@ -447,7 +475,10 @@ written by the firmware and read by host SW.
 Counts: 16 rings — **6 become tunnels** (carrying 10 channel
 types), **2 split** (their block-produced traffic streams, their
 firmware-posted residue stays), **8 stay rings**. Of the staying
-waits, all are backstop-only except the register case of §4.2.
+waits, all are watched — the firmware-posted ones through the
+Spike hook (§2.1), plus the register case of §4.2 — except DMA's
+job-ring head wait, the design's only backstop-only block wait
+(its producer is host SW).
 
 ### 4.2 The doorbell rendezvous — the watch unit's register case
 
@@ -459,9 +490,9 @@ request, writes SH's doorbell register with a sequence value
 acknowledge half of the pair (`+4`) with the same value. Under
 this spec that wait is a watchpoint on the register-page word
 `LGPU_REG_BLOCK_DB + 8*LGPU_BLK_SH + 4` (space `LGPU_BUS_REG`,
-size 4) — the one standing watch entry whose producer is a block
-and whose target is a register, and the reason register writes
-are snooped (§2.4). The rendezvous protocol itself (sequence
+size 4) — a standing watch entry whose producer is a block and
+whose target is a register, and the reason register writes are
+snooped (§2.4). The rendezvous protocol itself (sequence
 namespaces, the 60,000-try bound — audit finding F13) is
 unchanged; only its wait mechanism becomes the watch.
 
@@ -474,7 +505,8 @@ they are not smoothed over:
   EXEC's D2 pull queue reads the bin arena's tile entries and
   posts one rast request per tile (`firmware/firmware.c:177`,
   `:351`). There is no GEOM→RAST block channel in the code, so
-  there is nothing to stream: the rings stay, backstop-only.
+  there is nothing to stream: the rings stay, and their head
+  waits are watched through the Spike hook (§2.1).
 - **Q_SH / Q2_SH have two block producers.** GEOM posts VS
   requests and RAST posts FS stamps into the same ring
   (`lgpu_m1.h:188`, `lgpu_m2.h:278`). A tunnel has exactly one
@@ -486,7 +518,8 @@ they are not smoothed over:
   (`firmware/firmware.c:117`, `:247`, `:382`). Tunnels bind
   block instances only, so the disposition is a split: the SH
   traffic streams on `FRAG1`/`FRAG2`, the ring remains for the
-  firmware's entries, and BE's ring wait is backstop-only.
+  firmware's entries, and BE's ring wait is watched through the
+  Spike hook (§2.1).
   FLUSH's ordering guarantee — it is ordered after its tile's
   FRAGs — was previously carried by sharing one ring; after the
   split it must be carried by BE's consumption discipline (a
@@ -503,6 +536,13 @@ Current tree (commit `5404aa0`), stated plainly:
   `docs/LGPU_Bus_Interface.md` describes (burst-limited
   read/write primitives, typed helpers, `lgpu_bus_copy`,
   `lgpu_bus_fence`, `lgpu_bus_window`, `lgpu_bus_range_ok`).
+- **The Spike snoop hook (§2.1) is likewise unimplemented:** it
+  is a change in the riscv-isa-sim fork's LGPU platform — the
+  shared-memory device's store path and the register-page
+  device's write path gain watch-table evaluation — alongside
+  the fabric watch block and the tunnels. Until it lands,
+  firmware writes remain invisible to any watch implementation,
+  and firmware-posted waits behave as backstop-only in practice.
 - **All 16 §4 rings exist as memory rings** at the cited
   offsets, in the cited formats and depths, and all block
   messaging runs over them through the bus API.
