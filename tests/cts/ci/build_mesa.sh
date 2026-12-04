@@ -45,7 +45,6 @@ meson setup "$BUILD" "$SRC" \
     -Dgbm=disabled \
     -Dllvm=enabled \
     -Dshared-llvm=disabled \
-    -Dcpp_rtti=false \
     -Dzlib=enabled \
     -Dzstd=disabled \
     -Dbuild-tests=false \
