@@ -72,20 +72,25 @@ jobs:
         id: meta
         run: echo "mesa_sha=$(git -C mesa rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      - name: Cache LLVM ${{ env.LLVM_VERSION }}
+      - name: Cache LLVM ${{ env.LLVM_VERSION }} tarball
         uses: actions/cache@v4
         with:
-          path: llvm
-          key: llvm-${{ env.LLVM_VERSION }}-linux-x64
+          path: llvm.tar.xz
+          key: llvm-tarball-${{ env.LLVM_VERSION }}-linux-x64
 
-      - name: Fetch LLVM if not cached
+      - name: Fetch and extract LLVM
         run: |
-          if [ ! -x llvm/bin/llvm-config ]; then
+          # Cache the tarball, never the extracted tree: run 1's
+          # extracted-tree cache came back with a corrupt
+          # libLLVMPasses.a ("file format not recognized" at the
+          # ICD link) although the release asset itself is a
+          # normal archive. Extraction is fast; do it fresh.
+          if [ ! -f llvm.tar.xz ]; then
             curl -fsSL "$LLVM_URL" -o llvm.tar.xz
-            mkdir -p llvm-tmp
-            tar -xJf llvm.tar.xz -C llvm-tmp --strip-components=1
-            mv llvm-tmp llvm
           fi
+          mkdir -p llvm-tmp
+          tar -xJf llvm.tar.xz -C llvm-tmp --strip-components=1
+          mv llvm-tmp llvm
           llvm/bin/llvm-config --version
 
       - name: Install build dependencies
