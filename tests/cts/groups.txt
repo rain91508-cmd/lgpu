@@ -1,0 +1,45 @@
+# LGPU CTS Phase 1 — tranche definition.
+#
+# One group prefix per line; '#' starts a comment. A mustpass case is
+# in the tranche iff its name starts with one of these prefixes.
+# gen_caselists.py turns this file + the CTS mustpass list into the
+# tranche caselist (minus curation skips) and the per-shard lists.
+#
+# Scope (user ruling, 2026-12-04): subset-relevant groups first —
+# texture/image formats and sampling, blending, derivatives,
+# compute, plus the API/image basics that feed them. The terminal
+# goal is "pass all tests Lavapipe can pass": groups move from
+# NOT-IN-SCOPE-YET into the tranche as the subset grows, and the
+# coverage ledger (make_ledger.py) accounts for every mustpass case
+# either way.
+#
+# Prefix notes (dEQP-VK layout at vulkan-cts-1.4.6.2):
+#   api.             API surface: info, device creation, objects,
+#                    buffer/image basics the other groups stand on.
+#   image.           Image format properties and format operations.
+#   texture.         Sampling: filtering, formats, LOD/bias, mipmap
+#                    generation, texel buffers, compressed formats.
+#   pipeline.        Graphics pipelines — includes the blend.*
+#                    groups (blending), multisample.*, dynamic
+#                    state, derivative.* (explicit/implicit
+#                    derivatives), and the monolithic/
+#                    pipeline_library variants of all of them.
+#   fragment_operations. Fragment-stage operations: early
+#                    fragment tests, discard, interlock.
+#                    (There is no dEQP-VK.fragment_shader.* group
+#                    at CTS 1.4.6.2; derivative cases live under
+#                    pipeline.*.derivative.* and texture.*.)
+#   glsl.            GLSL->SPIR-V shader semantics, incl. derivative
+#                    and texture-function coverage.
+#   compute.         Compute dispatch, basic and specialised.
+#   draw.            Draw calls, dynamic rendering entry points.
+#   query_pool.      Occlusion/timestamp query basics.
+dEQP-VK.api.
+dEQP-VK.image.
+dEQP-VK.texture.
+dEQP-VK.pipeline.
+dEQP-VK.fragment_operations.
+dEQP-VK.glsl.
+dEQP-VK.compute.
+dEQP-VK.draw.
+dEQP-VK.query_pool.

@@ -1,0 +1,2 @@
+# LGPU-owned curation skips (regexes, one per line), applied
+# together with mesa-lvp-skips.txt. Empty at Phase-1 seeding.

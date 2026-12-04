@@ -1,0 +1,3 @@
+# LGPU-owned per-case decline expectations (sim arm). Empty at
+# Phase-1 seeding: every case is expected to decline zero
+# shaders until a run records otherwise. Format: case,N.

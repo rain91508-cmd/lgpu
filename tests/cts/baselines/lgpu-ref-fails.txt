@@ -1,0 +1,3 @@
+# LGPU-owned reference-arm baseline. Empty at Phase-1 seeding:
+# the Mesa prior (mesa-lvp-fails.txt) is the expectation until
+# this suite records its own. Format: case,Verdict per line.

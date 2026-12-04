@@ -1,0 +1,4 @@
+# LGPU-owned sim-vs-reference divergences. Empty at Phase-1
+# seeding: the first CI run surfaces the true divergences in
+# its coverage ledger; they become baseline only by being
+# recorded here after review. Format: case,RefVerdict,SimVerdict.

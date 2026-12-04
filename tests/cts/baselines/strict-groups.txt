@@ -1,0 +1,3 @@
+# Groups at zero declines, under strict mode (any decline
+# fails the run). Empty at Phase-1 seeding: no group has
+# reached zero yet. One group prefix per line.
