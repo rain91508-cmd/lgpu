@@ -26,8 +26,8 @@ PREFIX="$3"
 export PATH="$LLVM_HOME/bin:$PATH"
 
 llvm-config --version
-llvm-config --targets-built | tr ' ' '\n' | grep -qx riscv64 || {
-    echo "LLVM at $LLVM_HOME has no riscv64 target" >&2; exit 1; }
+llvm-config --targets-built | tr ' ' '\n' | grep -qx RISCV || {
+    echo "LLVM at $LLVM_HOME has no RISC-V target" >&2; exit 1; }
 
 meson setup "$BUILD" "$SRC" \
     --prefix="$PREFIX" \
