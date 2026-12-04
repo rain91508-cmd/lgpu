@@ -1,0 +1,324 @@
+# CTS Phase 1 — LGPU vs Lavapipe alignment suite.
+#
+# Manually triggered (workflow_dispatch). Shape:
+#
+#   build-mesa   Build the Mesa fork's Lavapipe ICD once (LGPU sim
+#                path + LGPU_REF_SFU reference math; both arms are
+#                runtime env switches on this one build) and upload
+#                it as an artifact.
+#   build-cts    Fetch VK-GL-CTS at the PINS.yaml pin, build
+#                deqp-vk, generate the tranche caselists (20 shards)
+#                and upload both as artifacts.
+#   shard        20 matrix jobs. Each downloads the artifacts, runs
+#                its shard of the tranche on BOTH arms (reference:
+#                LGPU_SIM off; sim: LGPU_SIM=1 + LGPU_ACCT=1), and
+#                diffs against the committed baselines in
+#                tests/cts/baselines. With gate=ref (the Phase-1
+#                seeding mode) a shard fails iff the reference arm
+#                produces a result Mesa's curation did not predict;
+#                sim divergences and decline drift are recorded in
+#                the uploaded diff, not gated. With gate=all every
+#                unrecorded difference fails.
+#   aggregate    Merges all shard results, builds the coverage
+#                ledger (what was not run, and why — see
+#                tests/cts/make_ledger.py) and the proposed
+#                baselines, and fails on accounting errors.
+#
+# All sources are public repositories; no secrets are used.
+
+name: CTS Phase 1
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: "Mesa fork ref to build (branch lgpu-sim)"
+        default: "lgpu-sim"
+        required: true
+      gate:
+        description: "Baseline gate for shard jobs"
+        type: choice
+        options: [ref, all]
+        default: ref
+
+permissions:
+  contents: read
+
+env:
+  LLVM_VERSION: "20.1.8"
+  LLVM_URL: "https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/LLVM-20.1.8-Linux-X64.tar.xz"
+  SHARDS: "20"
+
+jobs:
+  build-mesa:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    outputs:
+      mesa_sha: ${{ steps.meta.outputs.mesa_sha }}
+    steps:
+      - name: Check out LGPU (harness + build scripts)
+        uses: actions/checkout@v4
+        with:
+          path: lgpu
+
+      - name: Check out the Mesa fork
+        uses: actions/checkout@v4
+        with:
+          repository: rain91508-cmd/mesa
+          ref: ${{ inputs.mesa_ref }}
+          path: mesa
+
+      - name: Record mesa commit
+        id: meta
+        run: echo "mesa_sha=$(git -C mesa rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache LLVM ${{ env.LLVM_VERSION }}
+        uses: actions/cache@v4
+        with:
+          path: llvm
+          key: llvm-${{ env.LLVM_VERSION }}-linux-x64
+
+      - name: Fetch LLVM if not cached
+        run: |
+          if [ ! -x llvm/bin/llvm-config ]; then
+            curl -fsSL "$LLVM_URL" -o llvm.tar.xz
+            mkdir -p llvm-tmp
+            tar -xJf llvm.tar.xz -C llvm-tmp --strip-components=1
+            mv llvm-tmp llvm
+          fi
+          llvm/bin/llvm-config --version
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build pkg-config bison flex glslang-tools \
+            libexpat1-dev zlib1g-dev ccache
+          python3 -m pip install --break-system-packages \
+            "meson==1.12.1" Mako
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-mesa-${{ steps.meta.outputs.mesa_sha }}
+          restore-keys: ccache-mesa-
+
+      - name: Build Lavapipe ICD
+        env:
+          LLVM_HOME: ${{ github.workspace }}/llvm
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CC: "ccache gcc"
+          CXX: "ccache g++"
+        run: |
+          lgpu/tests/cts/ci/build_mesa.sh \
+            mesa mesa-build "$GITHUB_WORKSPACE/mesa-prefix"
+
+      - name: Upload ICD artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mesa-icd
+          path: mesa-prefix
+          retention-days: 7
+
+  build-cts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    outputs:
+      cts_sha: ${{ steps.meta.outputs.cts_sha }}
+    steps:
+      - name: Check out LGPU (pins, harness, baselines)
+        uses: actions/checkout@v4
+
+      - name: Fetch VK-GL-CTS at the recorded pin
+        run: tests/cts/ci/fetch_cts.sh VK-GL-CTS
+
+      - name: Record CTS commit
+        id: meta
+        run: echo "cts_sha=$(git -C VK-GL-CTS rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-cts-${{ steps.meta.outputs.cts_sha }}
+          restore-keys: ccache-cts-
+
+      - name: Build deqp-vk
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CC: "ccache gcc"
+          CXX: "ccache g++"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ccache
+          tests/cts/ci/build_cts.sh VK-GL-CTS VK-GL-CTS-build
+
+      - name: Generate tranche caselists
+        run: |
+          python3 tests/cts/gen_caselists.py \
+            --mustpass VK-GL-CTS-build/mustpass/vk-main.txt \
+            --groups tests/cts/groups.txt \
+            --skips tests/cts/baselines/mesa-lvp-skips.txt \
+                    tests/cts/baselines/lgpu-skips.txt \
+            --shards "$SHARDS" \
+            --outdir caselists
+          cp VK-GL-CTS-build/mustpass/vk-main.txt caselists/vk-main.txt
+
+      - name: Upload CTS build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cts-build
+          path: VK-GL-CTS-build
+          retention-days: 7
+
+      - name: Upload caselists artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: caselists
+          path: caselists
+          retention-days: 7
+
+  shard:
+    needs: [build-mesa, build-cts]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+                10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - name: Check out LGPU (harness + baselines)
+        uses: actions/checkout@v4
+
+      - name: Download ICD
+        uses: actions/download-artifact@v4
+        with:
+          name: mesa-icd
+          path: mesa-prefix
+
+      - name: Download CTS build
+        uses: actions/download-artifact@v4
+        with:
+          name: cts-build
+          path: VK-GL-CTS-build
+
+      - name: Download caselists
+        uses: actions/download-artifact@v4
+        with:
+          name: caselists
+          path: caselists
+
+      - name: Prepare ICD json for the extracted prefix
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan1
+          SO="$(find "$GITHUB_WORKSPACE/mesa-prefix" -name libvulkan_lvp.so | head -1)"
+          SRC_JSON="$(find "$GITHUB_WORKSPACE/mesa-prefix" -name 'lvp_icd*.json' | head -1)"
+          echo "ICD library: $SO (manifest: $SRC_JSON)"
+          echo "LVP_LIBDIR=$(dirname "$SO")" >> "$GITHUB_ENV"
+          python3 - "$SO" "$SRC_JSON" "$GITHUB_WORKSPACE/icd.json" <<'EOF'
+          import json, sys
+          api = "1.4.313"
+          if sys.argv[2]:
+              api = json.load(open(sys.argv[2]))["ICD"]["api_version"]
+          json.dump({"file_format_version": "1.0.0",
+                     "ICD": {"library_path": sys.argv[1],
+                             "api_version": api}},
+                    open(sys.argv[3], "w"))
+          EOF
+
+      - name: Run reference arm
+        run: |
+          python3 tests/cts/run_arm.py \
+            --arm ref \
+            --caselist "caselists/shard-${{ matrix.shard }}.txt" \
+            --deqp-vk "$GITHUB_WORKSPACE/VK-GL-CTS-build/external/vulkancts/modules/vulkan/deqp-vk" \
+            --cts-build-dir "$GITHUB_WORKSPACE/VK-GL-CTS-build" \
+            --icd "$GITHUB_WORKSPACE/icd.json" \
+            --ld-library-path "$LVP_LIBDIR" \
+            --out results-ref.jsonl \
+            --workdir run-ref \
+            --jobs 4
+
+      - name: Run sim arm
+        run: |
+          python3 tests/cts/run_arm.py \
+            --arm sim \
+            --caselist "caselists/shard-${{ matrix.shard }}.txt" \
+            --deqp-vk "$GITHUB_WORKSPACE/VK-GL-CTS-build/external/vulkancts/modules/vulkan/deqp-vk" \
+            --cts-build-dir "$GITHUB_WORKSPACE/VK-GL-CTS-build" \
+            --icd "$GITHUB_WORKSPACE/icd.json" \
+            --ld-library-path "$LVP_LIBDIR" \
+            --out results-sim.jsonl \
+            --workdir run-sim \
+            --jobs 4
+
+      - name: Diff against baselines
+        run: |
+          python3 tests/cts/diff_arms.py \
+            --ref results-ref.jsonl \
+            --sim results-sim.jsonl \
+            --baselines tests/cts/baselines \
+            --out-prefix diff \
+            --gate "${{ inputs.gate }}"
+
+      - name: Upload shard results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-shard-${{ matrix.shard }}
+          path: |
+            results-ref.jsonl
+            results-sim.jsonl
+            diff.json
+            run-ref/run-summary.json
+            run-sim/run-summary.json
+          retention-days: 14
+
+  aggregate:
+    needs: [build-mesa, build-cts, shard]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out LGPU (harness + baselines)
+        uses: actions/checkout@v4
+
+      - name: Download caselists (mustpass + summary)
+        uses: actions/download-artifact@v4
+        with:
+          name: caselists
+          path: caselists
+
+      - name: Download all shard results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: results-shard-*
+          path: shard-results
+
+      - name: Aggregate — ledger, full diff, proposed baselines
+        env:
+          MESA_SHA: ${{ needs.build-mesa.outputs.mesa_sha }}
+          CTS_SHA: ${{ needs.build-cts.outputs.cts_sha }}
+          GATE: ${{ inputs.gate }}
+        run: |
+          python3 tests/cts/aggregate.py \
+            --shard-results shard-results \
+            --mustpass caselists/vk-main.txt \
+            --groups tests/cts/groups.txt \
+            --baselines tests/cts/baselines \
+            --outdir aggregate-out \
+            --gate "$GATE" \
+            --meta mesa_commit="$MESA_SHA" \
+            --meta cts_commit="$CTS_SHA" \
+            --meta workflow_run="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+      - name: Upload ledger + aggregate outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-ledger
+          path: aggregate-out
+          retention-days: 30
