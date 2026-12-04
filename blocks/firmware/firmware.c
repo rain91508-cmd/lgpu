@@ -28,6 +28,7 @@
 #include "../common/lgpu_m2.h"
 #include "../common/lgpu_m4.h"
 #include "../common/lgpu_m5.h"
+#include "../common/lgpu_stream.h"
 #include "hal.h"
 
 // No libc in the bare-metal build; the two helpers we need.
@@ -79,6 +80,36 @@ static void ring_push(uint64_t ring_off, const void *entry, uint32_t sz) {
   memcpy(slots + (size_t)(head % h->n_entries) * h->entry_size, entry, sz);
   hal_fence();
   h->head = head + 1;
+}
+
+// ------------------------------------------------- stream tunnels
+/* Fabric stage 1 (docs/LGPU_Fabric_Communication_Spec.md §3.3):
+ * EXEC owns tunnel configuration. At boot, before BOOT_ACK
+ * releases the block processes, program the boot binding set —
+ * this model has one instance of each block type, so every
+ * channel type binds producer instance 0 -> consumer instance 0,
+ * at table index = channel-type id — and commit it. The set is
+ * frozen while runs execute; a rebind would write a fresh set
+ * with enable = 0 first and ring TUN_COMMIT with a new
+ * generation. */
+static void program_boot_tunnels(void) {
+  struct lgpu_tunnel_binding *tab =
+      (struct lgpu_tunnel_binding *)GPU(LGPU_GPU_OFF_TUNTAB);
+  for (uint32_t t = 0; t < LGPU_TUN_MAX; t++) {
+    memset(&tab[t], 0, sizeof(tab[t]));
+    tab[t].enable = 0;
+  }
+  hal_fence();
+  for (uint32_t t = 0; t < LGPU_TUN_NTYPES; t++) {
+    const struct lgpu_stream_type *ty = &lgpu_stream_types[t];
+    tab[t].type = t;
+    tab[t].producer = LGPU_TUN_INSTANCE(ty->producer_type, 0, 0);
+    tab[t].consumer = LGPU_TUN_INSTANCE(ty->consumer_type, 0, 0);
+    tab[t].depth = ty->depth;
+    tab[t].enable = 1;
+  }
+  hal_fence();
+  hal_reg_write(LGPU_REG_TUN_COMMIT, 1);
 }
 
 static int wait_block_status(uint32_t blk, uint32_t seq) {
@@ -355,22 +386,39 @@ static int exec2_drain_d2(void) {
         (volatile uint32_t *)GPU(setup_off + LGPU_ARENA2_STAMPS_OFF);
     if (*stamp_count) tile_has_stamps[tile_id] = 1;
   }
-  // A tile's FLUSH must be ordered after the tile's fragments in
-  // the BE ring, and fragments are produced by SH, which lags RAST
-  // by the whole warp queue. So: first wait for SH to complete
-  // every queued request (its REQ counter reaches the Q2_SH head;
-  // SH posts a warp's FRAG before counting the request), then post
-  // one FLUSH per stamped tile.
+  // FLUSH discipline (fabric stage 1): a tile's FLUSH travels
+  // the Q2_BE residue ring while its fragments travel the FRAG2
+  // stream tunnel, and nothing orders the two paths against each
+  // other — so EXEC posts FLUSH only after observing the FRAG2
+  // tunnel drained for this draw: (1) SH has completed every
+  // VS/FS request pushed to it — its REQ counter reaches the
+  // VS_DISPATCH2 + FS_STAMP2 tunnels' pushed totals, read from
+  // the fabric status mirror (SH pushes a warp's FRAG2 record
+  // before counting the request, so at that point every fragment
+  // of the draw is inside the tunnel); and (2) the tunnel's
+  // occupancy (pushed - popped in the same mirror) is zero, so
+  // BE2 has taken every fragment. BE2 polls the residue ring and
+  // the tunnel in one loop and completes each fragment before
+  // looking again, so a FLUSH posted after (2) is only ever
+  // observed after the last fragment completed; the STAT_TILES
+  // wait below then covers the flushes themselves.
   {
-    struct lgpu_ring_hdr *sh_ring =
-        (struct lgpu_ring_hdr *)GPU(LGPU_GPU_OFF_Q2_SH);
+    struct lgpu_tun_stat *ts =
+        (struct lgpu_tun_stat *)GPU(LGPU_GPU_OFF_TUNSTAT);
     struct lgpu_stats *sh_stats =
         (struct lgpu_stats *)GPU(LGPU_GPU_OFF_STATS + 128 * LGPU_BLK_SH);
     volatile uint64_t *sh_req = &sh_stats->c[LGPU_STAT_REQ];
-    const uint32_t sh_head = sh_ring->head;
+    const uint64_t sh_target =
+        ts[LGPU_TUN_VS_DISPATCH2].pushed + ts[LGPU_TUN_FS_STAMP2].pushed;
     for (uint64_t i = 0; i < 4000000000ull; i++) {
-      if (*sh_req >= sh_head) break;
+      if (*sh_req >= sh_target) break;
       if (i == 3999999999ull) { fw_fail(14); return -1; }
+    }
+    volatile uint64_t *fr_pushed = &ts[LGPU_TUN_FRAG2].pushed;
+    volatile uint64_t *fr_popped = &ts[LGPU_TUN_FRAG2].popped;
+    for (uint64_t i = 0; i < 4000000000ull; i++) {
+      if (*fr_pushed == *fr_popped) break;
+      if (i == 3999999999ull) { fw_fail(16); return -1; }
     }
   }
   for (uint32_t tile_id = 0; tile_id < LGPU_MAX_TILES; tile_id++) {
@@ -736,6 +784,7 @@ static void consume(const struct lgpu_ct_msg *m) {
 
 int main(void) {
   hal_reg_write(LGPU_REG_IRQ_MASK, 0xFFFFFFFFu);
+  program_boot_tunnels();
   hal_reg_write(LGPU_REG_FW_STATE, 1);
   hal_reg_write(LGPU_REG_BOOT_ACK, 1);
 

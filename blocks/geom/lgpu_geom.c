@@ -5,7 +5,7 @@
 //           attribute records (one vec4 slot per input location,
 //           missing components filled (0,0,0,1) — the sim VS shim's
 //           marshaling, lp_lgpu_vs.c).
-//   VS    — dispatched to the SH block (stage VS) over Q_SH; this
+//   VS    — dispatched to the SH block (stage VS) over the VS_DISPATCH1 tunnel; this
 //           block waits for the SH status register.
 //   PA    — frustum clipmask with the native unordered comparisons
 //           (lp_lgpu_vs.c), viewport transform with the fmaf
@@ -87,13 +87,10 @@ static int do_draw(const struct lgpu_geom_req *q) {
   }
   lgpu_bus_fence();
 
-  // ---- VS via SH.
-  const uint64_t sh_ring_off = LGPU_GPU_OFF_Q_SH;
-  const uint64_t sh_slots_base = sh_ring_off + sizeof(struct lgpu_ring_hdr);
-  uint32_t head = lgpu_bus_rd32(LGPU_BUS_GPU,
-      sh_ring_off + offsetof(struct lgpu_ring_hdr, head));
-  uint32_t sh_n = lgpu_bus_rd32(LGPU_BUS_GPU,
-      sh_ring_off + offsetof(struct lgpu_ring_hdr, n_entries));
+  // ---- VS via SH: the request travels the VS_DISPATCH1 stream
+  // tunnel (fabric stage 1); the doorbell rendezvous below is
+  // unchanged — GEOM still waits for SH's status to reach the
+  // dispatch seq before reading VSOUT.
   struct lgpu_sh_req sr;
   memset(&sr, 0, sizeof(sr));
   sr.stage = LGPU_SH_VS;
@@ -102,12 +99,7 @@ static int do_draw(const struct lgpu_geom_req *q) {
   sr.in_off = LGPU_GPU_OFF_VSIN;
   sr.out_off = LGPU_GPU_OFF_VSOUT;
   sr.count = q->vcount;
-  lgpu_bus_write(LGPU_BUS_GPU,
-                 sh_slots_base + (uint64_t)(head % sh_n) * sizeof(sr),
-                 &sr, sizeof(sr));
-  lgpu_bus_fence();
-  lgpu_bus_wr32(LGPU_BUS_GPU,
-                sh_ring_off + offsetof(struct lgpu_ring_hdr, head), head + 1);
+  lgpu_bus_stream_push(LGPU_TUN_VS_DISPATCH1, &sr);
   lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_SH), 7);
   for (int i = 0; i < 60000 && lgpu_bus_reg_rd(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_SH) + 4) != 7; i++) usleep(100);
   if (lgpu_bus_reg_rd(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_SH) + 4) != 7) {

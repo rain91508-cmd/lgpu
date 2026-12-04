@@ -45,8 +45,6 @@ static void stat_add(unsigned i, uint64_t d) {
 
 struct stamp_rec { uint32_t x, y, mask; };
 
-static uint64_t sh2_ring_off;
-static uint64_t sh2_slots_base;
 
 static int do_tile(const struct lgpu_rast2_req *q) {
   struct lgpu_setup_rec2 srec;
@@ -119,20 +117,11 @@ static int do_tile(const struct lgpu_rast2_req *q) {
   lgpu_bus_wr32(LGPU_BUS_GPU, q->setup_off + LGPU_ARENA2_STAMPS_OFF, n);
   lgpu_bus_fence();
 
-  const uint32_t sh2_n = lgpu_bus_rd32(LGPU_BUS_GPU,
-      sh2_ring_off + offsetof(struct lgpu_ring_hdr, n_entries));
+  // Stamps travel the FS_STAMP2 stream tunnel (fabric stage 1).
+  // The blocking push is the flow control the Q2_SH ring needed
+  // explicitly (never lap the consumer): the tunnel's FIFO depth
+  // paces RAST to SH's warp rate.
   for (uint32_t i = 0; i < n; i++) {
-    uint32_t head = lgpu_bus_rd32(LGPU_BUS_GPU,
-        sh2_ring_off + offsetof(struct lgpu_ring_hdr, head));
-    // Flow control: never lap SH's tail — an overwritten slot is a
-    // corrupted warp request. SH consumes independently, so this
-    // only paces RAST to SH's warp rate.
-    for (;;) {
-      uint32_t tail = lgpu_bus_rd32(LGPU_BUS_GPU,
-          sh2_ring_off + offsetof(struct lgpu_ring_hdr, tail));
-      if (head - tail < sh2_n - 32) break;
-      usleep(100);
-    }
     struct lgpu_sh2_req r;
     memset(&r, 0, sizeof(r));
     r.stage = LGPU_SH_FS;
@@ -159,13 +148,7 @@ static int do_tile(const struct lgpu_rast2_req *q) {
     r.facing = s->frontfacing;
     r.draw_state_off = q->draw_state_off;
     if (ds->depth_mode) r.flags |= LGPU_SH2_DEPTH;
-    lgpu_bus_write(LGPU_BUS_GPU,
-                   sh2_slots_base + (uint64_t)(head % sh2_n) * sizeof(r),
-                   &r, sizeof(r));
-    lgpu_bus_fence();
-    lgpu_bus_wr32(LGPU_BUS_GPU,
-                  sh2_ring_off + offsetof(struct lgpu_ring_hdr, head),
-                  head + 1);
+    lgpu_bus_stream_push(LGPU_TUN_FS_STAMP2, &r);
   }
   if (n) lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_SH), 100 + q->tile_id);
   stat_inc(LGPU_STAT_REQ);
@@ -184,8 +167,6 @@ int main(int argc, char **argv) {
   stats_off = LGPU_GPU_OFF_STATS + 128 * LGPU_BLK_RAST;
   const uint64_t ring_off = LGPU_GPU_OFF_Q2_RAST;
   const uint64_t slots_base = ring_off + sizeof(struct lgpu_ring_hdr);
-  sh2_ring_off = LGPU_GPU_OFF_Q2_SH;
-  sh2_slots_base = sh2_ring_off + sizeof(struct lgpu_ring_hdr);
 
   lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_RAST) + 4, 1);
   LGPU_LOG(RAST, "lgpu_rast2: ready\n");

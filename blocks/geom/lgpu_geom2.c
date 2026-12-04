@@ -9,7 +9,7 @@
 //           using the request's element list (missing components
 //           filled (0,0,0,1) — the sim VS shim's marshaling).
 //   VS    — every buffer vertex shaded once via the SH block
-//           (stage VS over Q2_SH, 32-lane warps), outputs kept in
+//           (stage VS over the VS_DISPATCH2 tunnel, 32-lane warps), outputs kept in
 //           the arena scratch for assembly.
 //   PA    — indexed / non-indexed assembly; general frustum
 //           clipping implementing draw's clip stage
@@ -72,8 +72,6 @@ static void stat_add(unsigned i, uint64_t d) {
 #define VSOUT2_OFF (LGPU_GPU_OFF_ARENA2 + 0x3D1000ull)
 #define VS_MAX_VERTS 2048  // scratch capacity (64 KiB / 32 B records)
 
-static uint64_t sh2_ring_off;
-static uint64_t sh2_slots_base;
 static uint32_t geom_seq = 100;
 
 static uint32_t clipmask(const float pos[4]) {
@@ -358,10 +356,8 @@ static void setup_tri(uint32_t prim_id, const struct cvert v_in[3],
 // ------------------------------------------------------------ draw
 static int run_vs_warp(const struct lgpu_geom2_req *q, uint32_t voff,
                        uint32_t count, uint32_t seq) {
-  uint32_t head = lgpu_bus_rd32(LGPU_BUS_GPU,
-      sh2_ring_off + offsetof(struct lgpu_ring_hdr, head));
-  uint32_t n_entries = lgpu_bus_rd32(LGPU_BUS_GPU,
-      sh2_ring_off + offsetof(struct lgpu_ring_hdr, n_entries));
+  // The request travels the VS_DISPATCH2 stream tunnel (fabric
+  // stage 1); the doorbell rendezvous below is unchanged.
   struct lgpu_sh2_req sr;
   memset(&sr, 0, sizeof(sr));
   sr.stage = LGPU_SH_VS;
@@ -370,13 +366,7 @@ static int run_vs_warp(const struct lgpu_geom2_req *q, uint32_t voff,
   sr.in_off = VSIN2_OFF + (uint64_t)voff * 32;
   sr.out_off = VSOUT2_OFF + (uint64_t)voff * 32;
   sr.count = count;
-  lgpu_bus_write(LGPU_BUS_GPU,
-                 sh2_slots_base + (uint64_t)(head % n_entries) * sizeof(sr),
-                 &sr, sizeof(sr));
-  lgpu_bus_fence();
-  lgpu_bus_wr32(LGPU_BUS_GPU,
-                sh2_ring_off + offsetof(struct lgpu_ring_hdr, head),
-                head + 1);
+  lgpu_bus_stream_push(LGPU_TUN_VS_DISPATCH2, &sr);
   lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_SH), seq);
   for (int i = 0; i < 60000 && lgpu_bus_reg_rd(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_SH) + 4) != seq; i++) usleep(100);
   if (lgpu_bus_reg_rd(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_SH) + 4) != seq) {
@@ -536,8 +526,6 @@ int main(int argc, char **argv) {
   stats_off = LGPU_GPU_OFF_STATS + 128 * LGPU_BLK_GEOM;
   const uint64_t ring_off = LGPU_GPU_OFF_Q2_GEOM;
   const uint64_t slots_base = ring_off + sizeof(struct lgpu_ring_hdr);
-  sh2_ring_off = LGPU_GPU_OFF_Q2_SH;
-  sh2_slots_base = sh2_ring_off + sizeof(struct lgpu_ring_hdr);
 
   lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_GEOM) + 4, 1);
   LGPU_LOG(GEOM, "lgpu_geom2: ready\n");

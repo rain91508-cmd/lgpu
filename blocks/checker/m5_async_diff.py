@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """m5_async_diff.py — M5 directed gate (c): RT asynchrony in SH.
 
-Drives the real SH and RT block binaries over the pinned rings
-with hand-assembled FS-stage warps (posted straight to Q2_SH, the
-records RAST2 posts) and raw RT-ring requests, mirroring the M3
-async checker's structure:
+Drives the real SH and RT block binaries over the fabric stream
+tunnels (fabric stage 1) with hand-assembled FS-stage warps
+(pushed straight to the FS_STAMP2 tunnel, the records RAST2
+posts) and raw RT_REQ tunnel requests, mirroring the M3 async
+checker's structure:
 
   P0  RT-level burst: four requests posted atomically must be in
       flight together (RT c[5] peak == 4), complete out of order
@@ -51,10 +52,23 @@ R_MAGIC, R_VERSION, R_BLOCK_DB = 0x000, 0x004, 0x040
 BLK_SH, BLK_RT = 4, 7
 
 OFF_STATS = 0x2200000
-OFF_Q2_SH = 0x2320000
-OFF_Q2_BE = 0x25C0000
-OFF_RTREQ = 0x3F50000
-OFF_RTRESP = 0x3F70000
+# Fabric stream tunnels (lgpu_stream.h; fabric stage 1): the
+# checker drives tunnels through the fabric backing file
+# directly (layout pinned in lgpu_stream.h) and plays the
+# firmware's configuration role — bindings programmed into the
+# GPU image, committed via TUN_COMMIT before the blocks launch.
+FAB_HDR_SIZE = 4096
+FAB_STATE_OFF = 64
+FAB_TUN_STRIDE = 64 * 1408
+FAB_SIZE = FAB_HDR_SIZE + 24 * FAB_TUN_STRIDE
+OFF_TUNTAB = 0x3FF3000
+OFF_TUNSTAT = 0x3FF4000
+REG_TUN_COMMIT = 0x114
+TUN_VS_DISPATCH2, TUN_FS_STAMP2, TUN_FRAG2 = 3, 4, 5
+TUN_RT_REQ, TUN_RT_RESP = 8, 9
+BLK_GEOM, BLK_RAST, BLK_SH, BLK_BE, BLK_RT_ID = 2, 3, 4, 6, 7
+TUN_DEPTHS = {TUN_VS_DISPATCH2: 16, TUN_FS_STAMP2: 16,
+              TUN_FRAG2: 64, TUN_RT_REQ: 16, TUN_RT_RESP: 16}
 OFF_M5STAT = 0x3FF0000
 OFF_AS5 = 0x3FC0000
 AS5_SLOT = 0x10000
@@ -284,6 +298,53 @@ def build_scene(gpu):
 
 
 # ------------------------------------------------------------ main --
+def fab_push(fab, gmem, tun, rec):
+    depth = TUN_DEPTHS[tun]
+    head, tail = struct.unpack_from("<II", fab, FAB_STATE_OFF + tun * 16)
+    assert head - tail < depth, "tunnel full"
+    off = FAB_HDR_SIZE + tun * FAB_TUN_STRIDE + (head % depth) * len(rec)
+    fab[off:off + len(rec)] = rec
+    fab.flush()
+    struct.pack_into("<I", fab, FAB_STATE_OFF + tun * 16, head + 1)
+    fab.flush()
+    struct.pack_into("<Q", gmem, OFF_TUNSTAT + tun * 32, head + 1)
+    gmem.flush()
+
+
+def fab_push_burst(fab, gmem, tun, recs):
+    # Atomic multi-post: every record is written before the head
+    # is published once, so the consumer's ingest pass sees the
+    # whole burst together.
+    depth = TUN_DEPTHS[tun]
+    head, tail = struct.unpack_from("<II", fab, FAB_STATE_OFF + tun * 16)
+    assert head - tail + len(recs) <= depth, "tunnel burst too deep"
+    for k, rec in enumerate(recs):
+        off = FAB_HDR_SIZE + tun * FAB_TUN_STRIDE + \
+            ((head + k) % depth) * len(rec)
+        fab[off:off + len(rec)] = rec
+    fab.flush()
+    struct.pack_into("<I", fab, FAB_STATE_OFF + tun * 16,
+                     head + len(recs))
+    fab.flush()
+    struct.pack_into("<Q", gmem, OFF_TUNSTAT + tun * 32,
+                     head + len(recs))
+    gmem.flush()
+
+
+def fab_pop(fab, gmem, tun, rec_size):
+    depth = TUN_DEPTHS[tun]
+    head, tail = struct.unpack_from("<II", fab, FAB_STATE_OFF + tun * 16)
+    if head == tail:
+        return None
+    off = FAB_HDR_SIZE + tun * FAB_TUN_STRIDE + (tail % depth) * rec_size
+    rec = bytes(fab[off:off + rec_size])
+    struct.pack_into("<I", fab, FAB_STATE_OFF + tun * 16 + 4, tail + 1)
+    fab.flush()
+    struct.pack_into("<Q", gmem, OFF_TUNSTAT + tun * 32 + 8, tail + 1)
+    gmem.flush()
+    return rec
+
+
 def main():
     run_dir, blocks = sys.argv[1], sys.argv[2]
     bin_dir = os.path.join(blocks, "bin")
@@ -300,14 +361,22 @@ def main():
     reg = mmap.mmap(rf.fileno(), REG_SIZE)
     struct.pack_into("<II", reg, R_MAGIC, 0x4C475055, VERSION)
 
-    def ring(off, n, esz):
-        struct.pack_into("<IIIIII", gpu, off, RING_MAGIC, VERSION, n,
-                         esz, 0, 0)
-
-    ring(OFF_Q2_SH, 8192, 320)
-    ring(OFF_Q2_BE, 8192, 512)
-    ring(OFF_RTREQ, 64, 1088)
-    ring(OFF_RTRESP, 64, 1088)
+    # Tunnel bindings (types at their own table indices),
+    # committed before the blocks launch. No BE process runs in
+    # this checker: the driver consumes the FRAG2 tunnel itself.
+    for tun, (prod, cons) in (
+            (TUN_VS_DISPATCH2, (BLK_GEOM, BLK_SH)),
+            (TUN_FS_STAMP2, (BLK_RAST, BLK_SH)),
+            (TUN_FRAG2, (BLK_SH, BLK_BE)),
+            (TUN_RT_REQ, (BLK_SH, BLK_RT_ID)),
+            (TUN_RT_RESP, (BLK_RT_ID, BLK_SH))):
+        struct.pack_into("<8I", gpu, OFF_TUNTAB + tun * 32,
+                         tun, prod, cons, 1, TUN_DEPTHS[tun], 0, 0, 0)
+    struct.pack_into("<I", reg, REG_TUN_COMMIT, 1)
+    with open(gpu_path + ".fab", "wb") as f:
+        f.truncate(FAB_SIZE)
+    fabf = open(gpu_path + ".fab", "r+b")
+    fab = mmap.mmap(fabf.fileno(), FAB_SIZE)
 
     tlas_off = build_scene(gpu)
 
@@ -357,85 +426,62 @@ def main():
     def m5(i):
         return struct.unpack_from("<Q", gpu, OFF_M5STAT + 8 * i)[0]
 
-    def ring_head(off):
-        return struct.unpack_from("<I", gpu, off + 16)[0]
-
-    def ring_tail(off):
-        return struct.unpack_from("<I", gpu, off + 20)[0]
-
-    def write_rt_entry(slot, rid, flags, mask, ray):
-        e = OFF_RTREQ + 64 + (slot % 64) * 1088
+    def rt_entry_bytes(rid, flags, mask, ray):
+        e = bytearray(1088)
         o, tmin, d, tmax = ray
-        struct.pack_into("<IIQIII", gpu, e, RT_REQ_MAGIC, rid, tlas_off,
+        struct.pack_into("<IIQIII", e, 0, RT_REQ_MAGIC, rid, tlas_off,
                          flags, mask, 1)
-        struct.pack_into("<6f", gpu, e + 32, o[0], o[1], o[2],
+        struct.pack_into("<6f", e, 32, o[0], o[1], o[2],
                          d[0], d[1], d[2])
-        struct.pack_into("<ff", gpu, e + 32 + 24, tmin, tmax)
+        struct.pack_into("<ff", e, 32 + 24, tmin, tmax)
+        return bytes(e)
 
     def post_rt(rid, ray, flags=0x1, mask=0xFF):
-        head = ring_head(OFF_RTREQ)
-        write_rt_entry(head, rid, flags, mask, ray)
-        gpu.flush()
-        struct.pack_into("<I", gpu, OFF_RTREQ + 16, head + 1)
-        gpu.flush()
+        fab_push(fab, gpu, TUN_RT_REQ,
+                 rt_entry_bytes(rid, flags, mask, ray))
 
     def post_rt_burst(items):
-        head = ring_head(OFF_RTREQ)
-        for k, (rid, ray) in enumerate(items):
-            write_rt_entry(head + k, rid, 0x1, 0xFF, ray)
-        gpu.flush()
-        struct.pack_into("<I", gpu, OFF_RTREQ + 16, head + len(items))
-        gpu.flush()
+        fab_push_burst(fab, gpu, TUN_RT_REQ,
+                       [rt_entry_bytes(rid, 0x1, 0xFF, ray)
+                        for (rid, ray) in items])
 
     def read_rt_resps(n, timeout=60):
         out = []
         t0 = time.time()
         while len(out) < n and time.time() - t0 < timeout:
-            tail = ring_tail(OFF_RTRESP)
-            head = ring_head(OFF_RTRESP)
-            while tail < head and len(out) < n:
-                e = OFF_RTRESP + 64 + (tail % 64) * 1088
-                magic, rid, status = struct.unpack_from("<III", gpu, e)
-                hit = struct.unpack_from("<IfffIIII", gpu, e + 16)
-                out.append((rid, status, hit))
-                tail += 1
-            struct.pack_into("<I", gpu, OFF_RTRESP + 20, tail)
-            gpu.flush()
-            if len(out) < n:
+            rec = fab_pop(fab, gpu, TUN_RT_RESP, 1088)
+            if rec is None:
                 time.sleep(0.01)
+                continue
+            magic, rid, status = struct.unpack_from("<III", rec, 0)
+            hit = struct.unpack_from("<IfffIIII", rec, 16)
+            out.append((rid, status, hit))
         return out
 
-    def write_warp_entry(slot, i):
-        e = OFF_Q2_SH + 64 + (slot % 8192) * 320
-        struct.pack_into("<IIQQQIII", gpu, e, 1, 100 + i,
+    def warp_entry_bytes(i):
+        e = bytearray(320)
+        struct.pack_into("<IIQQQIII", e, 0, 1, 100 + i,
                          OFF_BUNDLE + i * 0x10000, 0, 0, 0, TILES[i], 0)
-        struct.pack_into("<III", gpu, e + 40, 0, 0, 0xFFFF)
-        struct.pack_into("<Q", gpu, e + 144, OFF_DSTATE + i * 512)
+        struct.pack_into("<III", e, 40, 0, 0, 0xFFFF)
+        struct.pack_into("<Q", e, 144, OFF_DSTATE + i * 512)
+        return bytes(e)
 
     def post_warps(idxs):
-        head = ring_head(OFF_Q2_SH)
-        for k, i in enumerate(idxs):
-            write_warp_entry(head + k, i)
-        gpu.flush()
-        struct.pack_into("<I", gpu, OFF_Q2_SH + 16, head + len(idxs))
-        gpu.flush()
+        fab_push_burst(fab, gpu, TUN_FS_STAMP2,
+                       [warp_entry_bytes(i) for i in idxs])
 
     frags = {}
 
     def drain_frags():
-        tail = ring_tail(OFF_Q2_BE)
-        head = ring_head(OFF_Q2_BE)
-        while tail < head:
-            e = OFF_Q2_BE + 64 + (tail % 8192) * 512
-            typ, tile = struct.unpack_from("<II", gpu, e)
+        while True:
+            rec = fab_pop(fab, gpu, TUN_FRAG2, 512)
+            if rec is None:
+                break
+            typ, tile = struct.unpack_from("<II", rec, 0)
             if typ == 4:
-                cols = [struct.unpack_from("<IIII", gpu,
-                                           e + 24 + 16 * l)
+                cols = [struct.unpack_from("<IIII", rec, 24 + 16 * l)
                         for l in range(16)]
                 frags.setdefault(tile, []).append(cols)
-            tail += 1
-        struct.pack_into("<I", gpu, OFF_Q2_BE + 20, tail)
-        gpu.flush()
 
     def wait_frag(tile, timeout=120):
         t0 = time.time()

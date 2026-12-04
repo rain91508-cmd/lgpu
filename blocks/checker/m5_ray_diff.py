@@ -12,7 +12,8 @@ relocates those exact bytes into the block pipeline's AS5 slots
 (patching only the instance nodes' bvh_ptr fields from reference
 VAs to slot offsets — the same relocation MEM5's flow gets from
 FE5's block-form instance array), starts the real lgpu_rt block
-binary on them, and posts the same rays over the pinned M5 rings.
+binary on them, and posts the same rays over the RT_REQ /
+RT_RESP stream tunnels (fabric stage 1).
 
 Coverage (14 rays): a clean miss; a camera-center ray; closest-hit
 ordering with two instances along one ray (5 vs 7, TOF variant);
@@ -54,13 +55,52 @@ REG_SIZE = 4096
 R_MAGIC, R_VERSION, R_BLOCK_DB = 0x000, 0x004, 0x040
 BLK_RT = 7
 
-OFF_RTREQ = 0x3F50000
-OFF_RTRESP = 0x3F70000
 OFF_AS5 = 0x3FC0000
 AS5_SLOT = 0x10000
 OFF_STATS = 0x2200000
 RING_MAGIC = 0x52494E47
 VERSION = 0x00010000
+
+# Fabric stream tunnels (lgpu_stream.h; fabric stage 1): the
+# checker drives the RT tunnels through the fabric backing file
+# directly (layout pinned in lgpu_stream.h) and plays the
+# firmware's configuration role — bindings programmed into the
+# GPU image, committed via TUN_COMMIT before the block launches.
+FAB_HDR_SIZE = 4096
+FAB_STATE_OFF = 64
+FAB_TUN_STRIDE = 64 * 1408
+FAB_SIZE = FAB_HDR_SIZE + 24 * FAB_TUN_STRIDE
+OFF_TUNTAB = 0x3FF3000
+OFF_TUNSTAT = 0x3FF4000
+REG_TUN_COMMIT = 0x114
+TUN_RT_REQ, TUN_RT_RESP = 8, 9
+BLK_SH, BLK_RT_ID = 4, 7
+
+
+def fab_push(fab, gmem, tun, depth, rec):
+    head, tail = struct.unpack_from("<II", fab, FAB_STATE_OFF + tun * 16)
+    assert head - tail < depth, "tunnel full"
+    off = FAB_HDR_SIZE + tun * FAB_TUN_STRIDE + (head % depth) * len(rec)
+    fab[off:off + len(rec)] = rec
+    fab.flush()
+    struct.pack_into("<I", fab, FAB_STATE_OFF + tun * 16, head + 1)
+    fab.flush()
+    struct.pack_into("<Q", gmem, OFF_TUNSTAT + tun * 32, head + 1)
+    gmem.flush()
+
+
+def fab_pop(fab, gmem, tun, depth, rec_size):
+    head, tail = struct.unpack_from("<II", fab, FAB_STATE_OFF + tun * 16)
+    if head == tail:
+        return None
+    off = FAB_HDR_SIZE + tun * FAB_TUN_STRIDE + (tail % depth) * rec_size
+    rec = bytes(fab[off:off + rec_size])
+    struct.pack_into("<I", fab, FAB_STATE_OFF + tun * 16 + 4, tail + 1)
+    fab.flush()
+    struct.pack_into("<Q", gmem, OFF_TUNSTAT + tun * 32 + 8, tail + 1)
+    gmem.flush()
+    return rec
+
 
 RT_REQ_MAGIC = 0x52545135
 RT_RESP_MAGIC = 0x52545235
@@ -158,9 +198,17 @@ class Rt:
         struct.pack_into("<II", self.reg, R_MAGIC, 0x4C475055, VERSION)
         self.gpuf = open(self.gpu_path, "r+b")
         self.gpu = mmap.mmap(self.gpuf.fileno(), GPU_SIZE)
-        for off in (OFF_RTREQ, OFF_RTRESP):
-            struct.pack_into("<IIIIII", self.gpu, off, RING_MAGIC,
-                             VERSION, 64, 1088, 0, 0)
+        # RT tunnel bindings (types at their own table indices),
+        # committed before the block launches.
+        for tun, (prod, cons) in ((TUN_RT_REQ, (BLK_SH, BLK_RT_ID)),
+                                  (TUN_RT_RESP, (BLK_RT_ID, BLK_SH))):
+            struct.pack_into("<8I", self.gpu, OFF_TUNTAB + tun * 32,
+                             tun, prod, cons, 1, 16, 0, 0, 0)
+        struct.pack_into("<I", self.reg, REG_TUN_COMMIT, 1)
+        with open(self.gpu_path + ".fab", "wb") as f:
+            f.truncate(FAB_SIZE)
+        self.fabf = open(self.gpu_path + ".fab", "r+b")
+        self.fab = mmap.mmap(self.fabf.fileno(), FAB_SIZE)
         self.blocks = blocks
         self.proc = None
         self.next_id = 100
@@ -208,29 +256,24 @@ class Rt:
             struct.pack_into("<ff", req, 32 + i * 32 + 24, tmin, tmax)
             active |= 1 << i
         struct.pack_into("<I", req, 24, active)
-        ring = OFF_RTREQ
-        head = struct.unpack_from("<I", self.gpu, ring + 16)[0]
-        slot = ring + 64 + (head % 64) * 1088
-        self.gpu[slot:slot + 1088] = req
-        self.gpu.flush()
-        struct.pack_into("<I", self.gpu, ring + 16, head + 1)
-        self.gpu.flush()
-        # wait for the response with this request_id
+        fab_push(self.fab, self.gpu, TUN_RT_REQ, 16, bytes(req))
+        # Wait for the response with this request_id. Posts are
+        # strictly one at a time, so the next response on the
+        # tunnel is this request's (the pre-tunnel form scanned
+        # the ring without consuming; popping is equivalent here).
         for _ in range(2000):
-            rhead = struct.unpack_from("<I", self.gpu,
-                                       OFF_RTRESP + 16)[0]
-            rtail = struct.unpack_from("<I", self.gpu,
-                                       OFF_RTRESP + 20)[0]
-            for k in range(rtail, rhead):
-                s = OFF_RTRESP + 64 + (k % 64) * 1088
-                magic, rrid, status = struct.unpack_from("<III",
-                                                         self.gpu, s)
+            resp = fab_pop(self.fab, self.gpu, TUN_RT_RESP, 16, 1088)
+            if resp is not None:
+                magic, rrid, status = struct.unpack_from("<III", resp, 0)
                 if magic == RT_RESP_MAGIC and rrid == rid:
                     hits = []
                     for ln in range(32):
                         hits.append(struct.unpack_from(
-                            "<IfffIIII", self.gpu, s + 16 + ln * 32))
+                            "<IfffIIII", resp, 16 + ln * 32))
                     return {"status": status, "hits": hits}
+                raise SystemExit(
+                    "GATE FAIL: RT response id mismatch (%d vs %d)"
+                    % (rrid, rid))
             time.sleep(0.005)
         raise SystemExit("GATE FAIL: no RT response for request %d" % rid)
 

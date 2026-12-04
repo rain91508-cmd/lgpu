@@ -57,6 +57,12 @@ enum lgpu_reg {
   LGPU_REG_FW_STATE    = 0x104,  // fw: 0 boot, 1 running, 2 error
   LGPU_REG_FW_CONSUMED = 0x108,  // fw: H2G messages consumed (count)
   LGPU_REG_FW_COMPLETED = 0x10C, // fw: completions written (count)
+  // 0x110 is reserved for LGPU_REG_WATCH_COMMIT (fabric spec §2.3,
+  // stage 2 — not yet assigned in code).
+  LGPU_REG_TUN_COMMIT   = 0x114, // fw -> fabric: tunnel binding-set
+                                 // generation; the fabric activates
+                                 // the TUNTAB set when this changes
+                                 // (fabric spec §3.3)
 };
 
 #define LGPU_REGFILE_MAGIC   0x4C475055u  // 'LGPU'

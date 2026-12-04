@@ -296,8 +296,10 @@ entries here.
 4. Emit one fragment record per covered stamp to SH: lane-order
    coverage mask, interp coefficient triples, perspective w
    triple, position z/w triples (M1; 4-channel v2 form M2).
-5. Throttle production on the deep rings (wait while head −
-   tail ≥ n_entries − 32) (M2, F-RING discipline).
+5. Throttle production: the FS_STAMP tunnel's blocking push
+   paces stamps to SH's warp rate (fabric stage 1; at M2 this
+   was the F-RING headroom discipline on the deep ring — wait
+   while head − tail ≥ n_entries − 32).
 6. INTERP: the block transports SETUP's coefficients to SH in
    the fragment record; per-lane interpolant *evaluation*
    (a0 + dadx·x + dady·y, perspective-corrected) is SH's
@@ -373,11 +375,13 @@ block shell. One block serves all three stage roles.
 
 ### TEX — samplers (GPU native process, ×cores; `blocks/tex/`)
 
-1. Serve tex requests asynchronously: ingest the ring into a
-   16-entry in-flight table, serve from a rotating cursor,
-   post responses as ring room allows — bursts complete out of
-   order by construction; correctness rides on request_id
-   (M3; synchronous form at M2 behind the same format).
+1. Serve tex requests asynchronously: ingest the TEX_REQ
+   tunnel into a 16-entry in-flight table, serve from a
+   rotating cursor, post responses to the TEX_RESP tunnel as
+   tunnel room allows — bursts complete out of order by
+   construction; correctness rides on request_id (M3;
+   synchronous form at M2 behind the same format; tunnels
+   since fabric stage 1).
 2. Bounds-check every handle (D-ISA-13): aligned to its
    descriptor size and fully inside the table's byte size;
    violations return FAULT and SH faults the warp (M2).
@@ -463,10 +467,11 @@ COMP (1), SH (8)). The function list exactly as built (M5):
    from `lvp_nir_ray_tracing.c` into a scalar C core,
    `lgpu_trav.{c,h}`).
 
-Service discipline around the list: serve the request ring
+Service discipline around the list: serve the RT_REQ tunnel
 with the M3 in-flight-table + rotating-cursor discipline
 (in-flight cap 16), complete out of order by request_id, and
-report status per request (OK / CANDIDATE / BAD_TLAS).
+report status per request (OK / CANDIDATE / BAD_TLAS)
+(tunnels since fabric stage 1).
 
 Boundaries, stated plainly: AABB (procedural) candidates and
 non-opaque any-hit flows are **not** in the built list — the

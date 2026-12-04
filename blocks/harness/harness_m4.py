@@ -44,6 +44,7 @@ import time
 
 LGPU = "/Local/chenpeng/lgpu"
 HOST_SIZE = 16 << 20
+FAB_SIZE = 4096 + 24 * 64 * 1408  # fabric backing (lgpu_stream.h LGPU_FAB_SIZE)
 GPU_SIZE = 64 << 20
 REG_SIZE = 4096
 
@@ -116,7 +117,8 @@ class Run:
         os.makedirs(self.scratch, exist_ok=True)
         os.makedirs(self.cache, exist_ok=True)
         for p, s in ((self.host_path, HOST_SIZE), (self.gpu_path, GPU_SIZE),
-                     (self.reg_path, REG_SIZE)):
+                     (self.reg_path, REG_SIZE),
+                     (self.gpu_path + ".fab", FAB_SIZE)):
             with open(p, "wb") as f:
                 f.truncate(s)
         if os.path.exists(self.audit_path):
@@ -131,10 +133,7 @@ class Run:
                              64, 128, 0, 0)
         self.init_ring(OFF_Q2_GEOM, 16, 128)
         self.init_ring(OFF_Q2_RAST, 256, 128)
-        self.init_ring(OFF_Q2_SH, 8192, 320)
         self.init_ring(OFF_Q2_BE, 8192, 512)
-        self.init_ring(OFF_Q2_TEXREQ, 64, 1408)
-        self.init_ring(OFF_Q2_TEXRESP, 64, 1024)
         self.init_ring(OFF_Q4_SH, 1024, 256)
         self.hostf = open(self.host_path, "r+b")
         self.host = mmap.mmap(self.hostf.fileno(), HOST_SIZE)

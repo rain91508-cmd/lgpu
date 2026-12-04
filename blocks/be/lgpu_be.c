@@ -201,11 +201,32 @@ int main(int argc, char **argv) {
   lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_BE) + 4, 1);
   LGPU_LOG(BE, "lgpu_be: ready\n");
   for (;;) {
+    // Work arrives on two paths (fabric stage 1): firmware
+    // requests (CLEAR) on the Q_BE residue ring below, and SH
+    // fragments on the FRAG1 stream tunnel. The residue ring is
+    // checked first each pass; whichever path produced a record,
+    // it is fully processed before the next look.
     uint32_t tail = lgpu_bus_rd32(LGPU_BUS_GPU,
         ring_off + offsetof(struct lgpu_ring_hdr, tail));
     uint32_t head = lgpu_bus_rd32(LGPU_BUS_GPU,
         ring_off + offsetof(struct lgpu_ring_hdr, head));
-    if (tail == head) { usleep(100); continue; }
+    if (tail == head) {
+      struct lgpu_be_req fr;
+      if (!lgpu_bus_stream_try_pop(LGPU_TUN_FRAG1, &fr)) {
+        usleep(100);
+        continue;
+      }
+      if (fr.type != LGPU_BE_FRAG) {
+        LGPU_ERR("lgpu_be: HARD ERROR: non-FRAG record %u on FRAG1 "
+                 "tunnel\n", fr.type);
+        stat_inc(LGPU_STAT_ERR);
+        lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_BE) + 4,
+                        0xDEAD);
+        return 1;
+      }
+      do_frag(&fr);
+      continue;
+    }
     uint32_t n_entries = lgpu_bus_rd32(LGPU_BUS_GPU,
         ring_off + offsetof(struct lgpu_ring_hdr, n_entries));
     struct lgpu_be_req r;

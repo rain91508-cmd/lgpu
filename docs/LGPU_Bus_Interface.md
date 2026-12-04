@@ -18,6 +18,14 @@ gem5-style per-module debug flags. Block semantics — offsets,
 polling behavior, statistics, output bytes — are unchanged (the
 full M5 gate chain passes: see the v2 commit).
 
+**Fabric stage 1** (2026-12-04) adds the stream-tunnel API to
+the same header (`lgpu_bus_stream_*`, below): fixed-type FIFO
+channels between block instances, programmed by the firmware
+through a binding table, moving records through fabric-private
+backing instead of a modeled space. It is an addition, not a
+change: the transactional API above is untouched, and the full
+M5 gate chain passes with the tunnels in place.
+
 ## The API
 
 Header-only: static inline functions over per-process globals.
@@ -126,6 +134,90 @@ sampler is now a calculating sampler (plain C over the
 descriptor pair), and every texel fetch is an `lgpu_bus_read`
 transaction. See the audit's 2026-12-04 revision (F3).
 
+## Stream tunnels (fabric stage 1)
+
+The fabric stream API (governing spec:
+`docs/LGPU_Fabric_Communication_Spec.md` §3; shared definitions
+in `blocks/common/lgpu_stream.h`). A **channel type** is fixed
+by the architecture — one producer block type, one consumer
+block type, one pinned record format, one scope, one FIFO
+depth. The registry (`lgpu_stream_types`, 10 types) holds
+VS_DISPATCH1 / FS_STAMP1 / FRAG1, VS_DISPATCH2 / FS_STAMP2 /
+FRAG2, TEX_REQ / TEX_RESP, RT_REQ / RT_RESP — the record
+formats are the existing `lgpu_*_req` / `lgpu_*_resp` structs,
+unchanged. A **tunnel** is one bound instance of a type: the
+firmware writes the binding table (`LGPU_GPU_OFF_TUNTAB` in
+GPU space, 32-byte bindings) with `enable = 0`, completes the
+set, and rings the commit doorbell (`LGPU_REG_TUN_COMMIT` — a
+generation counter). Bindings are frozen while a run executes;
+a tunnel's ID is its binding-table index.
+
+```c
+void     lgpu_bus_stream_push(uint32_t tunnel, const void *rec);
+void     lgpu_bus_stream_pop(uint32_t tunnel, void *rec_out);
+uint32_t lgpu_bus_stream_pop_any(const uint32_t *tunnels,
+                                 uint32_t n, void *rec_out);
+/* non-blocking forms: 1 = transferred, 0 = full/empty/unbound */
+int      lgpu_bus_stream_try_push(uint32_t tunnel, const void *rec);
+int      lgpu_bus_stream_try_pop(uint32_t tunnel, void *rec_out);
+int      lgpu_bus_stream_try_pop_any(const uint32_t *tunnels,
+                                     uint32_t n, void *rec_out,
+                                     uint32_t *which);
+```
+
+Push blocks while the tunnel's FIFO is full and pop blocks
+while it is empty (a bounded 100 µs sleep-retry inside the
+call; the process model stays poll-based until the stage-2
+watch unit exists). `pop_any` arbitrates round-robin over the
+caller's inbound set — the scan starts after the last-served
+tunnel — and the returned tunnel id is the record's source
+identity (records carry no requester field). The `try_*` forms
+exist for callers that multiplex several concerns in one loop
+and cannot hard-block on one tunnel: SH's interpreter
+callbacks (a full TEX_REQ parks the warp instead — blocking
+there could deadlock against TEX's response push), SH's warp
+scheduler (response collection interleaved with slice
+execution; graphics input likewise), and the TEX/RT/BE service
+loops (they poll their residue concerns alongside).
+
+Tunnel records do **not** move through a modeled space. The
+FIFOs live in fabric-private shared memory: a backing file
+beside the GPU backing (`<gpu_path>.fab`), created and mapped
+by the stream layer on first use — the same file-per-space
+pattern as the modeled spaces, but no block can address it
+through `lgpu_bus_read` / `lgpu_bus_write`; only the stream
+calls reach it. The layout (header page, per-tunnel SPSC
+state, fixed-stride slot areas) is pinned in `lgpu_stream.h`
+because the Python supervisors drive tunnels through it
+directly when they impersonate a producer or consumer, exactly
+as they drove the memory rings. FIFO discipline is the rings'
+SPSC discipline: head written by the producer only, tail by
+the consumer only.
+
+Activation is lazy and idempotent. Every stream call first
+re-resolves the process's view if `LGPU_REG_TUN_COMMIT`
+changed (`lgpu_stream_sync`): the first process to observe a
+new generation claims the activation under `flock`, writing
+each bound tunnel's depth/record size into the fabric state
+(a rebind over live state resets the FIFO state wholesale —
+bindings change only on a quiesced system); a generation of 0
+means no set is active, and the try forms then report
+empty/full, so a block launched against an unconfigured
+fabric simply sees no tunnel traffic. Per-tunnel progress is
+mirrored into GPU space (`LGPU_GPU_OFF_TUNSTAT`: cumulative
+pushed/popped per tunnel, each written by its own side of the
+stream calls, plus the bound type/depth from activation), so
+the firmware can read tunnel occupancy through its DRAM
+window — EXEC's D2 drain discipline depends on it before
+posting FLUSH (fabric spec §5).
+
+Stream transfers are traced under the BUS flag as their own
+kind (`stream push` / `stream pop` lines), distinct from the
+rd/wr lines: they move no modeled-space bytes. Hard errors in
+the stream layer fault through `LGPU_ERR` like bus faults.
+Under `LGPU_NO_LOG` the stream layer's logging compiles away
+with the rest of the log layer; the mechanism is unaffected.
+
 ## Logging: module debug flags
 
 `blocks/common/lgpu_log.h` provides the model's only diagnostic
@@ -197,6 +289,13 @@ the accessor.
   read into block-local copies with `lgpu_bus_read`, processed
   locally, and published with `lgpu_bus_write`, with
   `lgpu_bus_fence()` at exactly the points the v1 code fenced.
+- **Block-to-block records** on the converted channels (fabric
+  spec §4) move through the stream calls, not through rings:
+  producers push, consumers pop or pop-any, and no block reads
+  another channel's head/tail words. The remaining rings
+  (firmware/host-posted: Q_GEOM, Q_RAST, Q2_GEOM, Q2_RAST,
+  Q4_SH, Q_BE/Q2_BE residue, CT, DMA) keep the ring discipline
+  above.
 - **Statistics** counters (`struct lgpu_stats`, u64 lanes) are
   maintained by typed 64-bit read-modify-write at
   `stats_base + offsetof(struct lgpu_stats, c) + 8*i`.

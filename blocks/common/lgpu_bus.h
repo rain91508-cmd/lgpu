@@ -32,6 +32,14 @@
  *     sampler's texture base pointers, (ii) the SH shell resolving
  *     the shader program pointer for the interpreter's fetch. No
  *     other use is permitted.
+ *   - lgpu_bus_stream_*() is the fabric stream-tunnel API
+ *     (fabric stage 1, docs/LGPU_Fabric_Communication_Spec.md
+ *     §3): fixed-type FIFO channels between block instances,
+ *     bound by the firmware through the binding table
+ *     (lgpu_stream.h). Tunnel records move through the
+ *     fabric-private backing below, never through a modeled
+ *     space, so they are not bus transactions and cannot be
+ *     reached by lgpu_bus_read/write.
  *
  * A transaction that names an unmapped space or crosses its end
  * is a hard fault (message + abort), the codebase's style.
@@ -52,15 +60,19 @@
 
 #include <fcntl.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "lgpu_block.h"
 #include "lgpu_log.h"
+#include "lgpu_stream.h"
 
 /* glibc global; declared here so the header does not depend on the
  * includer having defined _GNU_SOURCE. */
@@ -95,6 +107,38 @@ unsigned lgpu_dbg_flags = LGPU_DBG_ALL & ~(1u << LGPU_DBG_BUS);
 extern uint8_t *lgpu_bus_base[LGPU_BUS_NSPACES];
 extern size_t lgpu_bus_len[LGPU_BUS_NSPACES];
 #endif
+
+/* Stream-layer state (fabric stage 1): the GPU backing path
+ * (the fabric backing's path derives from it), the fabric
+ * mapping, the last-synced TUN_COMMIT generation, the pop-any
+ * arbitration cursor, and this process's resolved view of the
+ * binding table. Defined once per binary, like the bus bases. */
+struct lgpu_stream_view {
+  uint8_t bound;
+  uint32_t type;
+  uint32_t depth;
+  uint32_t rec_size;
+};
+#ifdef LGPU_BUS_GLOBALS
+char lgpu_bus_gpu_path[1024];
+int lgpu_stream_fd = -1;
+uint8_t *lgpu_stream_fab;
+uint32_t lgpu_stream_gen;
+uint32_t lgpu_stream_rr_last;
+struct lgpu_stream_view lgpu_stream_view[LGPU_TUN_MAX];
+#else
+extern char lgpu_bus_gpu_path[1024];
+extern int lgpu_stream_fd;
+extern uint8_t *lgpu_stream_fab;
+extern uint32_t lgpu_stream_gen;
+extern uint32_t lgpu_stream_rr_last;
+extern struct lgpu_stream_view lgpu_stream_view[LGPU_TUN_MAX];
+#endif
+
+/* Resolve this process's tunnel view against the committed
+ * binding set; defined in the LGPU_BUS_GLOBALS TU below, called
+ * at the head of every stream call. */
+void lgpu_stream_sync(void);
 
 #if defined(LGPU_BUS_GLOBALS) && !defined(LGPU_NO_LOG)
 /* The LGPU_DEBUG parse (lgpu_log.h): comma-separated module
@@ -137,6 +181,7 @@ void lgpu_bus_parse_debug(void) {
   lgpu_dbg_flags = flags;
 }
 #endif /* LGPU_BUS_GLOBALS && !LGPU_NO_LOG */
+
 
 static inline size_t lgpu_bus_space_size(int space) {
   switch (space) {
@@ -205,6 +250,12 @@ static inline void lgpu_bus_init(unsigned mask, const char *host_path,
     close(fd);
     lgpu_bus_base[s] = (uint8_t *)p;
     lgpu_bus_len[s] = size;
+  }
+  if ((mask & LGPU_BUS_MAP_GPU) && gpu_path) {
+    size_t n = strlen(gpu_path);
+    if (n >= sizeof(lgpu_bus_gpu_path))
+      lgpu_bus_fault("GPU path too long", LGPU_BUS_GPU, 0, n);
+    memcpy(lgpu_bus_gpu_path, gpu_path, n + 1);
   }
 }
 
@@ -395,4 +446,269 @@ static inline uint8_t *lgpu_bus_window(int space, uint64_t off,
   return lgpu_bus_base[space] + off;
 }
 
+
+#ifdef LGPU_BUS_GLOBALS
+/* ------------------------------------------------ stream layer
+ * Fabric stream tunnels (docs/LGPU_Fabric_Communication_Spec.md
+ * §3; shared definitions in lgpu_stream.h).
+ *
+ * The fabric backing is a file next to the GPU backing
+ * ("<gpu_path>.fab"), created and mapped here on first stream
+ * use — the same file-per-space pattern as the modeled spaces,
+ * but fabric-private: no block can address it through the bus.
+ * The binding table in GPU space (LGPU_GPU_OFF_TUNTAB) is the
+ * configuration authority; LGPU_REG_TUN_COMMIT is its doorbell.
+ * A process re-resolves its view whenever the commit value
+ * changes (lgpu_stream_sync, at the head of every stream call):
+ *
+ *   - commit == 0: no set is active. If the backing still
+ *     carries an older activation (a reused run directory), the
+ *     first observer resets it — blocks all observe this window
+ *     because the firmware commits only after they are up (the
+ *     harness releases the firmware last), so the reset lands
+ *     before any traffic of the new run.
+ *   - commit != activated_gen: activation. On a first activation
+ *     the FIFO state is already zero (fresh backing); on a
+ *     rebind over live state it resets wholesale — bindings are
+ *     frozen during a run and rebinds land on a quiesced system
+ *     (spec §3.3), so no record can be in flight. The claim is
+ *     serialized with flock so exactly one process initializes.
+ *
+ * FIFO discipline is the rings' SPSC discipline (head written
+ * by the producer only, tail by the consumer only) over the
+ * state pinned in lgpu_stream.h, so the Python supervisors can
+ * drive tunnels through the backing directly.
+ */
+static void lgpu_stream_open(void) {
+  if (lgpu_stream_fab) return;
+  if (!lgpu_bus_gpu_path[0])
+    lgpu_bus_fault("stream backing needs the GPU mapping",
+                   LGPU_BUS_GPU, 0, 0);
+  char path[sizeof(lgpu_bus_gpu_path) + 8];
+  snprintf(path, sizeof(path), "%s.fab", lgpu_bus_gpu_path);
+  int fd = open(path, O_RDWR | O_CREAT, 0666);
+  if (fd < 0) { LGPU_PERROR(path); exit(1); }
+  struct stat st;
+  if (fstat(fd, &st) != 0) { LGPU_PERROR("fstat"); exit(1); }
+  if (st.st_size != (off_t)LGPU_FAB_SIZE &&
+      ftruncate(fd, (off_t)LGPU_FAB_SIZE) != 0) {
+    LGPU_PERROR("ftruncate");
+    exit(1);
+  }
+  void *mp = mmap(NULL, LGPU_FAB_SIZE, PROT_READ | PROT_WRITE,
+                  MAP_SHARED, fd, 0);
+  if (mp == MAP_FAILED) { LGPU_PERROR("mmap"); exit(1); }
+  lgpu_stream_fd = fd;
+  lgpu_stream_fab = (uint8_t *)mp;
+}
+
+static struct lgpu_fab_tun *lgpu_stream_fabtun(uint32_t t) {
+  return (struct lgpu_fab_tun *)(void *)(lgpu_stream_fab +
+      LGPU_FAB_STATE_OFF + (size_t)t * sizeof(struct lgpu_fab_tun));
+}
+
+void lgpu_stream_sync(void) {
+  uint32_t commit = lgpu_bus_rd32(LGPU_BUS_REG, LGPU_REG_TUN_COMMIT);
+  if (commit == lgpu_stream_gen && lgpu_stream_fab) return;
+  if (commit == 0) {
+    lgpu_stream_open();
+    struct lgpu_fab_hdr *h =
+        (struct lgpu_fab_hdr *)(void *)lgpu_stream_fab;
+    if (h->magic == LGPU_FAB_MAGIC && h->activated_gen != 0) {
+      flock(lgpu_stream_fd, LOCK_EX);
+      if (h->activated_gen != 0) {
+        memset(lgpu_stream_fab + LGPU_FAB_STATE_OFF, 0,
+               LGPU_TUN_MAX * sizeof(struct lgpu_fab_tun));
+        __sync_synchronize();
+        h->activated_gen = 0;
+      }
+      flock(lgpu_stream_fd, LOCK_UN);
+    }
+    for (uint32_t t = 0; t < LGPU_TUN_MAX; t++)
+      lgpu_stream_view[t].bound = 0;
+    lgpu_stream_gen = 0;
+    return;
+  }
+  lgpu_stream_open();
+  struct lgpu_fab_hdr *h =
+      (struct lgpu_fab_hdr *)(void *)lgpu_stream_fab;
+  struct lgpu_tunnel_binding tab[LGPU_TUN_MAX];
+  lgpu_bus_read(LGPU_BUS_GPU, LGPU_GPU_OFF_TUNTAB, tab, sizeof(tab));
+  if (h->activated_gen != commit) {
+    flock(lgpu_stream_fd, LOCK_EX);
+    if (h->activated_gen != commit) {
+      if (h->magic == LGPU_FAB_MAGIC && h->activated_gen != 0)
+        memset(lgpu_stream_fab + LGPU_FAB_STATE_OFF, 0,
+               LGPU_TUN_MAX * sizeof(struct lgpu_fab_tun));
+      for (uint32_t t = 0; t < LGPU_TUN_MAX; t++) {
+        struct lgpu_fab_tun *ft = lgpu_stream_fabtun(t);
+        if (tab[t].enable && tab[t].type < LGPU_TUN_NTYPES) {
+          ft->depth = tab[t].depth;
+          ft->rec_size = lgpu_stream_types[tab[t].type].record_size;
+        } else {
+          ft->depth = 0;
+          ft->rec_size = 0;
+        }
+      }
+      __sync_synchronize();
+      h->magic = LGPU_FAB_MAGIC;
+      h->version = LGPU_FAB_VERSION;
+      h->activated_gen = commit;
+      __sync_synchronize();
+    }
+    flock(lgpu_stream_fd, LOCK_UN);
+  }
+  for (uint32_t t = 0; t < LGPU_TUN_MAX; t++) {
+    struct lgpu_stream_view *v = &lgpu_stream_view[t];
+    const uint64_t at = LGPU_GPU_OFF_TUNSTAT +
+        (uint64_t)t * sizeof(struct lgpu_tun_stat);
+    if (tab[t].enable && tab[t].type < LGPU_TUN_NTYPES) {
+      v->bound = 1;
+      v->type = tab[t].type;
+      v->depth = tab[t].depth;
+      v->rec_size = lgpu_stream_types[tab[t].type].record_size;
+      lgpu_bus_wr32(LGPU_BUS_GPU,
+                    at + offsetof(struct lgpu_tun_stat, type),
+                    tab[t].type);
+      lgpu_bus_wr32(LGPU_BUS_GPU,
+                    at + offsetof(struct lgpu_tun_stat, depth),
+                    tab[t].depth);
+    } else {
+      v->bound = 0;
+      lgpu_bus_wr32(LGPU_BUS_GPU,
+                    at + offsetof(struct lgpu_tun_stat, type),
+                    0xFFFFFFFFu);
+      lgpu_bus_wr32(LGPU_BUS_GPU,
+                    at + offsetof(struct lgpu_tun_stat, depth), 0);
+    }
+  }
+  lgpu_stream_gen = commit;
+}
+#endif /* LGPU_BUS_GLOBALS */
+
+/* ------------------------------------------------ stream tunnels
+ * The push/pop API over the fabric stream layer. A push blocks
+ * while the tunnel's FIFO is full, a pop blocks while it is
+ * empty (bounded sleep-retry inside the call, at the backstop
+ * cadence — the process model stays poll-based until the stage-2
+ * watch unit exists). The try_* forms are the non-blocking
+ * variants for callers that interleave several concerns in one
+ * loop and cannot hard-block on one tunnel: SH's interpreter
+ * callbacks (a full TEX_REQ parks the warp instead — blocking
+ * there could deadlock against TEX's response push), SH's warp
+ * scheduler (it multiplexes response collection with slice
+ * execution), and the TEX/RT/BE service loops (they poll their
+ * residue concerns alongside). They return 1 when the transfer
+ * happened, 0 when it could not (full / empty / unbound).
+ *
+ * pop_any arbitrates round-robin over the caller's inbound set
+ * (fabric arbitration, spec §3.4): the scan starts after the
+ * last-served tunnel, so no member starves. Source identity is
+ * the returned tunnel id — records carry no requester field.
+ * Stream transfers are traced under the BUS flag as their own
+ * kind ("stream push"/"stream pop"), distinct from rd/wr lines:
+ * they move no modeled-space bytes.
+ */
+#define LGPU_STREAM_POLL_US 100
+
+static inline struct lgpu_fab_tun *lgpu_stream_state(uint32_t t) {
+  return (struct lgpu_fab_tun *)(void *)(lgpu_stream_fab +
+      LGPU_FAB_STATE_OFF + (size_t)t * sizeof(struct lgpu_fab_tun));
+}
+
+static inline uint8_t *lgpu_stream_slot(uint32_t t, uint32_t idx) {
+  const struct lgpu_stream_view *v = &lgpu_stream_view[t];
+  return lgpu_stream_fab + LGPU_FAB_SLOTS_OFF +
+      (size_t)t * LGPU_FAB_TUN_STRIDE + (size_t)idx * v->rec_size;
+}
+
+/* One pop on an already-synced, bound tunnel; 0 when empty. */
+static inline int lgpu_stream_pop_one(uint32_t tunnel, void *rec_out) {
+  const struct lgpu_stream_view *v = &lgpu_stream_view[tunnel];
+  struct lgpu_fab_tun *ft = lgpu_stream_state(tunnel);
+  uint32_t tail = ft->tail;
+  if (ft->head == tail) return 0;
+  memcpy(rec_out, lgpu_stream_slot(tunnel, tail % v->depth),
+         v->rec_size);
+  __sync_synchronize();
+  ft->tail = tail + 1;
+  lgpu_bus_wr64(LGPU_BUS_GPU, LGPU_GPU_OFF_TUNSTAT +
+      (uint64_t)tunnel * sizeof(struct lgpu_tun_stat) +
+      offsetof(struct lgpu_tun_stat, popped), tail + 1);
+  LGPU_LOG(BUS, "lgpu_bus: %s stream pop tun=%u (%s) len=%u\n",
+           program_invocation_short_name, tunnel,
+           lgpu_stream_types[v->type].name, v->rec_size);
+  return 1;
+}
+
+static inline int lgpu_bus_stream_try_push(uint32_t tunnel,
+                                           const void *rec) {
+  lgpu_stream_sync();
+  if (tunnel >= LGPU_TUN_MAX || !lgpu_stream_view[tunnel].bound)
+    return 0;
+  const struct lgpu_stream_view *v = &lgpu_stream_view[tunnel];
+  struct lgpu_fab_tun *ft = lgpu_stream_state(tunnel);
+  uint32_t head = ft->head;
+  if (head - ft->tail >= v->depth) return 0;
+  memcpy(lgpu_stream_slot(tunnel, head % v->depth), rec, v->rec_size);
+  __sync_synchronize();
+  ft->head = head + 1;
+  lgpu_bus_wr64(LGPU_BUS_GPU, LGPU_GPU_OFF_TUNSTAT +
+      (uint64_t)tunnel * sizeof(struct lgpu_tun_stat) +
+      offsetof(struct lgpu_tun_stat, pushed), head + 1);
+  LGPU_LOG(BUS, "lgpu_bus: %s stream push tun=%u (%s) len=%u\n",
+           program_invocation_short_name, tunnel,
+           lgpu_stream_types[v->type].name, v->rec_size);
+  return 1;
+}
+
+static inline int lgpu_bus_stream_try_pop(uint32_t tunnel,
+                                          void *rec_out) {
+  lgpu_stream_sync();
+  if (tunnel >= LGPU_TUN_MAX || !lgpu_stream_view[tunnel].bound)
+    return 0;
+  return lgpu_stream_pop_one(tunnel, rec_out);
+}
+
+static inline int lgpu_bus_stream_try_pop_any(const uint32_t *tunnels,
+                                              uint32_t n, void *rec_out,
+                                              uint32_t *which) {
+  lgpu_stream_sync();
+  if (!n) return 0;
+  uint32_t start = 0;
+  for (uint32_t i = 0; i < n; i++)
+    if (tunnels[i] == lgpu_stream_rr_last) { start = i + 1; break; }
+  for (uint32_t k = 0; k < n; k++) {
+    uint32_t t = tunnels[(start + k) % n];
+    if (t >= LGPU_TUN_MAX || !lgpu_stream_view[t].bound) continue;
+    if (lgpu_stream_pop_one(t, rec_out)) {
+      lgpu_stream_rr_last = t;
+      *which = t;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static inline void lgpu_bus_stream_push(uint32_t tunnel,
+                                        const void *rec) {
+  while (!lgpu_bus_stream_try_push(tunnel, rec))
+    usleep(LGPU_STREAM_POLL_US);
+}
+
+static inline void lgpu_bus_stream_pop(uint32_t tunnel, void *rec_out) {
+  while (!lgpu_bus_stream_try_pop(tunnel, rec_out))
+    usleep(LGPU_STREAM_POLL_US);
+}
+
+static inline uint32_t lgpu_bus_stream_pop_any(const uint32_t *tunnels,
+                                               uint32_t n,
+                                               void *rec_out) {
+  uint32_t which = 0;
+  while (!lgpu_bus_stream_try_pop_any(tunnels, n, rec_out, &which))
+    usleep(LGPU_STREAM_POLL_US);
+  return which;
+}
+
 #endif /* LGPU_BUS_H */
+

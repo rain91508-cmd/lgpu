@@ -81,6 +81,32 @@ bit-exact, and the full M5 gate suite passes). New totals:
 MEM-API 96 / STREAM 2 / EMBED 45 / CONFIG 0 / SCAFFOLD 12
 = 155. TEX's SCAFFOLD residue is the shell's `usleep` only.
 
+Revision 2026-12-04 (stream tunnels): this revision
+accompanies fabric stage 1 — the stream tunnels of
+`docs/LGPU_Fabric_Communication_Spec.md` §3, landed as
+definitions in `blocks/common/lgpu_stream.h` and a stream layer
+in `lgpu_bus.h`. The firmware binds the ten channel types at
+boot (table + TUN_COMMIT); the converted channels of the
+fabric spec's §4 (Q_SH, Q2_SH, the TEX/RT request/response
+rings, and the FRAG halves of Q_BE/Q2_BE) no longer move as
+ring records in GPU space: producers push and consumers pop
+fabric FIFOs in fabric-private backing, and stream transfers
+are traced under the BUS flag as their own kind. The
+`lgpu_bus_stream_*` entry points are classified STREAM — by
+purpose, per the governing framing's clause (b); they are not
+counted as MEM-API even though they live in the bus header.
+STREAM thereby becomes the real inter-block mechanism: every
+block process now holds STREAM calls. TEX's and RT's shells
+also shed MEM-API entry points (their ring publication /
+consumption, with its fence and 32-bit typed sites, is
+stream-layer plumbing now): TEX 9 → 6, RT 9 → 5 at block
+level. The doorbell payloads that carried a ring head + 1
+(SH→BE, TEX→own, RT→own) now carry a per-post counter with the
+identical sequence (F5's census is amended, not resolved).
+The firmware/host-posted rings are untouched, as is the
+GEOM→SH doorbell rendezvous. New totals: MEM-API 89 /
+STREAM 15 / EMBED 45 / CONFIG 0 / SCAFFOLD 12 = 161.
+
 Governing framing (the user's): a HW block's interface must be
 clearly defined — as call arguments, return data structures, or
 external function calls. An external function call is **embedded**
@@ -142,11 +168,14 @@ builtins that carry datapath or ordering semantics
 - **MEM-API** — an `lgpu_bus_*` call: the memory interface. Stays
   an interface.
 - **STREAM** — a call whose purpose is streaming data into or out
-  of another block. (Headline result: there are **no** direct
-  streaming calls between block processes — all inter-block data
-  moves through bus-written rings. The only STREAM calls in the
-  model are the two interpreter callbacks that *originate* streams,
-  §8.)
+  of another block. (Since fabric stage 1 the class has real
+  substance: the `lgpu_bus_stream_*` calls — classified here by
+  purpose, not as MEM-API, though they live in the bus header —
+  plus the two interpreter callbacks that *originate* SH's client
+  streams, §8. The firmware/host-posted channels still move as
+  bus-written rings, MEM-API. Still no block process calls
+  another block process: tunnels are fabric resources bound by
+  the firmware, not endpoints a block can invoke.)
 - **EMBED** — becomes internal HW logic (datapath, internal data
   movement, internal cross-TU entries).
 - **CONFIG** — exists only to build/configure the datapath at
@@ -169,7 +198,10 @@ The libc names recurring in every block's main-TU object
 `lgpu_bus_init`'s mapping path (`open`/`mmap`/`close`, with
 `perror`/`exit` on failure), the `lgpu_bus_fault` path
 (`LGPU_ERR`/`abort`), and the `LGPU_DEBUG` flag parse
-(`getenv`, run once from `lgpu_bus_init`).
+(`getenv`, run once from `lgpu_bus_init`). Fabric stage 1 adds
+`flock`, `ftruncate`, and `fstat` to that plumbing list (the
+fabric backing's open/claim path in the stream layer) — same
+classification: bus plumbing, counted in no block's row.
 Per-symbol greps of each block's own sources (the attribution
 rule above) found: `open`, `mmap`, `close`, and `abort` are
 bus-only in **every** block — excluded everywhere. Since the
@@ -294,12 +326,13 @@ completed, `0xDEAD` = hard fault).
 - Produces: VS input records at `LGPU_GPU_OFF_VSIN` (VF output);
   bin-arena output at the request's `arena_off` (`struct
   lgpu_setup_rec` + `struct lgpu_tile_entry[]`, SETUP/BIN); and a
-  **synchronous VS dispatch to SH**: writes an `lgpu_sh_req`
-  (stage VS) into Q_SH, writes SH's doorbell
+  **synchronous VS dispatch to SH**: pushes an `lgpu_sh_req`
+  (stage VS) onto the VS_DISPATCH1 stream tunnel (fabric stage
+  1), writes SH's doorbell
   (`BLOCK_DB + 8*LGPU_BLK_SH` = seq 7), then spin-polls SH's
   status register for 7 (60000 × `usleep(100)` timeout → hard
-  error). The dispatch is a call in everything but form: ring
-  write (MEM-API) + doorbell (MEM-API) + blocking status poll.
+  error). The dispatch is a call in everything but form: stream
+  push (STREAM) + doorbell (MEM-API) + blocking status poll.
   Seq 7 is a GEOM-private constant (F13).
 
 ### v2 (`lgpu_geom2.c`, M2 formats, `lgpu_m2.h`)
@@ -311,15 +344,16 @@ completed, `0xDEAD` = hard fault).
 - Produces: the v2 prim arena (`LGPU_GPU_OFF_ARENA2`):
   `lgpu_setup_rec2` prim slots with tile lists and stamp-scratch
   bases, appended at the arena header's `n_prims`; VS dispatches
-  to SH over Q2_SH (`lgpu_sh2_req`) with the same
-  doorbell + status-poll rendezvous as v1, seqs from a local
-  counter starting at 100.
+  to SH over the VS_DISPATCH2 stream tunnel (`lgpu_sh2_req`)
+  with the same doorbell + status-poll rendezvous as v1, seqs
+  from a local counter starting at 100.
 
 ### External calls (per version)
 
 | Call | Class | Note |
 |---|---|---|
 | `lgpu_bus_init`, `lgpu_bus_fence`, `lgpu_bus_rd32`, `lgpu_bus_rd64`, `lgpu_bus_read`, `lgpu_bus_reg_rd`, `lgpu_bus_reg_wr`, `lgpu_bus_wr32`, `lgpu_bus_wr64`, `lgpu_bus_write` | MEM-API (10) | reg_rd used only for the SH status poll |
+| `lgpu_bus_stream_push` | STREAM (1) | the VS dispatch to SH (VS_DISPATCH1 at v1, VS_DISPATCH2 at v2) |
 | `fmaf`, `lrintf` | EMBED (2) | viewport transform + fixed-point snap (FPU datapath) |
 | `memcpy`, `memset` | EMBED (2) | record marshaling (compiler-inlined in v1; `__memcpy_chk` symbol in v2) |
 | `__builtin_ffs` | EMBED (1, v2 only) | clip-plane priority walk in `clip_tri` |
@@ -348,9 +382,9 @@ completed, `0xDEAD` = hard fault).
 - Produces: the tile's entry in the tileinfo table
   (`LGPU_GPU_OFF_TILEINFO`, `struct lgpu_tileinfo`: stamp count
   published, then state = `LGPU_TILE_OPEN`); one `lgpu_sh_req`
-  (stage FS) per covered stamp into Q_SH, carrying the interp
-  coefficient triples and facing — the INTERP data stream of the
-  partition, as ring records.
+  (stage FS) per covered stamp into the FS_STAMP1 stream tunnel,
+  carrying the interp coefficient triples and facing — the
+  INTERP data stream of the partition, as tunnel records.
 
 ### v2 (`lgpu_rast2.c`, `lgpu_m2.h`)
 
@@ -362,14 +396,17 @@ completed, `0xDEAD` = hard fault).
 - Produces: the stamp list in the prim slot's stamp scratch
   (`LGPU_ARENA2_STAMPS_OFF`: count word at +0 — the firmware's
   drain counter — records at +16); one `lgpu_sh2_req` (stage FS)
-  per covered stamp into Q2_SH, with `draw_state_off` forwarded
-  by offset and the depth flag derived from the draw state.
+  per covered stamp into the FS_STAMP2 stream tunnel (the
+  blocking push is the pacing the ring's headroom rule provided),
+  with `draw_state_off` forwarded by offset and the depth flag
+  derived from the draw state.
 
 ### External calls (each version)
 
 | Call | Class | Note |
 |---|---|---|
 | `lgpu_bus_init`, `lgpu_bus_fence`, `lgpu_bus_rd32`, `lgpu_bus_rd64`, `lgpu_bus_read`, `lgpu_bus_reg_wr`, `lgpu_bus_wr32`, `lgpu_bus_wr64`, `lgpu_bus_write` | MEM-API (9) | no register reads |
+| `lgpu_bus_stream_push` | STREAM (1) | the FS stamp stream to SH (FS_STAMP1 at v1, FS_STAMP2 at v2) |
 | `memset` | EMBED (1) | request-record zeroing (compiler-inlined; source-traced) |
 | `usleep` | SCAFFOLD (1) | block-called only: poll delays; ring ordering is `lgpu_bus_fence` (MEM-API, F11); stderr logging goes through `LGPU_LOG` and is not counted |
 
@@ -388,9 +425,12 @@ completed, `0xDEAD` = hard fault).
 
 ### v1 (`lgpu_be.c`, `lgpu_m1.h`)
 
-- Consumes: Q_BE ring (`LGPU_GPU_OFF_Q_BE`, `struct lgpu_be_req`,
-  384 B): `LGPU_BE_CLEAR` (from the firmware) and `LGPU_BE_FRAG`
-  (from SH, one 4×4 stamp of rtwrite results).
+- Consumes: the Q_BE residue ring (`LGPU_GPU_OFF_Q_BE`,
+  `struct lgpu_be_req`, 384 B) — `LGPU_BE_CLEAR` only (from the
+  firmware) since fabric stage 1 — and the FRAG1 stream tunnel
+  (`LGPU_BE_FRAG` from SH, one 4×4 stamp of rtwrite results).
+  The residue ring is polled first each pass; whichever path
+  produced a record, it is fully processed before the next look.
 - Reads/writes: the resident tile buffers (`LGPU_GPU_OFF_TILEC`
   color, `LGPU_GPU_OFF_TILED` depth) and the framebuffer image
   (`LGPU_GPU_OFF_FB`); reads the tileinfo table (tile state,
@@ -401,10 +441,16 @@ completed, `0xDEAD` = hard fault).
 
 ### v2 (`lgpu_be2.c`, `lgpu_m2.h`)
 
-- Consumes: Q2_BE ring (`LGPU_GPU_OFF_Q2_BE`,
-  `struct lgpu_be2_req`, 512 B): `LGPU_BE2_CLEAR`, `LGPU_BE2_FRAG`
-  (with per-lane depth + `depth_mode`), `LGPU_BE2_FLUSH` (the
-  firmware's per-tile completion token).
+- Consumes: the Q2_BE residue ring (`LGPU_GPU_OFF_Q2_BE`,
+  `struct lgpu_be2_req`, 512 B) — `LGPU_BE2_CLEAR` and
+  `LGPU_BE2_FLUSH` (the firmware's per-tile completion token)
+  since fabric stage 1 — and the FRAG2 stream tunnel
+  (`LGPU_BE2_FRAG`, with per-lane depth + `depth_mode`). FLUSH
+  ordering is carried by EXEC's posting discipline (it posts
+  FLUSH only after observing the FRAG2 tunnel drained through
+  the fabric status mirror; fabric spec §5) plus the same
+  residue-first, complete-before-next-look loop discipline as
+  v1.
 - Reads/writes: tile color/depth buffers, framebuffer, and the
   depth image (`LGPU_GPU_OFF_DEPTHIMG`); ZS depth test + write
   runs in the resident tile. No tileinfo table at v2 — completion
@@ -415,6 +461,7 @@ completed, `0xDEAD` = hard fault).
 | Call | Class | Note |
 |---|---|---|
 | `lgpu_bus_init`, `lgpu_bus_copy`, `lgpu_bus_fence`, `lgpu_bus_rd32`, `lgpu_bus_rd64`, `lgpu_bus_read`, `lgpu_bus_reg_wr`, `lgpu_bus_wr32`, `lgpu_bus_wr64`, `lgpu_bus_write` | MEM-API (10) | |
+| `lgpu_bus_stream_try_pop` | STREAM (1) | the FRAG tunnel (FRAG1 at v1, FRAG2 at v2), polled beside the residue ring |
 | `memcpy` | EMBED (1) | tile load/flush row movement (symbol in v1, inlined in v2) |
 | `rintf` | EMBED (1) | UNORM pack rounding in `pack_unorm` — gallivm's nearest-even conversion; compiler-inlined in both, source-traced |
 | `usleep` | SCAFFOLD (1) | block-called only: poll delays; ring ordering is `lgpu_bus_fence` (MEM-API, F11; fence sites: 3 in v1, 1 in v2); stderr logging goes through `LGPU_LOG` and is not counted |
@@ -436,23 +483,24 @@ independent implementation, not the block's own code).
 
 - argv: `lgpu_tex <gpu_space> <regfile>`; bus mask
   `MAP_GPU | MAP_REG`.
-- Consumes: Q2_TEXREQ ring (`LGPU_GPU_OFF_Q2_TEXREQ`,
-  `struct lgpu_tex_req`, 1408 B, `lgpu_m2.h` + the M3 LOAD/STORE
-  marshaling in `lgpu_m3.h`). Requests are ingested into an
-  in-flight table (`LGPU_TEX3_INFLIGHT` = 16) and served
+- Consumes: the TEX_REQ stream tunnel (`struct lgpu_tex_req`,
+  1408 B, `lgpu_m2.h` + the M3 LOAD/STORE marshaling in
+  `lgpu_m3.h`). Requests are ingested into an in-flight table
+  (`LGPU_TEX3_INFLIGHT` = 16) and served
   newest-first-then-round-robin; responses may complete out of
   order and are matched by `request_id`.
-- Produces: Q2_TEXRESP ring (`LGPU_GPU_OFF_Q2_TEXRESP`,
-  `struct lgpu_tex_resp`, 1024 B).
+- Produces: the TEX_RESP stream tunnel (`struct lgpu_tex_resp`,
+  1024 B).
 - Reads: the image/sampler descriptor tables named per request
   (`lgpu_img_desc` 32 B, `lgpu_samp_desc` 16 B; handles are
   entry-aligned byte offsets, validated D-ISA-13-style before
   use) and texel data — all through `lgpu_bus_read`. Writes:
   texel data for `tex.store` (through `lgpu_bus_write`).
   There is no window grant in this block anymore.
-- Registers: own doorbell (`BLOCK_DB + 8*LGPU_BLK_TEX` =
-  response-ring head + 1, on each post), own status (1 = ready;
-  then the last posted `request_id`).
+- Registers: own doorbell (`BLOCK_DB + 8*LGPU_BLK_TEX` = a
+  per-post response counter — the value the response ring's
+  head + 1 carried before the tunnels — on each post), own
+  status (1 = ready; then the last posted `request_id`).
 - Stats: slot `LGPU_BLK_TEX`: REQ/ITEMS/ERR named; c[5]
   in-flight high-water, c[6] out-of-order completions, c[7]
   responses posted, c[8+funct3] per-op counts (documented across
@@ -497,7 +545,8 @@ fetch machinery is deliberately not transcribed.
 
 | Call | Class | Note |
 |---|---|---|
-| `lgpu_bus_init`, `lgpu_bus_fence`, `lgpu_bus_rd32`, `lgpu_bus_rd64`, `lgpu_bus_read`, `lgpu_bus_reg_wr`, `lgpu_bus_wr32`, `lgpu_bus_wr64`, `lgpu_bus_write` | MEM-API (9) | the `lgpu_bus_window` grant is gone with the JIT (F3 closed) |
+| `lgpu_bus_init`, `lgpu_bus_rd64`, `lgpu_bus_read`, `lgpu_bus_reg_wr`, `lgpu_bus_wr64`, `lgpu_bus_write` | MEM-API (6) | the ring-era fence/rd32/wr32 sites left with the rings — publication ordering lives inside the stream layer now (plumbing); the `lgpu_bus_window` grant is gone with the JIT (F3 closed) |
+| `lgpu_bus_stream_try_pop`, `lgpu_bus_stream_try_push` | STREAM (2) | TEX_REQ ingest (try-pop into the in-flight table); TEX_RESP response post (try-push, retried by the service loop while the tunnel is full) |
 | `lgpu_tex_sample` | EMBED (1) | the sampling datapath executing — a direct call into the block's own sampler TU |
 | `floorf`, `isnan` | EMBED (2) | tex.store UNORM rounding / NaN clamp (FPU datapath) |
 | `memcpy`, `memset`, `memcmp` | EMBED (3) | descriptor marshaling; `memcmp` is the state-cache key compare |
@@ -525,16 +574,16 @@ counted as MEM-API plumbing per the legend.
 
 - argv: `lgpu_rt <gpu_space> <regfile>`; bus mask
   `MAP_GPU | MAP_REG`.
-- Consumes: RTREQ ring (`LGPU_GPU_OFF_RTREQ`,
-  `struct lgpu_rt_req`: per-lane origin/dir/tmin/tmax, flags,
-  cull mask, TLAS offset, `request_id`). Ingested into an
-  in-flight table (`LGPU_RT_INFLIGHT` = 16) with the TEX async
-  discipline; responses may complete out of order.
-- Produces: RTRESP ring (`LGPU_GPU_OFF_RTRESP`,
-  `struct lgpu_rt_resp`: per-lane `lgpu_rt_hit` + status —
-  OK / CANDIDATE / BAD_TLAS).
-- Registers: own doorbell = response-ring head + 1 per post;
-  own status (1 = ready; then last posted `request_id`).
+- Consumes: the RT_REQ stream tunnel (`struct lgpu_rt_req`:
+  per-lane origin/dir/tmin/tmax, flags, cull mask, TLAS offset,
+  `request_id`). Ingested into an in-flight table
+  (`LGPU_RT_INFLIGHT` = 16) with the TEX async discipline;
+  responses may complete out of order.
+- Produces: the RT_RESP stream tunnel (`struct lgpu_rt_resp`:
+  per-lane `lgpu_rt_hit` + status — OK / CANDIDATE / BAD_TLAS).
+- Registers: own doorbell = a per-post response counter (the
+  value the response ring's head + 1 carried) per post; own
+  status (1 = ready; then last posted `request_id`).
 - Stats: slot `LGPU_BLK_RT`: c[0] responses posted, c[1] active
   lanes, c[2] lane hits, c[3] lane misses, c[4] fault responses,
   c[5] in-flight high-water, c[6] out-of-order completions,
@@ -581,8 +630,9 @@ the fork copy (F9).
 
 | Call | TU | Class | Note |
 |---|---|---|---|
-| `lgpu_bus_init`, `lgpu_bus_fence`, `lgpu_bus_rd32`, `lgpu_bus_rd64`, `lgpu_bus_read`, `lgpu_bus_reg_wr`, `lgpu_bus_wr32`, `lgpu_bus_wr64`, `lgpu_bus_write` | shell | MEM-API (9) | |
-| `lgpu_bus_rd32`, `lgpu_bus_rd64` | traveller | MEM-API (2) | all AS fetch (a subset of the shell's set; counted once at block level) |
+| `lgpu_bus_init`, `lgpu_bus_rd64`, `lgpu_bus_reg_wr`, `lgpu_bus_wr64` | shell | MEM-API (4) | the ring-era fence/read/typed sites left with the rings (stream-layer plumbing now) |
+| `lgpu_bus_stream_try_pop`, `lgpu_bus_stream_try_push` | shell | STREAM (2) | RT_REQ ingest (try-pop into the in-flight table); RT_RESP response post (try-push, retried while the tunnel is full) |
+| `lgpu_bus_rd32`, `lgpu_bus_rd64` | traveller | MEM-API (2) | all AS fetch (rd64 is in the shell's set, rd32 is the traveller's alone; block-level MEM-API union is 5) |
 | `lgpu_trav_query` | shell→trav | EMBED (1) | internal cross-TU entry; the traveller core is the RT datapath |
 | `fmaxf`, `fminf` | traveller | EMBED (2) | slab-test datapath |
 | `memcpy`, `memset` | both | EMBED (2) | hit-record copy; request/response zeroing |
@@ -593,34 +643,42 @@ the fork copy (F9).
 Two TUs: the block shell and the Xlgpu warp interpreter
 (extracted from the Mesa fork at M1; the block copy has since
 diverged by the M3 scoreboard and the bus seam). This is the
-only HW block whose internal interface is a callback surface,
-and the only one with STREAM-class calls.
+only HW block whose internal interface is a callback surface.
+(Since fabric stage 1 every block process holds STREAM-class
+calls — the stream API; SH remains the only one whose streams
+*originate* in a callback, below.)
 
 ### Process interface (shell)
 
 - argv: `lgpu_sh <gpu_space> <regfile>`; bus mask
   `MAP_GPU | MAP_REG`.
-- Consumes three rings: Q_SH (`LGPU_GPU_OFF_Q_SH`,
-  `struct lgpu_sh_req` — v1 VS/FS dispatches from GEOM/RAST),
-  Q2_SH (`LGPU_GPU_OFF_Q2_SH`, `struct lgpu_sh2_req` — v2
-  dispatches), Q4_SH (`LGPU_GPU_OFF_Q4_SH`,
-  `struct lgpu_sh4_req` — CS workgroups from the firmware).
-  Service priority per pass: v2 scheduler, then CS, then v1.
-- Produces: Q_BE (`lgpu_be_req` FRAG, v1) and Q2_BE
-  (`lgpu_be2_req` FRAG, v2) — fragment results to BE; Q2_TEXREQ
-  (tex requests, as TEX's client) and RTREQ (trace requests, as
-  RT's client); VS output records at the dispatch's `out_off`;
+- Consumes: the VS_DISPATCH1 / FS_STAMP1 tunnels
+  (`struct lgpu_sh_req` — v1 dispatches from GEOM/RAST) and the
+  VS_DISPATCH2 / FS_STAMP2 tunnels (`struct lgpu_sh2_req` — v2
+  dispatches), each generation's pair drained by one pop-any;
+  and the Q4_SH ring (`LGPU_GPU_OFF_Q4_SH`,
+  `struct lgpu_sh4_req` — CS workgroups from the firmware; a
+  memory ring still). Service priority per pass: v2 scheduler,
+  then CS, then v1.
+- Produces: the FRAG1 tunnel (`lgpu_be_req`, v1) and the FRAG2
+  tunnel (`lgpu_be2_req`, v2) — fragment results to BE; the
+  TEX_REQ tunnel (tex requests, as TEX's client) and the
+  RT_REQ tunnel (trace requests, as RT's client); VS output
+  records at the dispatch's `out_off`;
   the SHDBG directed-stamp dump (`LGPU_GPU_OFF_SHDBG`); the CS
   descriptor heap (`LGPU_GPU_OFF_CS_HEAP`); and the core-local
   CS SLM buffer (shell-private since bus v2, zeroed at
   workgroup launch — the GPU-space CS-SLM region has no
   remaining consumer).
-- Consumes (as client): Q2_TEXRESP and RTRESP rings; responses
-  are matched to resident warps by `request_id` and installed
-  into the warp state between interpreter slices.
+- Consumes (as client): the TEX_RESP and RT_RESP tunnels,
+  drained together by one pop-any in the scheduler (the
+  returned tunnel id routes each record); responses are
+  matched to resident warps by `request_id` and installed into
+  the warp state between interpreter slices.
 - Registers: own BLOCK_DB status (1 = ready; last completed
   dispatch seq; `0xDEAD` = hard error); doorbell writes to BE
-  (head + 1 per FRAG post), TEX (request_id per tex post), RT
+  (a per-post counter per FRAG post — the value the FRAG
+  rings' head + 1 carried), TEX (request_id per tex post), RT
   (request_id per trace post).
 - Stats: slot `LGPU_BLK_SH` — named REQ/ITEMS/WARPS/ERR plus
   c[8] tex sends, c[9] scoreboard parks, c[10] tex outstanding
@@ -706,16 +764,18 @@ fetch is *not* routed: the run loop dereferences
 `prog[pc / 4]` through the pointer the shell grants via
 `lgpu_bus_window` at launch (F2).
 
-The tex/trace callbacks are the model's only STREAM calls:
-each marshals the warp's op into the pinned request record
-(`lgpu_tex_req` / `lgpu_rt_req`), writes it to the target
-block's ring through the bus, rings the doorbell, and returns
-ASYNC; the response stream returns through the response rings
-and the shell's install functions (`sh3_install_response`,
-`sh5_install_response`), which write results into the warp
-state's register files and clear scoreboard bits. The callback
-is the stream's *origin*; the transport itself is MEM-API ring
-writes.
+The tex/trace callbacks are the model's originating STREAM
+calls: each marshals the warp's op into the pinned request
+record (`lgpu_tex_req` / `lgpu_rt_req`), pushes it onto the
+target block's request tunnel (the try form — a full tunnel
+parks the warp with nothing posted), rings the doorbell, and
+returns ASYNC; the response stream returns through the
+response tunnels and the shell's install functions
+(`sh3_install_response`, `sh5_install_response`), which write
+results into the warp state's register files and clear
+scoreboard bits. The callback is the stream's *origin*; since
+fabric stage 1 the transport itself is the fabric's stream API
+(STREAM), not MEM-API ring writes.
 
 ### External calls
 
@@ -725,6 +785,7 @@ writes.
 | `lp_lgpu_bus_load`, `lp_lgpu_bus_store` | interp (undefined) → shell (definition) | MEM-API (the seam) | counted at block level in the 5 above |
 | tex callback (`sh3_tex_op` via `lp_lgpu_tex_fn`) | interp→shell | STREAM (1) | originates the SH→TEX request stream |
 | trace callback (`sh5_trace_op` via `lp_lgpu_trace_fn`) | interp→shell | STREAM (1) | originates the SH→RT request stream |
+| `lgpu_bus_stream_push`, `lgpu_bus_stream_try_push`, `lgpu_bus_stream_try_pop_any` | shell | STREAM (3) | FRAG posts (blocking push, FRAG1/FRAG2); tex/trace sends (try-push, from the callbacks); response collection and graphics input (try-pop-any over the tunnel pairs) |
 | `lp_lgpu_warp_run`, `lp_lgpu_warp_run_slice` | shell→interp | EMBED (2) | internal cross-TU entries; the interpreter core is the SH datapath |
 | CSR provider (`sh_csr_read` / `sh4_csr_read` via `lp_lgpu_csr_read_fn`) | interp→shell | EMBED (1) | SH-internal state (identity/position CSRs), not a stream to another block |
 | `fma`, `fmaf`, `sqrt`, `sqrtf`, `nearbyint`, `nearbyintf`, `ceil`, `floor` | interp | EMBED (8) | FPU/SFU datapath: FMA and fsqrt instructions; the `lgpu_sfu_*` D-ISA-12 algorithms are built from `fmaf`/`nearbyintf`; `ceil`/`floor`/`nearbyint` implement fcvt rounding modes (`floor` source-traced, compiler-inlined) |
@@ -742,16 +803,16 @@ Distinct external call names per block process, by class
 | Block process | MEM-API | STREAM | EMBED | CONFIG | SCAFFOLD | Total |
 |---|---:|---:|---:|---:|---:|---:|
 | DMA (`lgpu_dma`) | 10 | 0 | 1 | 0 | 1 | 12 |
-| GEOM v1 (`lgpu_geom`) | 10 | 0 | 4 | 0 | 1 | 15 |
-| GEOM v2 (`lgpu_geom2`) | 10 | 0 | 5 | 0 | 1 | 16 |
-| RAST v1 (`lgpu_rast`) | 9 | 0 | 1 | 0 | 1 | 11 |
-| RAST v2 (`lgpu_rast2`) | 9 | 0 | 1 | 0 | 1 | 11 |
-| BE v1 (`lgpu_be`) | 10 | 0 | 2 | 0 | 1 | 13 |
-| BE v2 (`lgpu_be2`) | 10 | 0 | 2 | 0 | 1 | 13 |
-| TEX (`lgpu_tex`: shell + sampler) | 9 | 0 | 10 | 0 | 1 | 20 |
-| RT (`lgpu_rt`: shell + traveller) | 9 | 0 | 5 | 0 | 1 | 15 |
-| SH (`lgpu_sh`: shell + interpreter) | 10 | 2 | 14 | 0 | 3 | 29 |
-| **Total** | **96** | **2** | **45** | **0** | **12** | **155** |
+| GEOM v1 (`lgpu_geom`) | 10 | 1 | 4 | 0 | 1 | 16 |
+| GEOM v2 (`lgpu_geom2`) | 10 | 1 | 5 | 0 | 1 | 17 |
+| RAST v1 (`lgpu_rast`) | 9 | 1 | 1 | 0 | 1 | 12 |
+| RAST v2 (`lgpu_rast2`) | 9 | 1 | 1 | 0 | 1 | 12 |
+| BE v1 (`lgpu_be`) | 10 | 1 | 2 | 0 | 1 | 14 |
+| BE v2 (`lgpu_be2`) | 10 | 1 | 2 | 0 | 1 | 14 |
+| TEX (`lgpu_tex`: shell + sampler) | 6 | 2 | 10 | 0 | 1 | 19 |
+| RT (`lgpu_rt`: shell + traveller) | 5 | 2 | 5 | 0 | 1 | 13 |
+| SH (`lgpu_sh`: shell + interpreter) | 10 | 5 | 14 | 0 | 3 | 32 |
+| **Total** | **89** | **15** | **45** | **0** | **12** | **161** |
 
 Reading of the table:
 
@@ -763,12 +824,19 @@ Reading of the table:
   sets grew under v2 (9–10 entry points, from 3–5): the single
   pointer accessor was replaced by the typed helpers at four
   widths, the bulk primitives, and the fence — one header, a
-  wider but uniform transactional surface.
-- STREAM is nearly empty *by construction*: inter-block
-  streaming is ring records in GPU space (MEM-API writes), so
-  the only calls that originate a stream are SH's two
-  interpreter callbacks. No block process calls another block
-  process.
+  wider but uniform transactional surface. (Stage 1 narrowed
+  two sets again — TEX 6, RT 5: their shells no longer
+  publish/consume rings directly, so the fence and the 32-bit
+  typed helpers left their sets; that work is stream-layer
+  plumbing now.)
+- STREAM is now the real inter-block mechanism (fabric stage
+  1): the converted channels move as `lgpu_bus_stream_*`
+  transfers over fabric FIFOs, and every block process holds
+  STREAM calls — producers push, services try-push/try-pop,
+  SH additionally arbitrates with pop-any. The two interpreter
+  callbacks remain the only stream *origins* inside a block.
+  Still no block process calls another block process: tunnels
+  are fabric resources, bound by the firmware.
 - CONFIG is now zero (2026-12-04): it was entirely TEX's
   gallivm/LLVM JIT machinery (37 of 37), and it left with the
   JIT. What every block computes is in its source (EMBED) or
@@ -860,8 +928,10 @@ Reading of the table:
   in producer code and differ per pair: GEOM→SH doorbell =
   dispatch seq (constant 7 at v1; a counter from 100 at v2);
   RAST→SH = `100 + tile_id`, written only for non-empty tiles;
-  SH→BE = FRAG-ring head + 1; TEX→own = response
-  head + 1; SH→TEX / SH→RT = the request_id; TEX/RT status =
+  SH→BE = FRAG-ring head + 1 (a per-post counter carrying the
+  same sequence since fabric stage 1); TEX→own = response
+  head + 1 (likewise a per-post counter since stage 1);
+  SH→TEX / SH→RT = the request_id; TEX/RT status =
   last posted request_id; BE status = 55 to acknowledge CLEAR.
   No in-scope block ever *reads* a doorbell (GEOM reads SH's
   *status*); the doorbells are notifications whose only

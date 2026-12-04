@@ -5,8 +5,8 @@ against the SH BLOCK's execution of the same instruction streams.
 The 29,775-case suite (sfu_cases.h, seed 20261129 — the exact S5
 inputs and op words) is executed by the real lgpu_sh block binary:
 each op becomes a 5-instruction VS-stage bundle (flw, <sfu op>,
-fmv.x.w, sw, endpgm) run as directed Q2_SH dispatches, 32 cases
-per warp. Results are compared bit-for-bit against the D-ISA-12
+fmv.x.w, sw, endpgm) run as directed VS_DISPATCH2 tunnel
+dispatches, 32 cases per warp. Results are compared bit-for-bit against the D-ISA-12
 reference (tools/sfu_ref.py) with sfu_diff.py's exact grouping:
 in-domain, OUT-OF-DOMAIN (sin/cos |x| > pi, still compared), and
 REF-UNDEFINED (sfu_ref.py raises; tallied apart, excluded from
@@ -31,7 +31,6 @@ REG_SIZE = 4096
 R_MAGIC, R_VERSION, R_BLOCK_DB = 0x000, 0x004, 0x040
 BLK_SH = 4
 OFF_STATS = 0x2200000
-OFF_Q2_SH = 0x2320000
 OFF_BUNDLE = 0x800000
 OFF_DSTATE = 0x900000
 OFF_IN = 0xA00000
@@ -46,6 +45,35 @@ import sfu_ref  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "..", "isa"))
 import lgpu_isa as isa  # noqa: E402
+
+# Fabric stream tunnels (lgpu_stream.h; fabric stage 1): the
+# checker drives the VS_DISPATCH2 tunnel through the fabric
+# backing file directly (layout pinned in lgpu_stream.h) and
+# plays the firmware's configuration role — bindings programmed
+# into the GPU image, committed via TUN_COMMIT before the block
+# launches.
+FAB_HDR_SIZE = 4096
+FAB_STATE_OFF = 64
+FAB_TUN_STRIDE = 64 * 1408
+FAB_SIZE = FAB_HDR_SIZE + 24 * FAB_TUN_STRIDE
+OFF_TUNTAB = 0x3FF3000
+OFF_TUNSTAT = 0x3FF4000
+REG_TUN_COMMIT = 0x114
+TUN_VS_DISPATCH2 = 3
+BLK_GEOM, BLK_SH = 2, 4
+
+
+def fab_push(fab, gmem, tun, depth, rec):
+    head, tail = struct.unpack_from("<II", fab, FAB_STATE_OFF + tun * 16)
+    assert head - tail < depth, "tunnel full"
+    off = FAB_HDR_SIZE + tun * FAB_TUN_STRIDE + (head % depth) * len(rec)
+    fab[off:off + len(rec)] = rec
+    fab.flush()
+    struct.pack_into("<I", fab, FAB_STATE_OFF + tun * 16, head + 1)
+    fab.flush()
+    struct.pack_into("<Q", gmem, OFF_TUNSTAT + tun * 32, head + 1)
+    gmem.flush()
+
 
 REF_FN = {
     "rcp": sfu_ref.rcp, "rsqrt": sfu_ref.rsqrt,
@@ -99,8 +127,14 @@ def main():
     rf = open(reg_path, "r+b")
     reg = mmap.mmap(rf.fileno(), REG_SIZE)
     struct.pack_into("<II", reg, R_MAGIC, 0x4C475055, VERSION)
-    struct.pack_into("<IIIIII", gpu, OFF_Q2_SH, RING_MAGIC, VERSION,
-                     8192, 320, 0, 0)
+    # VS_DISPATCH2 binding (type at its own table index), committed.
+    struct.pack_into("<8I", gpu, OFF_TUNTAB + TUN_VS_DISPATCH2 * 32,
+                     TUN_VS_DISPATCH2, BLK_GEOM, BLK_SH, 1, 16, 0, 0, 0)
+    struct.pack_into("<I", reg, REG_TUN_COMMIT, 1)
+    with open(gpu_path + ".fab", "wb") as f:
+        f.truncate(FAB_SIZE)
+    fabf = open(gpu_path + ".fab", "r+b")
+    fab = mmap.mmap(fabf.fileno(), FAB_SIZE)
 
     ops, inputs = load_cases()
     total_cases = sum(c for _, _, _, c in ops)
@@ -145,15 +179,12 @@ def main():
                                       OFF_STATS + 128 * BLK_SH + 8 * i)[0]
 
         def post_warp(oi, count, seq):
-            head = struct.unpack_from("<I", gpu, OFF_Q2_SH + 16)[0]
-            e = OFF_Q2_SH + 64 + (head % 8192) * 320
-            struct.pack_into("<IIQQQIII", gpu, e, 0, seq,
+            rec = bytearray(320)
+            struct.pack_into("<IIQQQIII", rec, 0, 0, seq,
                              OFF_BUNDLE + oi * 0x10000, OFF_IN, OFF_OUT,
                              count, 0, 0)
-            struct.pack_into("<Q", gpu, e + 144, OFF_DSTATE)
-            gpu.flush()
-            struct.pack_into("<I", gpu, OFF_Q2_SH + 16, head + 1)
-            gpu.flush()
+            struct.pack_into("<Q", rec, 144, OFF_DSTATE)
+            fab_push(fab, gpu, TUN_VS_DISPATCH2, 16, bytes(rec))
 
         counts = {}
         mismatches = []

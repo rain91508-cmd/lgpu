@@ -1,7 +1,8 @@
 // lgpu_rt.c — the RT block (ray traversal unit), M5.
 //
 // RT is its own process (G8), consuming lgpu_rt_req work from the
-// RTREQ ring in GPU space and posting lgpu_rt_resp to RTRESP. Its
+// RT_REQ stream tunnel and posting lgpu_rt_resp to the RT_RESP
+// tunnel (fabric stage 1). Its
 // function list is traversal ONLY (the RT partition finding):
 // BVH node fetch, box (dual-AABB) test, watertight triangle test,
 // instance transform, traversal stack management, and
@@ -10,7 +11,7 @@
 // ray-query traversal builder. No build, no shading.
 //
 // Service is asynchronous, the M3/G7 discipline mirrored from the
-// TEX block: requests are ingested from the ring into an in-flight
+// TEX block: requests are ingested from the tunnel into an in-flight
 // table (LGPU_RT_INFLIGHT entries) and served from the table, so
 // requests from multiple warps are in flight concurrently and
 // responses may complete out of order across warps (newest-first
@@ -111,21 +112,12 @@ int main(int argc, char **argv) {
                   NULL, argv[1], argv[2]);
   stats_off = LGPU_GPU_OFF_STATS + 128 * LGPU_BLK_RT;
 
-  const uint64_t req_ring_off = LGPU_GPU_OFF_RTREQ;
-  const uint64_t req_slots_base = req_ring_off + sizeof(struct lgpu_ring_hdr);
-  const uint32_t req_n = lgpu_bus_rd32(LGPU_BUS_GPU,
-      req_ring_off + offsetof(struct lgpu_ring_hdr, n_entries));
-  const uint64_t resp_ring_off = LGPU_GPU_OFF_RTRESP;
-  const uint64_t resp_slots_base = resp_ring_off + sizeof(struct lgpu_ring_hdr);
-  const uint32_t resp_n = lgpu_bus_rd32(LGPU_BUS_GPU,
-      resp_ring_off + offsetof(struct lgpu_ring_hdr, n_entries));
-
   lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_RT) + 4, 1);
   LGPU_LOG(RT, "lgpu_rt: ready\n");
 
   // Async service (mirrors the TEX block, M3): an in-flight table
-  // between the rings; one request served per pass from a rotating
-  // cursor, newest-first at the start of a burst.
+  // between the tunnels; one request served per pass from a
+  // rotating cursor, newest-first at the start of a burst.
   struct rt_ent {
     int used;
     uint64_t seq;
@@ -137,24 +129,17 @@ int main(int argc, char **argv) {
   uint64_t next_seq = 0;
   unsigned serve_cursor = 0;
   int pending_post = -1;
+  uint32_t resp_posts = 0;  // responses posted (the doorbell value
+                            // is this count + 1, as the ring's
+                            // head + 1 was before the tunnels)
 
   for (;;) {
     int progress = 0;
     if (pending_post >= 0) {
-      uint32_t head = lgpu_bus_rd32(LGPU_BUS_GPU,
-          resp_ring_off + offsetof(struct lgpu_ring_hdr, head));
-      uint32_t rtail = lgpu_bus_rd32(LGPU_BUS_GPU,
-          resp_ring_off + offsetof(struct lgpu_ring_hdr, tail));
-      if (head - rtail < resp_n - 1) {
-        struct rt_ent *e = &table[pending_post];
-        lgpu_bus_write(LGPU_BUS_GPU,
-                       resp_slots_base + (uint64_t)(head % resp_n) * sizeof(e->rp),
-                       &e->rp, sizeof(e->rp));
-        lgpu_bus_fence();
-        lgpu_bus_wr32(LGPU_BUS_GPU,
-                      resp_ring_off + offsetof(struct lgpu_ring_hdr, head),
-                      head + 1);
-        lgpu_bus_reg_wr((LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_RT), head + 1);
+      struct rt_ent *e = &table[pending_post];
+      if (lgpu_bus_stream_try_push(LGPU_TUN_RT_RESP, &e->rp)) {
+        lgpu_bus_reg_wr((LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_RT),
+                        ++resp_posts);
         stat_inc(LGPU_STAT_REQ);
         lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_RT) + 4, (uint32_t)e->rq.request_id);
         e->used = 0;
@@ -167,22 +152,13 @@ int main(int argc, char **argv) {
       const int was_empty = nr_inflight == 0;
       int last_slot = -1;
       while (nr_inflight < LGPU_RT_INFLIGHT) {
-        uint32_t tail = lgpu_bus_rd32(LGPU_BUS_GPU,
-            req_ring_off + offsetof(struct lgpu_ring_hdr, tail));
-        uint32_t head = lgpu_bus_rd32(LGPU_BUS_GPU,
-            req_ring_off + offsetof(struct lgpu_ring_hdr, head));
-        if (tail == head) break;
         int slot = -1;
         for (unsigned i = 0; i < LGPU_RT_INFLIGHT; i++)
           if (!table[i].used) { slot = (int)i; break; }
         if (slot < 0) break;
-        lgpu_bus_read(LGPU_BUS_GPU,
-                      req_slots_base + (uint64_t)(tail % req_n) * sizeof(table[slot].rq),
-                      &table[slot].rq, sizeof(table[slot].rq));
-        lgpu_bus_fence();
-        lgpu_bus_wr32(LGPU_BUS_GPU,
-                      req_ring_off + offsetof(struct lgpu_ring_hdr, tail),
-                      tail + 1);
+        if (!lgpu_bus_stream_try_pop(LGPU_TUN_RT_REQ,
+                                     &table[slot].rq))
+          break;
         table[slot].used = 1;
         table[slot].seq = next_seq++;
         nr_inflight++;

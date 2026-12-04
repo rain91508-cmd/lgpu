@@ -6,9 +6,9 @@
 // lgpu-sim tip bea0d31) — see the extraction inventory in the M1
 // report; at M3 the block copy of the interpreter gains the tex
 // scoreboard (see lp_lgpu_interp.c). This file is the block shell
-// around it: it consumes lgpu_sh_req work from the Q_SH ring in
-// GPU space and re-homes every llvmpipe coupling the sim shims
-// provided:
+// around it: it consumes lgpu_sh_req work from the VS_DISPATCH1
+// / FS_STAMP1 stream tunnels (fabric stage 1) and re-homes every
+// llvmpipe coupling the sim shims provided:
 //
 //   seam (sim form)                -> M1 block form
 //   param block from lp_jit structs -> built here from the bundle +
@@ -35,7 +35,7 @@
 //
 // Outputs leave only as pinned formats: VS writes the S9 output-slot
 // array in GPU space; FS results become lgpu_be_req FRAG records on
-// the Q_BE ring.
+// the FRAG1 tunnel.
 //
 // M4 (CS path): a third service, sh4_service, consumes Q4_SH
 // workgroup requests (firmware -> SH dispatch tokens, lgpu_m4.h).
@@ -182,15 +182,14 @@ static bool sh_csr_read(void *opaque, unsigned lane, uint32_t c, uint64_t *v) {
 // not a stub. The v2 path installs the async TEX client below.
 
 // ------------------------------------------------------------ BE output
-static uint64_t be_ring_off;
-static uint64_t be_slots_base;
+// Fragments leave on the FRAG tunnels (fabric stage 1). The
+// blocking push is the flow control; the BE doorbell keeps its
+// pre-tunnel sequence (a per-post counter, the value the ring's
+// head + 1 carried).
+static uint32_t be_frag_posts;
 
 static void be_post_frag(const struct lgpu_sh_req *q,
                          const struct lp_lgpu_warp_state *w) {
-  uint32_t head = lgpu_bus_rd32(LGPU_BUS_GPU,
-      be_ring_off + offsetof(struct lgpu_ring_hdr, head));
-  uint32_t n_entries = lgpu_bus_rd32(LGPU_BUS_GPU,
-      be_ring_off + offsetof(struct lgpu_ring_hdr, n_entries));
   struct lgpu_be_req r;
   memset(&r, 0, sizeof(r));
   r.type = LGPU_BE_FRAG;
@@ -203,14 +202,9 @@ static void be_post_frag(const struct lgpu_sh_req *q,
       float f = w->rt_color[0][l][c];
       memcpy(&r.colors[l][c], &f, 4);
     }
-  lgpu_bus_write(LGPU_BUS_GPU,
-                 be_slots_base + (uint64_t)(head % n_entries) * sizeof(r),
-                 &r, sizeof(r));
-  lgpu_bus_fence();
-  lgpu_bus_wr32(LGPU_BUS_GPU,
-                be_ring_off + offsetof(struct lgpu_ring_hdr, head),
-                head + 1);
-  lgpu_bus_reg_wr((LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_BE), head + 1);
+  lgpu_bus_stream_push(LGPU_TUN_FRAG1, &r);
+  lgpu_bus_reg_wr((LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_BE),
+                  ++be_frag_posts);
 }
 
 // ------------------------------------------------------------ warp runs (v1)
@@ -324,23 +318,11 @@ static int run_fs(const struct lgpu_sh_req *q,
 }
 
 // ------------------------------------------------------------ v2 output
-static uint64_t be2_ring_off;
-static uint64_t be2_slots_base;
+static uint32_t be2_frag_posts;
 
 static void be2_post_frag(const struct lgpu_sh2_req *q,
                           const struct lp_lgpu_warp_state *w,
                           const float pos[6], uint32_t depth_mode) {
-  uint32_t n_entries = lgpu_bus_rd32(LGPU_BUS_GPU,
-      be2_ring_off + offsetof(struct lgpu_ring_hdr, n_entries));
-  uint32_t head = lgpu_bus_rd32(LGPU_BUS_GPU,
-      be2_ring_off + offsetof(struct lgpu_ring_hdr, head));
-  // Flow control: never lap BE's tail (see RAST2's Q2_SH pacing).
-  for (;;) {
-    uint32_t tail = lgpu_bus_rd32(LGPU_BUS_GPU,
-        be2_ring_off + offsetof(struct lgpu_ring_hdr, tail));
-    if (head - tail < n_entries - 32) break;
-    usleep(100);
-  }
   struct lgpu_be2_req r;
   memset(&r, 0, sizeof(r));
   r.type = LGPU_BE2_FRAG;
@@ -374,21 +356,12 @@ static void be2_post_frag(const struct lgpu_sh2_req *q,
       r.depth[l] = z;
     }
   }
-  lgpu_bus_write(LGPU_BUS_GPU,
-                 be2_slots_base + (uint64_t)(head % n_entries) * sizeof(r),
-                 &r, sizeof(r));
-  lgpu_bus_fence();
-  lgpu_bus_wr32(LGPU_BUS_GPU,
-                be2_ring_off + offsetof(struct lgpu_ring_hdr, head),
-                head + 1);
-  lgpu_bus_reg_wr((LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_BE), head + 1);
+  lgpu_bus_stream_push(LGPU_TUN_FRAG2, &r);
+  lgpu_bus_reg_wr((LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_BE),
+                  ++be2_frag_posts);
 }
 
 // ------------------------------------------------------------ M3 scheduler
-static uint64_t tex_req_ring_off;
-static uint64_t tex_req_slots_base;
-static uint64_t tex_resp_ring_off;
-static uint64_t tex_resp_slots_base;
 static uint64_t tex_next_id = 1;
 
 static uint64_t sh_box_f32_bits(uint32_t bits) {
@@ -448,13 +421,17 @@ static void sh3_hard_error(const char *what, const struct sh3_slot *s) {
 }
 
 // The interpreter's tex callback, M3 async form: marshal the warp's
-// tex op into the pinned lgpu_tex_req, post it to Q2_TEXREQ, and
-// return at once (LP_LGPU_TEXCB_ASYNC) — the interpreter marks the
-// destinations pending and the scheduler installs the response
-// when it arrives. Returns LP_LGPU_TEXCB_FULL (nothing posted)
-// when the warp's outstanding queue or the TEXREQ ring has no
-// room; the interpreter then parks the warp at the tex instruction
-// and the op is re-issued on resume. Marshaling mirrors the sim
+// tex op into the pinned lgpu_tex_req, push it to the TEX_REQ
+// tunnel, and return at once (LP_LGPU_TEXCB_ASYNC) — the
+// interpreter marks the destinations pending and the scheduler
+// installs the response when it arrives. Returns
+// LP_LGPU_TEXCB_FULL (nothing posted) when the warp's outstanding
+// queue is full or the tunnel has no room — the push is the try
+// form because this callback runs inside a warp slice: blocking
+// here could deadlock against TEX's response push, which needs
+// this block's scheduler to keep collecting. On FULL the
+// interpreter parks the warp at the tex instruction and the op
+// is re-issued on resume. Marshaling mirrors the sim
 // callback's semantics (participating lanes = active & ~exited;
 // helper lanes ride along as participating-with-dead-flag, as in
 // S3), plus the M3 LOAD/STORE forms (lgpu_m3.h).
@@ -475,18 +452,6 @@ static int sh3_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
     return LP_LGPU_TEXCB_FAULT;
   }
   if (s->tq_count >= LGPU_TEXQ_DEPTH) return LP_LGPU_TEXCB_FULL;
-  // TEXREQ ring flow control: never lap TEX's tail. TEX consumes
-  // independently, so a full ring is transient; park and retry.
-  {
-    uint32_t head = lgpu_bus_rd32(LGPU_BUS_GPU,
-        tex_req_ring_off + offsetof(struct lgpu_ring_hdr, head));
-    uint32_t tail = lgpu_bus_rd32(LGPU_BUS_GPU,
-        tex_req_ring_off + offsetof(struct lgpu_ring_hdr, tail));
-    uint32_t n_entries = lgpu_bus_rd32(LGPU_BUS_GPU,
-        tex_req_ring_off + offsetof(struct lgpu_ring_hdr, n_entries));
-    if (head - tail >= n_entries - 1)
-      return LP_LGPU_TEXCB_FULL;
-  }
   const uint32_t part = op->active & ~op->exited;
   struct lgpu_tex_req rq;
   memset(&rq, 0, sizeof(rq));
@@ -526,17 +491,8 @@ static int sh3_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
       }
     }
   }
-  uint32_t head = lgpu_bus_rd32(LGPU_BUS_GPU,
-      tex_req_ring_off + offsetof(struct lgpu_ring_hdr, head));
-  uint32_t n_entries = lgpu_bus_rd32(LGPU_BUS_GPU,
-      tex_req_ring_off + offsetof(struct lgpu_ring_hdr, n_entries));
-  lgpu_bus_write(LGPU_BUS_GPU,
-                 tex_req_slots_base + (uint64_t)(head % n_entries) * sizeof(rq),
-                 &rq, sizeof(rq));
-  lgpu_bus_fence();
-  lgpu_bus_wr32(LGPU_BUS_GPU,
-                tex_req_ring_off + offsetof(struct lgpu_ring_hdr, head),
-                head + 1);
+  if (!lgpu_bus_stream_try_push(LGPU_TUN_TEX_REQ, &rq))
+    return LP_LGPU_TEXCB_FULL;  // tunnel full: park and retry
   lgpu_bus_reg_wr((LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_TEX), (uint32_t)rq.request_id);
   stat_inc(8);  // tex sends (audit counter; LGPU_STAT order in report)
   // Outstanding high-water (the interpreter's counters increment
@@ -599,44 +555,27 @@ static void sh3_install_response(const struct lgpu_tex_resp *rp) {
   owner->wake = 1;
 }
 
-static int sh3_poll_responses(void) {
-  int n = 0;
-  const uint32_t n_entries = lgpu_bus_rd32(LGPU_BUS_GPU,
-      tex_resp_ring_off + offsetof(struct lgpu_ring_hdr, n_entries));
-  for (;;) {
-    uint32_t t = lgpu_bus_rd32(LGPU_BUS_GPU,
-        tex_resp_ring_off + offsetof(struct lgpu_ring_hdr, tail));
-    uint32_t head = lgpu_bus_rd32(LGPU_BUS_GPU,
-        tex_resp_ring_off + offsetof(struct lgpu_ring_hdr, head));
-    if (t == head) break;
-    struct lgpu_tex_resp rp;
-    lgpu_bus_read(LGPU_BUS_GPU,
-                  tex_resp_slots_base + (uint64_t)(t % n_entries) * sizeof(rp),
-                  &rp, sizeof(rp));
-    lgpu_bus_fence();
-    lgpu_bus_wr32(LGPU_BUS_GPU,
-                  tex_resp_ring_off + offsetof(struct lgpu_ring_hdr, tail),
-                  t + 1);
-    sh3_install_response(&rp);
-    n++;
-  }
-  return n;
-}
+// Response collection is one pop-any over the TEX_RESP and
+// RT_RESP tunnels (fabric stage 1): the fabric call arbitrates
+// round-robin between them and returns the source tunnel id,
+// which routes the record — response records carry no source
+// field; the tunnel is the source identity. The try form is
+// used because the scheduler interleaves collection with slice
+// execution and cannot hard-block on either tunnel. Defined
+// after sh5_install_response below.
+static int sh3_collect_responses(void);
 
 // ------------------------------------------------------------ M5: RT client
-static uint64_t rt_req_ring_off;
-static uint64_t rt_req_slots_base;
-static uint64_t rt_resp_ring_off;
-static uint64_t rt_resp_slots_base;
 static uint64_t rt_next_id = 1;
 
 // The interpreter's trace callback, M5 async form (mirrors
 // sh3_tex_op): marshal the warp's query group into the pinned
-// lgpu_rt_req, post it to RTREQ, and return at once — the
-// interpreter pends f[B..B+7] in the shared scoreboard and the
-// scheduler installs the response when it arrives, matched by
-// request_id. FULL (nothing posted) when the warp's trace queue
-// or the RTREQ ring has no room.
+// lgpu_rt_req, push it to the RT_REQ tunnel, and return at once
+// — the interpreter pends f[B..B+7] in the shared scoreboard and
+// the scheduler installs the response when it arrives, matched
+// by request_id. FULL (nothing posted) when the warp's trace
+// queue is full or the tunnel has no room (try-push, for the
+// same reason as sh3_tex_op).
 static int sh5_trace_op(void *opaque, struct lp_lgpu_warp_state *w,
                         const struct lp_lgpu_trace_op *op) {
   struct sh3_slot *s = (struct sh3_slot *)opaque;
@@ -646,18 +585,6 @@ static int sh5_trace_op(void *opaque, struct lp_lgpu_warp_state *w,
   if (s->trq_count >= LGPU_RTQ_DEPTH) {
     m5_stat_inc(offsetof(struct lgpu_m5_stat, trace_full_parks));
     return LP_LGPU_TEXCB_FULL;
-  }
-  {
-    uint32_t head = lgpu_bus_rd32(LGPU_BUS_GPU,
-        rt_req_ring_off + offsetof(struct lgpu_ring_hdr, head));
-    uint32_t tail = lgpu_bus_rd32(LGPU_BUS_GPU,
-        rt_req_ring_off + offsetof(struct lgpu_ring_hdr, tail));
-    uint32_t n_entries = lgpu_bus_rd32(LGPU_BUS_GPU,
-        rt_req_ring_off + offsetof(struct lgpu_ring_hdr, n_entries));
-    if (head - tail >= n_entries - 1) {
-      m5_stat_inc(offsetof(struct lgpu_m5_stat, trace_full_parks));
-      return LP_LGPU_TEXCB_FULL;
-    }
   }
   const uint32_t part = op->active & ~op->exited;
   // The TLAS handle and the packed query word are warp-uniform
@@ -686,17 +613,10 @@ static int sh5_trace_op(void *opaque, struct lp_lgpu_warp_state *w,
     memcpy(&rq.lanes[l].tmin, bits + 6, 4);
     memcpy(&rq.lanes[l].tmax, bits + 7, 4);
   }
-  uint32_t head = lgpu_bus_rd32(LGPU_BUS_GPU,
-      rt_req_ring_off + offsetof(struct lgpu_ring_hdr, head));
-  uint32_t n_entries = lgpu_bus_rd32(LGPU_BUS_GPU,
-      rt_req_ring_off + offsetof(struct lgpu_ring_hdr, n_entries));
-  lgpu_bus_write(LGPU_BUS_GPU,
-                 rt_req_slots_base + (uint64_t)(head % n_entries) * sizeof(rq),
-                 &rq, sizeof(rq));
-  lgpu_bus_fence();
-  lgpu_bus_wr32(LGPU_BUS_GPU,
-                rt_req_ring_off + offsetof(struct lgpu_ring_hdr, head),
-                head + 1);
+  if (!lgpu_bus_stream_try_push(LGPU_TUN_RT_REQ, &rq)) {
+    m5_stat_inc(offsetof(struct lgpu_m5_stat, trace_full_parks));
+    return LP_LGPU_TEXCB_FULL;  // tunnel full: park and retry
+  }
   lgpu_bus_reg_wr((LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_RT), rq.request_id);
   m5_stat_inc(offsetof(struct lgpu_m5_stat, trace_sends));
   {
@@ -745,25 +665,23 @@ static void sh5_install_response(const struct lgpu_rt_resp *rp) {
   owner->wake = 1;
 }
 
-static int sh5_poll_responses(void) {
+static int sh3_collect_responses(void) {
+  static const uint32_t resp_tunnels[2] = {
+    LGPU_TUN_TEX_RESP, LGPU_TUN_RT_RESP
+  };
   int n = 0;
-  const uint32_t n_entries = lgpu_bus_rd32(LGPU_BUS_GPU,
-      rt_resp_ring_off + offsetof(struct lgpu_ring_hdr, n_entries));
   for (;;) {
-    uint32_t t = lgpu_bus_rd32(LGPU_BUS_GPU,
-        rt_resp_ring_off + offsetof(struct lgpu_ring_hdr, tail));
-    uint32_t head = lgpu_bus_rd32(LGPU_BUS_GPU,
-        rt_resp_ring_off + offsetof(struct lgpu_ring_hdr, head));
-    if (t == head) break;
-    struct lgpu_rt_resp rp;
-    lgpu_bus_read(LGPU_BUS_GPU,
-                  rt_resp_slots_base + (uint64_t)(t % n_entries) * sizeof(rp),
-                  &rp, sizeof(rp));
-    lgpu_bus_fence();
-    lgpu_bus_wr32(LGPU_BUS_GPU,
-                  rt_resp_ring_off + offsetof(struct lgpu_ring_hdr, tail),
-                  t + 1);
-    sh5_install_response(&rp);
+    union {
+      struct lgpu_tex_resp tex;
+      struct lgpu_rt_resp rt;
+    } u;
+    uint32_t which = 0;
+    if (!lgpu_bus_stream_try_pop_any(resp_tunnels, 2, &u, &which))
+      break;
+    if (which == LGPU_TUN_TEX_RESP)
+      sh3_install_response(&u.tex);
+    else
+      sh5_install_response(&u.rt);
     n++;
   }
   return n;
@@ -932,37 +850,28 @@ static void sh3_commit(struct sh3_slot *s) {
 // run one slice per runnable warp, commit finished warps in
 // arrival order. Returns 1 while any v2 state exists (the caller
 // then skips the v1 path, as the M2 loop prioritized v2).
-static uint64_t sh2_ring_off;
-static uint64_t sh2_slots_base;
-
 static int sh3_service(void) {
   int any = 0;
   int progress = 0;
-  if (sh3_poll_responses()) progress = 1;
-  if (sh5_poll_responses()) progress = 1;
+  if (sh3_collect_responses()) progress = 1;
   for (unsigned i = 0; i < LGPU_SH3_SLOTS; i++)
     if (slots[i].state != SH3_FREE) any = 1;
-  // Launch.
+  // Launch: v2 graphics input arrives on the VS_DISPATCH2 and
+  // FS_STAMP2 tunnels; one pop-any over the pair (fabric
+  // round-robin; the try form — the scheduler cannot block with
+  // warps resident).
   for (;;) {
     struct sh3_slot *free_slot = NULL;
     for (unsigned i = 0; i < LGPU_SH3_SLOTS; i++)
       if (slots[i].state == SH3_FREE) { free_slot = &slots[i]; break; }
     if (!free_slot) break;
-    uint32_t tail = lgpu_bus_rd32(LGPU_BUS_GPU,
-        sh2_ring_off + offsetof(struct lgpu_ring_hdr, tail));
-    uint32_t head = lgpu_bus_rd32(LGPU_BUS_GPU,
-        sh2_ring_off + offsetof(struct lgpu_ring_hdr, head));
-    if (tail == head) break;
-    uint32_t n_entries = lgpu_bus_rd32(LGPU_BUS_GPU,
-        sh2_ring_off + offsetof(struct lgpu_ring_hdr, n_entries));
+    static const uint32_t in_tunnels[2] = {
+      LGPU_TUN_VS_DISPATCH2, LGPU_TUN_FS_STAMP2
+    };
     struct lgpu_sh2_req q;
-    lgpu_bus_read(LGPU_BUS_GPU,
-                  sh2_slots_base + (uint64_t)(tail % n_entries) * sizeof(q),
-                  &q, sizeof(q));
-    lgpu_bus_fence();
-    lgpu_bus_wr32(LGPU_BUS_GPU,
-                  sh2_ring_off + offsetof(struct lgpu_ring_hdr, tail),
-                  tail + 1);
+    uint32_t which = 0;
+    if (!lgpu_bus_stream_try_pop_any(in_tunnels, 2, &q, &which))
+      break;
     struct lgpu_bundle_hdr b;
     lgpu_bus_read(LGPU_BUS_GPU, q.bundle_off, &b, sizeof(b));
     if (b.magic != LGPU_BUNDLE_MAGIC || q.stage > LGPU_SH_FS)
@@ -1314,24 +1223,8 @@ int main(int argc, char **argv) {
     slots[i].state = SH3_FREE;
   }
 
-  const uint64_t ring_off = LGPU_GPU_OFF_Q_SH;
-  const uint64_t slots_base = ring_off + sizeof(struct lgpu_ring_hdr);
-  be_ring_off = LGPU_GPU_OFF_Q_BE;
-  be_slots_base = be_ring_off + sizeof(struct lgpu_ring_hdr);
-  sh2_ring_off = LGPU_GPU_OFF_Q2_SH;
-  sh2_slots_base = sh2_ring_off + sizeof(struct lgpu_ring_hdr);
-  be2_ring_off = LGPU_GPU_OFF_Q2_BE;
-  be2_slots_base = be2_ring_off + sizeof(struct lgpu_ring_hdr);
-  tex_req_ring_off = LGPU_GPU_OFF_Q2_TEXREQ;
-  tex_req_slots_base = tex_req_ring_off + sizeof(struct lgpu_ring_hdr);
   sh4_ring_off = LGPU_GPU_OFF_Q4_SH;
   sh4_slots_base = sh4_ring_off + sizeof(struct lgpu_ring_hdr);
-  tex_resp_ring_off = LGPU_GPU_OFF_Q2_TEXRESP;
-  tex_resp_slots_base = tex_resp_ring_off + sizeof(struct lgpu_ring_hdr);
-  rt_req_ring_off = LGPU_GPU_OFF_RTREQ;
-  rt_req_slots_base = rt_req_ring_off + sizeof(struct lgpu_ring_hdr);
-  rt_resp_ring_off = LGPU_GPU_OFF_RTRESP;
-  rt_resp_slots_base = rt_resp_ring_off + sizeof(struct lgpu_ring_hdr);
   m5_stat_off = LGPU_GPU_OFF_M5STAT;
 
   lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_SH + 4, 1);
@@ -1340,21 +1233,18 @@ int main(int argc, char **argv) {
   for (;;) {
     if (sh3_service()) continue;
     if (sh4_service()) continue;
-    uint32_t tail = lgpu_bus_rd32(LGPU_BUS_GPU,
-        ring_off + offsetof(struct lgpu_ring_hdr, tail));
-    uint32_t head = lgpu_bus_rd32(LGPU_BUS_GPU,
-        ring_off + offsetof(struct lgpu_ring_hdr, head));
-    if (tail == head) { usleep(100); continue; }
-    uint32_t n_entries = lgpu_bus_rd32(LGPU_BUS_GPU,
-        ring_off + offsetof(struct lgpu_ring_hdr, n_entries));
+    // v1 graphics input: the VS_DISPATCH1 / FS_STAMP1 tunnels,
+    // one pop-any over the pair (try form — this loop multiplexes
+    // the v2 scheduler and the CS service above).
+    static const uint32_t in1_tunnels[2] = {
+      LGPU_TUN_VS_DISPATCH1, LGPU_TUN_FS_STAMP1
+    };
     struct lgpu_sh_req q;
-    lgpu_bus_read(LGPU_BUS_GPU,
-                  slots_base + (uint64_t)(tail % n_entries) * sizeof(q),
-                  &q, sizeof(q));
-    lgpu_bus_fence();
-    lgpu_bus_wr32(LGPU_BUS_GPU,
-                  ring_off + offsetof(struct lgpu_ring_hdr, tail),
-                  tail + 1);
+    uint32_t which = 0;
+    if (!lgpu_bus_stream_try_pop_any(in1_tunnels, 2, &q, &which)) {
+      usleep(100);
+      continue;
+    }
     struct lgpu_bundle_hdr brec;
     lgpu_bus_read(LGPU_BUS_GPU, q.bundle_off, &brec, sizeof(brec));
     const struct lgpu_bundle_hdr *b = &brec;

@@ -7,7 +7,7 @@ ISA := rv64imafd_zicsr
 CFLAGS := --target=riscv64 -march=$(ISA) -mabi=lp64d -mcmodel=medany \
           -nostdlib -static -T link.ld -I.. -O2 -Wall
 
-firmware.elf: firmware.c start.S link.ld hal.h ../common/lgpu_block.h ../common/lgpu_m1.h ../common/lgpu_m2.h ../common/lgpu_m3.h ../common/lgpu_m4.h
+firmware.elf: firmware.c start.S link.ld hal.h ../common/lgpu_block.h ../common/lgpu_m1.h ../common/lgpu_m2.h ../common/lgpu_m3.h ../common/lgpu_m4.h ../common/lgpu_m5.h ../common/lgpu_stream.h
 	$(CLANG) $(CFLAGS) firmware.c start.S -o $@
 
 clean:

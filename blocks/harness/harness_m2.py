@@ -30,6 +30,7 @@ import sys
 import time
 
 HOST_SIZE = 16 << 20
+FAB_SIZE = 4096 + 24 * 64 * 1408  # fabric backing (lgpu_stream.h LGPU_FAB_SIZE)
 GPU_SIZE = 64 << 20
 REG_SIZE = 4096
 
@@ -123,7 +124,7 @@ def main():
     scratch = os.path.join(run_dir, "comp_scratch")
     os.makedirs(scratch, exist_ok=True)
     for p, s in ((host_path, HOST_SIZE), (gpu_path, GPU_SIZE),
-                 (reg_path, REG_SIZE)):
+                 (reg_path, REG_SIZE), (gpu_path + ".fab", FAB_SIZE)):
         make_file(p, s)
     if os.path.exists(audit_path):
         os.unlink(audit_path)
@@ -140,10 +141,7 @@ def main():
         struct.pack_into("<IIIIII", gpu, base, CT_MAGIC, VERSION, 64, 128, 0, 0)
     init_ring(gpu, OFF_Q2_GEOM, 16, 128)
     init_ring(gpu, OFF_Q2_RAST, 256, 128)
-    init_ring(gpu, OFF_Q2_SH, 8192, 320)
     init_ring(gpu, OFF_Q2_BE, 8192, 512)
-    init_ring(gpu, OFF_Q2_TEXREQ, 64, 1408)
-    init_ring(gpu, OFF_Q2_TEXRESP, 64, 1024)
 
     hostf = open(host_path, "r+b")
     host = mmap.mmap(hostf.fileno(), HOST_SIZE)

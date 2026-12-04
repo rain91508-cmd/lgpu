@@ -114,14 +114,9 @@ static int do_tile(const struct lgpu_rast_req *q) {
                 LGPU_TILE_OPEN);
   lgpu_bus_fence();
 
-  // Emit fragment records to SH.
-  const uint64_t sh_ring_off = LGPU_GPU_OFF_Q_SH;
-  const uint64_t sh_slots_base = sh_ring_off + sizeof(struct lgpu_ring_hdr);
-  const uint32_t sh_n = lgpu_bus_rd32(LGPU_BUS_GPU,
-      sh_ring_off + offsetof(struct lgpu_ring_hdr, n_entries));
+  // Emit fragment records to SH over the FS_STAMP1 stream tunnel
+  // (fabric stage 1); the doorbell after the loop is unchanged.
   for (uint32_t i = 0; i < n; i++) {
-    uint32_t head = lgpu_bus_rd32(LGPU_BUS_GPU,
-        sh_ring_off + offsetof(struct lgpu_ring_hdr, head));
     struct lgpu_sh_req r;
     memset(&r, 0, sizeof(r));
     r.stage = LGPU_SH_FS;
@@ -146,13 +141,7 @@ static int do_tile(const struct lgpu_rast_req *q) {
     r.pos_a0[4] = s->coef_dadx[3];
     r.pos_a0[5] = s->coef_dady[3];
     r.facing = s->frontfacing;
-    lgpu_bus_write(LGPU_BUS_GPU,
-                   sh_slots_base + (uint64_t)(head % sh_n) * sizeof(r),
-                   &r, sizeof(r));
-    lgpu_bus_fence();
-    lgpu_bus_wr32(LGPU_BUS_GPU,
-                  sh_ring_off + offsetof(struct lgpu_ring_hdr, head),
-                  head + 1);
+    lgpu_bus_stream_push(LGPU_TUN_FS_STAMP1, &r);
   }
   if (n) lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_SH), 100 + q->tile_id);
   stat_inc(LGPU_STAT_REQ);

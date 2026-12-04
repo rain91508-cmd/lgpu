@@ -13,7 +13,8 @@ cases and on some unorm conversions (Block_M2_report.md F-TEX).
 
 The driver builds a fresh GPU space: the pattern texture in the
 block pipeline's own tightly-packed layout, the pinned descriptor
-tables (D-ISA-13 forms), and the TEX rings; launches the TEX block
+tables (D-ISA-13 forms), and the TEX tunnel bindings; launches
+the TEX block
 binary standalone; and posts one lgpu_tex_req per case with all 32
 lanes at the case coordinates (identical lane coordinates give
 rho = 0, the oracle's is_lod=0 magnification semantics; SAMPLE_LOD
@@ -42,11 +43,24 @@ from tex_cases_def import CASES, SAMPLERS  # noqa: E402
 
 GPU_SIZE = 64 << 20
 REG_SIZE = 4096
-RING_MAGIC = 0x52494E47
-VERSION = 0x00010000
 
-OFF_TEXREQ = 0x29C1000
-OFF_TEXRESP = 0x29D9000
+# Fabric stream tunnels (lgpu_stream.h; fabric stage 1): the
+# checker drives the TEX_REQ / TEX_RESP tunnels through the
+# fabric backing file directly, as it drove the memory rings —
+# the layout is pinned in lgpu_stream.h. It also plays the
+# firmware's configuration role: bindings are programmed into
+# the GPU image and committed (TUN_COMMIT) before the block
+# launches, and the block's stream layer activates the set.
+FAB_HDR_SIZE = 4096
+FAB_STATE_OFF = 64
+FAB_TUN_STRIDE = 64 * 1408
+FAB_SIZE = FAB_HDR_SIZE + 24 * FAB_TUN_STRIDE
+OFF_TUNTAB = 0x3FF3000
+OFF_TUNSTAT = 0x3FF4000
+REG_TUN_COMMIT = 0x114
+TUN_TEX_REQ, TUN_TEX_RESP = 6, 7
+BLK_SH, BLK_TEX = 4, 5
+
 OFF_TEXIMG = 0x2E00000
 OFF_IMGTAB = 0x2F00000
 OFF_SAMPTAB = 0x2F10000
@@ -61,6 +75,46 @@ AUX_LEVELS, AUX_SIZE = 0, 2
 
 def fbits(x):
     return struct.unpack("<I", struct.pack("<f", x))[0]
+
+
+def write_bindings(gpu, reg, bindings):
+    for tun, (prod, cons, depth) in bindings.items():
+        struct.pack_into("<8I", gpu, OFF_TUNTAB + tun * 32,
+                         tun, prod, cons, 1, depth, 0, 0, 0)
+    struct.pack_into("<I", reg, REG_TUN_COMMIT, 1)
+
+
+def fab_push(fabf, gmf, tun, depth, rec):
+    fabf.seek(FAB_STATE_OFF + tun * 16)
+    head, tail = struct.unpack("<II", fabf.read(8))
+    assert head - tail < depth, "tunnel full"
+    fabf.seek(FAB_HDR_SIZE + tun * FAB_TUN_STRIDE +
+              (head % depth) * len(rec))
+    fabf.write(rec)
+    fabf.flush()
+    fabf.seek(FAB_STATE_OFF + tun * 16)
+    fabf.write(struct.pack("<I", head + 1))
+    fabf.flush()
+    gmf.seek(OFF_TUNSTAT + tun * 32)
+    gmf.write(struct.pack("<Q", head + 1))
+    gmf.flush()
+
+
+def fab_pop(fabf, gmf, tun, depth, rec_size):
+    fabf.seek(FAB_STATE_OFF + tun * 16)
+    head, tail = struct.unpack("<II", fabf.read(8))
+    if head == tail:
+        return None
+    fabf.seek(FAB_HDR_SIZE + tun * FAB_TUN_STRIDE +
+              (tail % depth) * rec_size)
+    rec = fabf.read(rec_size)
+    fabf.seek(FAB_STATE_OFF + tun * 16 + 4)
+    fabf.write(struct.pack("<I", tail + 1))
+    fabf.flush()
+    gmf.seek(OFF_TUNSTAT + tun * 32 + 8)
+    gmf.write(struct.pack("<Q", tail + 1))
+    gmf.flush()
+    return rec
 
 
 def build_req(rid, funct3, aux, active, img_h, samp_h, coords, lod,
@@ -111,15 +165,15 @@ def main():
                          s["mip_filter"], 0, 0,
                          s["lod_bias"], s["min_lod_x16"],
                          s["max_lod_x16"], 0, 0)
-    # rings
-    for off_r, n, esz in ((OFF_TEXREQ, 64, REQ_SIZE),
-                          (OFF_TEXRESP, 64, RESP_SIZE)):
-        struct.pack_into("<IIIIII", gpu, off_r, RING_MAGIC, VERSION,
-                         n, esz, 0, 0)
+    # tunnel bindings (committed before the block launches)
+    write_bindings(gpu, reg, {TUN_TEX_REQ: (BLK_SH, BLK_TEX, 16),
+                              TUN_TEX_RESP: (BLK_TEX, BLK_SH, 16)})
     with open(gpu_path, "wb") as f:
         f.write(gpu)
     with open(reg_path, "wb") as f:
         f.write(reg)
+    with open(gpu_path + ".fab", "wb") as f:
+        f.truncate(FAB_SIZE)
 
     tex_bin = os.path.join(blocks_dir, "bin", "lgpu_tex")
     env = dict(os.environ)
@@ -146,34 +200,15 @@ def main():
         # buffering=0 is load-bearing: a buffered reader can serve
         # stale bytes for a file another process updates via mmap.
         gm = open(gpu_path, "r+b", buffering=0)
+        fabf = open(gpu_path + ".fab", "r+b", buffering=0)
 
         def post(req_bytes):
-            gm.seek(OFF_TEXREQ)
-            head = struct.unpack("<I", gm.read(16)[12:16])[0] \
-                if False else None
-            gm.seek(OFF_TEXREQ + 16)
-            head = struct.unpack("<I", gm.read(4))[0]
-            slot = OFF_TEXREQ + 64 + (head % 64) * REQ_SIZE
-            gm.seek(slot)
-            gm.write(req_bytes)
-            gm.flush()
-            gm.seek(OFF_TEXREQ + 16)
-            gm.write(struct.pack("<I", head + 1))
-            gm.flush()
+            fab_push(fabf, gm, TUN_TEX_REQ, 16, req_bytes)
             # wait for a response
             deadline = time.time() + 20
             while time.time() < deadline:
-                gm.seek(OFF_TEXRESP + 16)
-                rhead = struct.unpack("<I", gm.read(4))[0]
-                gm.seek(OFF_TEXRESP + 20)
-                rtail = struct.unpack("<I", gm.read(4))[0]
-                if rtail != rhead:
-                    gm.seek(OFF_TEXRESP + 64 +
-                            (rtail % 64) * RESP_SIZE)
-                    resp = gm.read(RESP_SIZE)
-                    gm.seek(OFF_TEXRESP + 20)
-                    gm.write(struct.pack("<I", rtail + 1))
-                    gm.flush()
+                resp = fab_pop(fabf, gm, TUN_TEX_RESP, 16, RESP_SIZE)
+                if resp is not None:
                     return resp
                 if proc.poll() is not None:
                     raise RuntimeError("lgpu_tex died mid-run")

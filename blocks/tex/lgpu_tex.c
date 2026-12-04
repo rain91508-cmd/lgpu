@@ -1,8 +1,8 @@
 // lgpu_tex.c — the TEX block (texture samplers), M2 form.
 //
-// TEX is its own process (G7), consuming lgpu_tex_req work from the
-// Q2_TEXREQ ring in GPU space and posting lgpu_tex_resp to
-// Q2_TEXRESP. M2 form is synchronous request/response (the issuing
+// TEX is its own process (G7), consuming lgpu_tex_req work from
+// the TEX_REQ stream tunnel and posting lgpu_tex_resp to the
+// TEX_RESP tunnel (fabric stage 1). M2 form is synchronous request/response (the issuing
 // warp waits); the format is final — request ids are carried so the
 // M3 async discipline changes behavior, not formats.
 //
@@ -24,7 +24,7 @@
 // warp fault).
 //
 // M3 form: the block serves requests ASYNCHRONOUSLY (G7). Requests
-// are ingested from the ring into an in-flight table
+// are ingested from the tunnel into an in-flight table
 // (LGPU_TEX3_INFLIGHT entries) and served from the table, so
 // requests from multiple warps are in flight concurrently and
 // responses may complete out of order across warps (the service
@@ -353,24 +353,16 @@ int main(int argc, char **argv) {
                   NULL, argv[1], argv[2]);
   stats_off = LGPU_GPU_OFF_STATS + 128 * LGPU_BLK_TEX;
 
-  const uint64_t req_ring_off = LGPU_GPU_OFF_Q2_TEXREQ;
-  const uint64_t req_slots_base = req_ring_off + sizeof(struct lgpu_ring_hdr);
-  const uint32_t req_n = lgpu_bus_rd32(LGPU_BUS_GPU,
-      req_ring_off + offsetof(struct lgpu_ring_hdr, n_entries));
-  const uint64_t resp_ring_off = LGPU_GPU_OFF_Q2_TEXRESP;
-  const uint64_t resp_slots_base = resp_ring_off + sizeof(struct lgpu_ring_hdr);
-  const uint32_t resp_n = lgpu_bus_rd32(LGPU_BUS_GPU,
-      resp_ring_off + offsetof(struct lgpu_ring_hdr, n_entries));
-
   lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_TEX) + 4, 1);
   LGPU_LOG(TEX, "lgpu_tex: ready\n");
 
-  // M3 async service (G7): an in-flight table between the rings.
-  // Requests are ingested as table slots free; one request is
-  // served per pass from a rotating cursor (newest-first at the
-  // start of a burst — a burst is an ingest batch that found the
-  // table empty — then round-robin, so no request starves), and
-  // its response is posted as soon as the response ring has room.
+  // M3 async service (G7): an in-flight table between the
+  // tunnels. Requests are ingested as table slots free; one
+  // request is served per pass from a rotating cursor
+  // (newest-first at the start of a burst — a burst is an ingest
+  // batch that found the table empty — then round-robin, so no
+  // request starves), and its response is posted as soon as the
+  // response tunnel has room.
   // A response that completes while an earlier-ingested request
   // is still in flight is an out-of-order completion (c[6]).
   struct tex3_ent {
@@ -383,27 +375,20 @@ int main(int argc, char **argv) {
   unsigned nr_inflight = 0;
   uint64_t next_seq = 0;
   unsigned serve_cursor = 0;
-  int pending_post = -1;  // table index served, awaiting ring room
+  int pending_post = -1;  // table index served, awaiting tunnel room
+  uint32_t resp_posts = 0;  // responses posted (the doorbell value
+                            // is this count + 1, as the ring's
+                            // head + 1 was before the tunnels)
 
   for (;;) {
     int progress = 0;
-    // Post the pending response when the ring has room (SH is the
-    // only consumer and polls every scheduler pass).
+    // Post the pending response when the tunnel has room (SH is
+    // the only consumer and polls every scheduler pass).
     if (pending_post >= 0) {
-      uint32_t head = lgpu_bus_rd32(LGPU_BUS_GPU,
-          resp_ring_off + offsetof(struct lgpu_ring_hdr, head));
-      uint32_t rtail = lgpu_bus_rd32(LGPU_BUS_GPU,
-          resp_ring_off + offsetof(struct lgpu_ring_hdr, tail));
-      if (head - rtail < resp_n - 1) {
-        struct tex3_ent *e = &table[pending_post];
-        lgpu_bus_write(LGPU_BUS_GPU,
-                       resp_slots_base + (uint64_t)(head % resp_n) * sizeof(e->rp),
-                       &e->rp, sizeof(e->rp));
-        lgpu_bus_fence();
-        lgpu_bus_wr32(LGPU_BUS_GPU,
-                      resp_ring_off + offsetof(struct lgpu_ring_hdr, head),
-                      head + 1);
-        lgpu_bus_reg_wr((LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_TEX), head + 1);
+      struct tex3_ent *e = &table[pending_post];
+      if (lgpu_bus_stream_try_push(LGPU_TUN_TEX_RESP, &e->rp)) {
+        lgpu_bus_reg_wr((LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_TEX),
+                        ++resp_posts);
         stat_inc(LGPU_STAT_REQ);
         stat_inc(LGPU_STAT_ITEMS);
         stat_inc(7);
@@ -420,22 +405,13 @@ int main(int argc, char **argv) {
       const int was_empty = nr_inflight == 0;
       int last_slot = -1;
       while (nr_inflight < LGPU_TEX3_INFLIGHT) {
-        uint32_t tail = lgpu_bus_rd32(LGPU_BUS_GPU,
-            req_ring_off + offsetof(struct lgpu_ring_hdr, tail));
-        uint32_t head = lgpu_bus_rd32(LGPU_BUS_GPU,
-            req_ring_off + offsetof(struct lgpu_ring_hdr, head));
-        if (tail == head) break;
         int slot = -1;
         for (unsigned i = 0; i < LGPU_TEX3_INFLIGHT; i++)
           if (!table[i].used) { slot = (int)i; break; }
         if (slot < 0) break;
-        lgpu_bus_read(LGPU_BUS_GPU,
-                      req_slots_base + (uint64_t)(tail % req_n) * sizeof(table[slot].rq),
-                      &table[slot].rq, sizeof(table[slot].rq));
-        lgpu_bus_fence();
-        lgpu_bus_wr32(LGPU_BUS_GPU,
-                      req_ring_off + offsetof(struct lgpu_ring_hdr, tail),
-                      tail + 1);
+        if (!lgpu_bus_stream_try_pop(LGPU_TUN_TEX_REQ,
+                                     &table[slot].rq))
+          break;
         table[slot].used = 1;
         table[slot].seq = next_seq++;
         nr_inflight++;

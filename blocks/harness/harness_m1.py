@@ -28,6 +28,7 @@ NUM_SLICES = 5
 CORES_PER_SLICE = 4
 
 HOST_SIZE = 16 << 20
+FAB_SIZE = 4096 + 24 * 64 * 1408  # fabric backing (lgpu_stream.h LGPU_FAB_SIZE)
 GPU_SIZE = 64 << 20
 REG_SIZE = 4096
 
@@ -89,7 +90,7 @@ def main():
     scratch = os.path.join(run_dir, "comp_scratch")
     os.makedirs(scratch, exist_ok=True)
     for p, s in ((host_path, HOST_SIZE), (gpu_path, GPU_SIZE),
-                 (reg_path, REG_SIZE)):
+                 (reg_path, REG_SIZE), (gpu_path + ".fab", FAB_SIZE)):
         make_file(p, s)
     if os.path.exists(audit_path):
         os.unlink(audit_path)
@@ -104,7 +105,6 @@ def main():
         struct.pack_into("<IIIIII", gpu, base, CT_MAGIC, VERSION, 64, 128, 0, 0)
     init_ring(gpu, OFF_Q_GEOM, 16, 128)
     init_ring(gpu, OFF_Q_RAST, 256, 128)
-    init_ring(gpu, OFF_Q_SH, 8192, 256)
     init_ring(gpu, OFF_Q_BE, 8192, 384)
 
     hostf = open(host_path, "r+b")

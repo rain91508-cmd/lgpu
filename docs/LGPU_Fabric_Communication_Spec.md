@@ -1,16 +1,21 @@
 # LGPU Fabric Communication Spec
 
-**Status: TARGET DESIGN — ruled 2026-12-04, NOT yet implemented.**
-Nothing in this document describes the current tree. Today every
-inter-block channel in the model is a ring in GPU memory and every
-wait is a poll loop (`usleep` + re-read); see §5 for the exact
-current state. This spec defines the two fabric mechanisms the
-design is moving to — **stream tunnels** for block-to-block data
-and the **watch unit** for the memory-resident waits that remain —
-and maps every channel in the current design onto its target
-disposition (§4). Where this spec defines new formats, parameters,
-or names, they are marked *(spec-defined)*; everything else cites
-the pinned headers or block sources it is grounded in.
+**Status: §3 (stream tunnels) IMPLEMENTED — stage 1 landed
+2026-12-04; §2 (the watch unit) remains TARGET DESIGN.**
+The tunnel mechanism, the channel-type table, and the §4
+dispositions describe the current tree; §5 states the exact
+implementation state, including the two stage-1 additions the
+implementation needed (the TUNSTAT status mirror, §5, and the
+non-blocking try-form stream calls). §2 is still a
+ruled-but-unimplemented design: every wait §2 marks as watched
+is today still a poll loop (`usleep` + re-read). This spec
+defines the two fabric mechanisms — **stream tunnels** for
+block-to-block data and the **watch unit** for the
+memory-resident waits that remain — and maps every channel in
+the design onto its disposition (§4). Where this spec defines
+new formats, parameters, or names, they are marked
+*(spec-defined)*; everything else cites the pinned headers or
+block sources it is grounded in.
 
 Governing context: the bus API is `docs/LGPU_Bus_Interface.md`
 (`blocks/common/lgpu_bus.h`); the external-call classification of
@@ -522,40 +527,104 @@ they are not smoothed over:
   Spike hook (§2.1).
   FLUSH's ordering guarantee — it is ordered after its tile's
   FRAGs — was previously carried by sharing one ring; after the
-  split it must be carried by BE's consumption discipline (a
-  FLUSH may only be acted on once the FRAG tunnel has drained
-  past that tile), which the conversion must state explicitly.
+  split it is carried by EXEC's posting discipline plus BE's
+  per-record completion, stated explicitly in §5 (the landed
+  form is stronger than this section's sketch: EXEC observes
+  the FRAG2 tunnel drained through the status mirror before
+  posting FLUSH at all).
 
 ## 5. Implementation status
 
-Current tree (commit `5404aa0`), stated plainly:
+Stage 1 (stream tunnels, §3) is **landed**. The watch unit
+(§2) and the Spike snoop hook are **not implemented**.
 
-- **No part of §2 or §3 exists in code.** There is no watch
-  table, no `lgpu_bus_watch_wait`, no tunnel, no stream call in
-  `blocks/common/lgpu_bus.h`; the bus API is exactly what
-  `docs/LGPU_Bus_Interface.md` describes (burst-limited
-  read/write primitives, typed helpers, `lgpu_bus_copy`,
-  `lgpu_bus_fence`, `lgpu_bus_window`, `lgpu_bus_range_ok`).
-- **The Spike snoop hook (§2.1) is likewise unimplemented:** it
-  is a change in the riscv-isa-sim fork's LGPU platform — the
-  shared-memory device's store path and the register-page
-  device's write path gain watch-table evaluation — alongside
-  the fabric watch block and the tunnels. Until it lands,
-  firmware writes remain invisible to any watch implementation,
-  and firmware-posted waits behave as backstop-only in practice.
-- **All 16 §4 rings exist as memory rings** at the cited
-  offsets, in the cited formats and depths, and all block
-  messaging runs over them through the bus API.
-- **All waits are polls:** the §2.7 sites re-read their target
-  word through the bus and `usleep` (50–200 µs) between reads.
-  The watch unit replaces the mechanism of the watched and
-  backstop-only waits; tunnels replace the tunnel-marked waits
-  and both backpressure polls.
-- The GPU-space placements proposed for the watch and tunnel
-  tables (§2.2, §3.3) and the two commit registers (§2.3, §3.3)
-  are **not** in any header; the GPU offsets `0x3FF2000` /
-  `0x3FF3000` are currently unassigned, and register words
-  `0x110` / `0x114` are currently unused.
+- **§3 exists in code.** `blocks/common/lgpu_stream.h` carries
+  the channel-type registry (the §3.2 table verbatim: the ten
+  types, producer/consumer block types, the pinned record
+  structs as record sizes, slice scope, the default depths —
+  FRAG types 64, the rest 16), the binding format (§3.3), and
+  the fabric backing layout. `blocks/common/lgpu_bus.h` carries
+  the stream layer and the `lgpu_bus_stream_*` API: the §3.4
+  signatures (`push`, `pop`, `pop_any` — blocking, via a
+  bounded 100 µs sleep-retry inside the call) plus the
+  non-blocking try forms (`try_push`, `try_pop`,
+  `try_pop_any`) the implementation required — SH's
+  interpreter callbacks cannot block (a full TEX_REQ parks the
+  warp instead; blocking there could deadlock against TEX's
+  response push), SH's scheduler multiplexes response
+  collection with slice execution, and the TEX/RT/BE service
+  loops poll several concerns in one loop. Pop-any arbitration
+  is round-robin in the fabric call; the returned tunnel id is
+  the source identity. Stream transfers are traced under the
+  BUS flag as their own kind (`stream push` / `stream pop`).
+- **Header pinning.** The binding table sits at the §3.3
+  placement (`LGPU_GPU_OFF_TUNTAB = 0x3FF3000`);
+  `LGPU_REG_TUN_COMMIT = 0x114` is assigned in `lgpu_block.h`
+  (§3.3's register; `0x110` is left free for the stage-2
+  `LGPU_REG_WATCH_COMMIT`, noted in a comment there). One
+  addition the §3 design left open: per-tunnel status is
+  mirrored at `LGPU_GPU_OFF_TUNSTAT = 0x3FF4000` (32 B per
+  tunnel: cumulative `pushed`/`popped`, written by the
+  producer/consumer side of each stream call; bound type and
+  depth, written at activation) so the firmware can read
+  tunnel occupancy — pushed − popped — through its DRAM
+  window. The FIFO backing is fabric-private shared memory: a
+  file beside the GPU backing (`<gpu_path>.fab`), created and
+  mapped by the bus stream layer on first use; tunnel data is
+  not in the GPU address space. Activation follows §3.3's
+  table+commit protocol: a process re-resolves its view
+  whenever TUN_COMMIT changes; the first observer of a new
+  generation claims the activation (flock-serialized), and a
+  rebind over live state resets FIFO state wholesale, as
+  §3.3's quiesced-rebind rule assumes.
+- **Firmware.** EXEC programs the boot binding set at boot —
+  every channel type, producer instance 0 → consumer instance
+  0, table index = type id — and commits generation 1 before
+  BOOT_ACK releases the block processes
+  (`program_boot_tunnels`, `firmware/firmware.c`).
+- **§4 conversions landed** for all ten channel types: Q_SH →
+  VS_DISPATCH1 + FS_STAMP1; Q2_SH → VS_DISPATCH2 + FS_STAMP2;
+  the TEX/RT request/response rings → TEX_REQ / TEX_RESP /
+  RT_REQ / RT_RESP; Q_BE / Q2_BE split into the FRAG1 / FRAG2
+  tunnels plus a residue ring carrying only the firmware's
+  CLEAR / CLEAR2 / FLUSH entries. The GEOM→SH doorbell
+  rendezvous is untouched (its wait becomes the watch in
+  stage 2), and the firmware/host-posted rings (Q_GEOM,
+  Q_RAST, Q2_GEOM, Q2_RAST, Q4_SH, CT, DMA) are unchanged
+  memory rings. SH's response collection is one pop-any over
+  {TEX_RESP, RT_RESP} (try form, inside the scheduler loop).
+  The converted rings' GPU regions are now unused backing;
+  their pinned offsets in the M-headers are unchanged. The
+  directed checkers drive tunnels through the fabric backing
+  directly (layout pinned in `lgpu_stream.h`), playing the
+  firmware's configuration role in directed runs.
+- **FLUSH discipline (as implemented).** With FRAG traffic on
+  the FRAG2 tunnel and FLUSH on the Q2_BE residue ring, the
+  ordering the shared ring used to carry is carried by EXEC's
+  posting discipline: in `exec2_drain_d2` EXEC posts FLUSH
+  only after (1) SH's REQ counter reaches the VS_DISPATCH2 +
+  FS_STAMP2 pushed totals read from TUNSTAT — SH pushes a
+  warp's FRAG2 record before counting the request, so every
+  fragment of the draw is then inside the tunnel — and (2)
+  FRAG2 occupancy (pushed − popped) is zero, so BE2 has taken
+  every fragment. BE2 polls the residue ring and the tunnel in
+  one loop and completes each popped fragment before looking
+  again, so a FLUSH posted after (2) is only ever observed
+  after the last fragment completed; the existing STAT_TILES
+  wait then covers the flushes themselves.
+- **Gate.** The full `run_m5.sh` chain passes from a clean
+  state with the tunnels in place: 342 check-ok, all
+  pixel-exact gates (triangle, texquad, depthtri, Mandelbulb,
+  rtquery), TEX checker 40/40, traffic counts unchanged (tex
+  sends/responses 18,765).
+- **§2 remains unimplemented.** No watch table, no
+  `lgpu_bus_watch_wait`, no fabric watch block; the WATCHTAB
+  placement (`0x3FF2000`) is still unassigned in code, and
+  all §2.7 waits are still polls. The Spike snoop hook (§2.1)
+  is likewise unimplemented: firmware writes remain invisible
+  to any future watch implementation until it lands, and
+  firmware-posted waits will behave as backstop-only in
+  practice.
 
 ## 6. References
 
