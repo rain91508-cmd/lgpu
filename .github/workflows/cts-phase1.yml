@@ -45,8 +45,13 @@ permissions:
   contents: read
 
 env:
-  LLVM_VERSION: "20.1.8"
-  LLVM_URL: "https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/LLVM-20.1.8-Linux-X64.tar.xz"
+  # LLVM comes from apt.llvm.org (llvm-20-dev): the GitHub
+  # release tarball's static archives are rejected by GNU ld
+  # at the ICD link ("libLLVMPasses.a: error adding symbols:
+  # file format not recognized", CI runs 3-5) while the distro
+  # packages are the standard Mesa CI route. The 20 series
+  # matches the whss5 reference build's LLVM 20.1.8.
+  LLVM_MAJOR: "20"
   SHARDS: "20"
 
 jobs:
@@ -72,26 +77,16 @@ jobs:
         id: meta
         run: echo "mesa_sha=$(git -C mesa rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      - name: Cache LLVM ${{ env.LLVM_VERSION }} tarball
-        uses: actions/cache@v4
-        with:
-          path: llvm.tar.xz
-          key: llvm-tarball-${{ env.LLVM_VERSION }}-linux-x64
-
-      - name: Fetch and extract LLVM
+      - name: Install LLVM ${{ env.LLVM_MAJOR }} (apt.llvm.org)
         run: |
-          # Cache the tarball, never the extracted tree: run 1's
-          # extracted-tree cache came back with a corrupt
-          # libLLVMPasses.a ("file format not recognized" at the
-          # ICD link) although the release asset itself is a
-          # normal archive. Extraction is fast; do it fresh.
-          if [ ! -f llvm.tar.xz ]; then
-            curl -fsSL "$LLVM_URL" -o llvm.tar.xz
-          fi
-          mkdir -p llvm-tmp
-          tar -xJf llvm.tar.xz -C llvm-tmp --strip-components=1
-          mv llvm-tmp llvm
-          llvm/bin/llvm-config --version
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-${{ env.LLVM_MAJOR }} main" \
+            | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            llvm-${{ env.LLVM_MAJOR }}-dev clang-${{ env.LLVM_MAJOR }}
+          /usr/lib/llvm-${{ env.LLVM_MAJOR }}/bin/llvm-config --version
 
       - name: Install build dependencies
         run: |
@@ -111,16 +106,12 @@ jobs:
 
       - name: Build Lavapipe ICD
         env:
-          LLVM_HOME: ${{ github.workspace }}/llvm
+          LLVM_HOME: /usr/lib/llvm-${{ env.LLVM_MAJOR }}
           CCACHE_DIR: ${{ github.workspace }}/.ccache
-          # The tarball's own clang, not GCC: the whss5 reference
-          # build uses this toolchain, and its linker (ld.lld,
-          # found in the tarball's bin) reads the release
-          # archives that GNU ld rejects at the ICD link
-          # ("libLLVMPasses.a: error adding symbols: file format
-          # not recognized" — runs 3 and 4, GCC + ld.bfd 2.42).
-          CC: "ccache ${{ github.workspace }}/llvm/bin/clang"
-          CXX: "ccache ${{ github.workspace }}/llvm/bin/clang++"
+          # clang-20 from the same apt.llvm.org packages: the
+          # compiler family of the whss5 reference build.
+          CC: "ccache clang-${{ env.LLVM_MAJOR }}"
+          CXX: "ccache clang++-${{ env.LLVM_MAJOR }}"
         run: |
           lgpu/tests/cts/ci/build_mesa.sh \
             mesa mesa-build "$GITHUB_WORKSPACE/mesa-prefix"

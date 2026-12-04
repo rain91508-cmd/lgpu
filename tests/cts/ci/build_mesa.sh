@@ -4,13 +4,15 @@
 #
 #   build_mesa.sh <mesa-src> <build-dir> <prefix>
 #
-# Requires: LLVM_HOME pointing at an LLVM 20.1.8 tree whose
-# llvm-config is used for gallivm (the official
-# LLVM-20.1.8-Linux-X64.tar.xz release — it is also the tree the
-# LGPU translator's RISC-V code generation links against; the
-# RISC-V target must be present, which the official release
-# guarantees). CC/CXX may carry ccache wrappers; the workflow sets
-# them, this script does not.
+# Requires: LLVM_HOME pointing at an LLVM 20 tree whose
+# llvm-config is used for gallivm (in CI: the apt.llvm.org
+# llvm-20-dev package, /usr/lib/llvm-20 — it is also the tree
+# the LGPU translator's RISC-V code generation links against;
+# the RISC-V target must be present, which is asserted below.
+# The GitHub release tarball is NOT used in CI: GNU ld
+# rejects its static archives at the ICD link). CC/CXX may
+# carry ccache wrappers; the workflow sets them, this script
+# does not.
 #
 # The meson option set replicates the whss5 reference build
 # (/Local/chenpeng/mesa-lgpu-build/build, meson-info): llvmpipe
@@ -22,7 +24,7 @@ set -euo pipefail
 SRC="$(cd "$1" && pwd)"
 BUILD="$2"
 PREFIX="$3"
-: "${LLVM_HOME:?set LLVM_HOME to the LLVM 20.1.8 tree}"
+: "${LLVM_HOME:?set LLVM_HOME to the LLVM 20 tree}"
 export PATH="$LLVM_HOME/bin:$PATH"
 
 llvm-config --version

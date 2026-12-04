@@ -131,21 +131,21 @@ differential.
 
 `.github/workflows/cts-phase1.yml`, `workflow_dispatch` only:
 
-- **build-mesa** — checks out the fork (`lgpu-sim`), downloads
-  the official **LLVM 20.1.8** Linux-X64 release tarball
-  (cached; it is the same LLVM version the whss5 build uses,
-  and the official release carries the RISC-V target the
-  translator's code generation requires), installs stock
-  Ubuntu build deps, and builds the ICD with the tarball's
-  own clang via `tests/cts/ci/build_mesa.sh` — the meson
-  option set of the whss5 reference build (llvmpipe + swrast
-  only, static LLVM, release). ccache is cached across runs.
-  The compiler matches whss5 (the same clang 20.1.8; the
-  standard library differs — libc++ there, libstdc++ in CI),
-  and both arms in CI come from the CI build either way, so
-  the differential is unaffected. Clang is also load-bearing
-  for the link: its linker reads the LLVM release archives
-  that GNU ld rejects (see the workflow's build-mesa step).
+- **build-mesa** — checks out the fork (`lgpu-sim`), installs
+  **LLVM 20** from apt.llvm.org (`llvm-20-dev` + `clang-20`;
+  the 20 series matches the whss5 build's LLVM 20.1.8, and
+  the distro packages carry the RISC-V target the
+  translator's code generation requires — the GitHub release
+  tarball is not used: GNU ld rejects its static archives at
+  the ICD link, CI runs 3–5), installs stock Ubuntu build
+  deps, and builds the ICD with clang-20 via
+  `tests/cts/ci/build_mesa.sh` — the meson option set of the
+  whss5 reference build (llvmpipe + swrast only, static LLVM,
+  release). ccache is cached across runs. The compiler family
+  matches whss5 (clang 20; the standard library differs —
+  libc++ there, libstdc++ in CI), and both arms in CI come
+  from the CI build either way, so the differential is
+  unaffected.
 - **build-cts** — fetches the CTS at the pin, builds `deqp-vk`
   (ccache-cached), generates the tranche caselists and the 20
   shard lists.
