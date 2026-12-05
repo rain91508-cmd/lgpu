@@ -11,11 +11,19 @@
 # (fork e004a93) removed the width-losing bitcast that
 # manufactured them, and all 74 pass on the LGPU path in
 # run 13 (see runs/ci-run-12-2026-12-05.md). Four entries
-# are new in run 13 and are flagged unstable in that note:
-# three glsl.atomic_operations *_compute_reference cases
-# and one query_pool statistics case — none of them is
-# touched by the fork changes, and their sim verdicts vary
-# between repetitions.
+# are new in run 13. One, a query_pool statistics case,
+# is flagged unstable in that note: untouched by the fork
+# changes, its sim verdict varies between repetitions.
+# The other three — glsl.atomic_operations
+# *_compute_reference cases — are diagnosed debt, not
+# instability: the fork's warp interpreter executes a
+# global AMO as an unsynchronized host load/compute/store
+# (lp_lgpu_interp.c, AMO case), so atomics from different
+# workgroups interleave on llvmpipe's CS thread pool and
+# lose updates the ISA's device scope forbids. Root cause
+# and evidence: runs/atomic-instability-2026-12-05.md.
+# The fix is owed at that AMO case (process-wide
+# serialization); until it lands, these three stay here.
 # Format: case,RefVerdict,SimVerdict.
 dEQP-VK.compute.pipeline.cooperative_matrix.khr_a.subgroupscope.tensorlayout5d.float16_float16.buffer.rowmajor.tensorlayout,Pass,Fail
 dEQP-VK.compute.pipeline.cooperative_matrix.khr_a.subgroupscope.tensorlayout5d.sint8_sint8.buffer.rowmajor.tensorlayout,Pass,Fail
