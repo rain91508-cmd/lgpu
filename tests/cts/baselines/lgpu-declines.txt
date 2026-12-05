@@ -1,11 +1,12 @@
 # LGPU-owned per-case decline expectations (sim arm).
-# Recorded from CI run 11 (2026-12-05, https://github.com/rain91508-cmd/lgpu/actions/runs/47497271612)
-# merged with the shard-18 re-run, CI run 12
-# (https://github.com/rain91508-cmd/lgpu/actions/runs/47522096207): 146,666 cases in which the translator
-# declined at least one shader and the case passed on the
-# native fallback (the ledger's PASS-VIA-FALLBACK class),
-# 307,502 decline events in total. Cases not
-# listed are expected to decline zero shaders.
+# Recorded from CI run 13 (2026-12-05,
+# https://github.com/rain91508-cmd/lgpu/actions/runs/47554750614):
+# 146,666 cases in which the translator declined at least
+# one shader and the case passed on the native fallback
+# (the ledger's PASS-VIA-FALLBACK class), 307,501 decline
+# events in total. The case set is unchanged from the
+# run-11 recording; one case's event count fell 2 → 1.
+# Cases not listed are expected to decline zero shaders.
 # Format: case,N.
 dEQP-VK.api.buffer_view.access.dedicated_alloc.buffer_view_memory_test_complete_with_buffer_dedicated_alloc_image_dedicated_alloc_compute,1
 dEQP-VK.api.buffer_view.access.dedicated_alloc.buffer_view_memory_test_complete_with_buffer_dedicated_alloc_image_suballocated_compute,1
@@ -987,7 +988,7 @@ dEQP-VK.api.copy_and_blit.core.blit_image.all_formats.color.2d.r12x4_unorm_pack1
 dEQP-VK.api.copy_and_blit.core.blit_image.all_formats.color.2d.r12x4_unorm_pack16.a8b8g8r8_unorm_pack32.general_optimal_nearest,2
 dEQP-VK.api.copy_and_blit.core.blit_image.all_formats.color.2d.r12x4_unorm_pack16.a8b8g8r8_unorm_pack32.optimal_general_linear,2
 dEQP-VK.api.copy_and_blit.core.blit_image.all_formats.color.2d.r12x4_unorm_pack16.a8b8g8r8_unorm_pack32.optimal_general_nearest,2
-dEQP-VK.api.copy_and_blit.core.blit_image.all_formats.color.2d.r12x4_unorm_pack16.a8b8g8r8_unorm_pack32.optimal_optimal_linear,2
+dEQP-VK.api.copy_and_blit.core.blit_image.all_formats.color.2d.r12x4_unorm_pack16.a8b8g8r8_unorm_pack32.optimal_optimal_linear,1
 dEQP-VK.api.copy_and_blit.core.blit_image.all_formats.color.2d.r12x4_unorm_pack16.a8b8g8r8_unorm_pack32.optimal_optimal_nearest,2
 dEQP-VK.api.copy_and_blit.core.blit_image.all_formats.color.2d.r12x4_unorm_pack16.r8g8b8a8_unorm.general_general_linear,2
 dEQP-VK.api.copy_and_blit.core.blit_image.all_formats.color.2d.r12x4_unorm_pack16.r8g8b8a8_unorm.general_general_nearest,2
