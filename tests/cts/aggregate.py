@@ -8,6 +8,10 @@
 The shard-results directory holds one subdirectory per shard
 artifact (results-shard-<i>/), each with results-ref.jsonl,
 results-sim.jsonl and diff.json as uploaded by the shard jobs.
+A shard also uploads an early results-shard-<i>-ref/ artifact
+(reference arm only) as soon as its reference arm finishes, so a
+shard job that dies later cannot take the completed reference
+results with it; the merge deduplicates by case, last copy wins.
 
 Produces in --outdir:
   all-ref.jsonl / all-sim.jsonl   merged arm results
@@ -39,15 +43,16 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def merge(pattern, out_path):
-    n = 0
+    recs = {}
+    for path in sorted(glob.glob(pattern)):
+        with open(path) as f:
+            for line in f:
+                if line.strip():
+                    recs[json.loads(line)["case"]] = line
     with open(out_path, "w") as out:
-        for path in sorted(glob.glob(pattern)):
-            with open(path) as f:
-                for line in f:
-                    if line.strip():
-                        out.write(line)
-                        n += 1
-    return n
+        for case in sorted(recs):
+            out.write(recs[case])
+    return len(recs)
 
 
 def main():

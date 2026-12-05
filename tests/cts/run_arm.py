@@ -22,8 +22,18 @@ How a run works:
   * If a chunk process dies or times out, its unresolved cases are
     re-run one process per case (--case-timeout each) so a single
     crashing case cannot poison its chunk-mates; a case that still
-    produces no verdict is recorded as Crash.
-  * Every input case yields exactly one record in the output.
+    produces no verdict is recorded as Crash, with a `note` field
+    stating precisely why no verdict exists (chunk died / timed
+    out, isolated re-run died / timed out / exited cleanly).
+  * Results are emitted as each chunk completes (not in caselist
+    order), so a run that is killed mid-flight leaves the results
+    of every finished chunk on disk. --resume re-runs only the
+    cases that have no record yet in the output file and appends:
+    the recovery path for a killed run is to re-run the same
+    command with --resume, which recovers exactly the un-run
+    remainder instead of redoing (or losing) the whole list.
+  * Every input case yields exactly one record in the output of a
+    completed run.
 
 Arm environments (both arms use the same ICD build; LGPU_REF_SFU=1
 in both, per the judging-standard ruling — the reference build's
@@ -44,7 +54,7 @@ import re
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 CASE_START = re.compile(r"^Test case '([^']+)'\.\.$")
 ACCT = re.compile(
@@ -123,7 +133,8 @@ def parse_stream(path):
 
 def run_deqp(deqp, cases, workdir, tag, env, timeout, cwd):
     """Run one deqp-vk process over `cases`. Returns
-    (verdicts, acct_per_case, unattributed, died)."""
+    (verdicts, acct_per_case, unattributed, status) with status in
+    {"ok", "died", "timeout"}."""
     casefile = os.path.join(workdir, f"{tag}.cases.txt")
     qpafile = os.path.join(workdir, f"{tag}.qpa")
     logfile = os.path.join(workdir, f"{tag}.log")
@@ -134,17 +145,18 @@ def run_deqp(deqp, cases, workdir, tag, env, timeout, cwd):
            f"--deqp-log-filename={qpafile}",
            "--deqp-log-images=disable",
            "--deqp-log-shader-sources=disable"]
-    died = False
+    status = "ok"
     with open(logfile, "wb") as log:
         try:
             r = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT,
                                env=env, timeout=timeout, cwd=cwd)
-            died = r.returncode != 0
+            if r.returncode != 0:
+                status = "died"
         except subprocess.TimeoutExpired:
-            died = True
+            status = "timeout"
     verdicts = parse_qpa(qpafile)
     acct, unattributed = parse_stream(logfile)
-    return verdicts, acct, unattributed, died
+    return verdicts, acct, unattributed, status
 
 
 def main():
@@ -166,6 +178,10 @@ def main():
     ap.add_argument("--chunk-size", type=int, default=250)
     ap.add_argument("--chunk-timeout", type=int, default=3600)
     ap.add_argument("--case-timeout", type=int, default=900)
+    ap.add_argument("--resume", action="store_true",
+                    help="if the output file already exists, skip the "
+                         "cases it already records and append the "
+                         "remainder (recovery for a killed run)")
     args = ap.parse_args()
     # deqp-vk resolves its data files (./vulkan/amber/... and the
     # rest of the module data tree) relative to the process working
@@ -193,6 +209,16 @@ def main():
         env.pop("LGPU_SIM", None)
         env.pop("LGPU_ACCT", None)
 
+    resumed = 0
+    if args.resume and os.path.exists(args.out):
+        with open(args.out) as f:
+            done = set()
+            for line in f:
+                if line.strip():
+                    done.add(json.loads(line)["case"])
+        resumed = len([c for c in cases if c in done])
+        cases = [c for c in cases if c not in done]
+
     chunks = [cases[i:i + args.chunk_size]
               for i in range(0, len(cases), args.chunk_size)]
     verdicts = {}
@@ -201,12 +227,15 @@ def main():
     started = time.time()
     n_crash = 0
 
-    # Results are written incrementally, chunk by chunk, so a run
-    # that is killed (CI job time limit) still leaves the results
-    # of every completed chunk on disk for the upload step; cases
-    # never reached simply have no record and the ledger counts
-    # them as not-run.
-    out_f = open(args.out, "w")
+    # Results are written incrementally, as each chunk completes,
+    # so a run that is killed (CI job time limit, dead runner)
+    # still leaves the results of every completed chunk on disk
+    # for the upload step; cases never reached simply have no
+    # record, the ledger counts them as not-run, and a --resume
+    # re-run recovers exactly that remainder.
+    out_f = open(args.out, "a" if resumed else "w")
+
+    notes = {}
 
     def emit(case):
         verdict = verdicts.get(case)
@@ -215,16 +244,18 @@ def main():
         slot = acct.get(case, [0, 0, {}])
         rec = {"case": case, "arm": args.arm, "verdict": verdict,
                "translated": slot[0], "declined": slot[1],
-               "decline_kinds": slot[2]}
+               "decline_kinds": slot[2],
+               "note": notes.get(case, "")}
         out_f.write(json.dumps(rec, sort_keys=True) + "\n")
         out_f.flush()
 
     def do_chunk(idx_chunk):
         idx, chunk = idx_chunk
-        v, a, u, died = run_deqp(args.deqp_vk, chunk, args.workdir,
-                                 f"chunk-{idx:04d}", env,
-                                 args.chunk_timeout, args.cts_build_dir)
-        return chunk, v, a, u, died
+        v, a, u, status = run_deqp(args.deqp_vk, chunk, args.workdir,
+                                   f"chunk-{idx:04d}", env,
+                                   args.chunk_timeout,
+                                   args.cts_build_dir)
+        return chunk, v, a, u, status
 
     retry_seq = [0]
 
@@ -236,37 +267,59 @@ def main():
             for k, n in slot[2].items():
                 cur[2][k] = cur[2].get(k, 0) + n
 
+    def process_chunk(chunk, v, a, u, status):
+        nonlocal n_crash
+        verdicts.update(v)
+        merge_acct(a)
+        unattributed[0] += u[0]
+        unattributed[1] += u[1]
+        # Isolate unresolved cases of a died/timed-out chunk one
+        # by one, so the crasher is identified exactly and its
+        # chunk-mates are recovered.
+        missing = [c for c in chunk if c not in v]
+        if missing and status != "ok":
+            for c in missing:
+                retry_seq[0] += 1
+                v1, a1, u1, st1 = run_deqp(
+                    args.deqp_vk, [c], args.workdir,
+                    f"retry-{retry_seq[0]:06d}", env,
+                    args.case_timeout, args.cts_build_dir)
+                verdicts.update(v1)
+                merge_acct(a1)
+                unattributed[0] += u1[0]
+                unattributed[1] += u1[1]
+                if c not in v1:
+                    notes[c] = {
+                        "died": "no verdict in isolated re-run "
+                                "(process died)",
+                        "timeout": "no verdict in isolated re-run "
+                                   "(timed out)",
+                        "ok": "no verdict in isolated re-run "
+                              "(exited cleanly)",
+                    }[st1]
+        elif missing:
+            for c in missing:
+                notes[c] = ("no verdict in chunk run "
+                            "(chunk exited cleanly)")
+        for c in chunk:
+            if c not in verdicts:
+                n_crash += 1
+            emit(c)
+
     with ThreadPoolExecutor(max_workers=args.jobs) as ex:
-        for chunk, v, a, u, died in ex.map(do_chunk,
-                                           list(enumerate(chunks))):
-            verdicts.update(v)
-            merge_acct(a)
-            unattributed[0] += u[0]
-            unattributed[1] += u[1]
-            # Isolate unresolved cases of a died chunk one by one.
-            missing = [c for c in chunk if c not in v]
-            if missing and died:
-                for c in missing:
-                    retry_seq[0] += 1
-                    v1, a1, u1, _ = run_deqp(
-                        args.deqp_vk, [c], args.workdir,
-                        f"retry-{retry_seq[0]:06d}", env,
-                        args.case_timeout, args.cts_build_dir)
-                    verdicts.update(v1)
-                    merge_acct(a1)
-                    unattributed[0] += u1[0]
-                    unattributed[1] += u1[1]
-            for c in chunk:
-                if c not in verdicts:
-                    n_crash += 1
-                emit(c)
+        futs = [ex.submit(do_chunk, ic)
+                for ic in enumerate(chunks)]
+        for fut in as_completed(futs):
+            process_chunk(*fut.result())
     out_f.close()
 
     summary = {
         "arm": args.arm,
         "cases": len(cases),
+        "resumed_existing": resumed,
         "chunks": len(chunks),
         "no_verdict_marked_crash": n_crash,
+        "no_verdict_noted": len(notes),
         "unattributed_acct": {"translated": unattributed[0],
                               "declined": unattributed[1]},
         "wall_seconds": round(time.time() - started, 1),

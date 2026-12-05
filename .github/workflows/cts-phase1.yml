@@ -253,7 +253,24 @@ jobs:
             --ld-library-path "$LVP_LIBDIR" \
             --out results-ref.jsonl \
             --workdir run-ref \
-            --jobs 4
+            --jobs 4 \
+            --resume
+
+      # Run 10 lost shard 0's ENTIRE results — including its
+      # completed reference arm — when the runner was terminated
+      # during the sim arm and the end-of-job upload never ran.
+      # Upload the reference results as soon as they exist; the
+      # aggregate merge deduplicates by case against the final
+      # results-shard-<i> artifact.
+      - name: Upload reference results (early)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-shard-${{ matrix.shard }}-ref
+          path: |
+            results-ref.jsonl
+            run-ref/run-summary.json
+          retention-days: 14
 
       - name: Run sim arm
         run: |
@@ -266,7 +283,8 @@ jobs:
             --ld-library-path "$LVP_LIBDIR" \
             --out results-sim.jsonl \
             --workdir run-sim \
-            --jobs 4
+            --jobs 4 \
+            --resume
 
       - name: Diff against baselines
         run: |
