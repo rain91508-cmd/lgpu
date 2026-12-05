@@ -24,6 +24,13 @@
 #                tests/cts/make_ledger.py) and the proposed
 #                baselines, and fails on accounting errors.
 #
+# The `shards` dispatch input restricts the shard matrix (e.g.
+# shards=18 re-runs one shard, for recovering a shard lost to a
+# runner termination); empty runs all 20. A partial run's
+# aggregate shows the shards that did not run as not-run —
+# merging a partial run into the standing baselines is done
+# from the shard artifacts, not from that aggregate.
+#
 # All sources are public repositories; no secrets are used.
 
 name: CTS Phase 1
@@ -40,6 +47,10 @@ on:
         type: choice
         options: [ref, all]
         default: ref
+      shards:
+        description: "Shards to run, comma-separated (e.g. '18' or '0,3,18'); empty = all 20"
+        default: ""
+        required: false
 
 permissions:
   contents: read
@@ -55,6 +66,28 @@ env:
   SHARDS: "20"
 
 jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Compute the shard matrix from the shards input
+        id: plan
+        run: |
+          python3 - <<'PYEOF'
+          import json, os
+          raw = "${{ inputs.shards }}".strip()
+          if raw:
+              shards = [int(x) for x in raw.split(",") if x.strip()]
+          else:
+              shards = list(range(20))
+          if not shards or any(not 0 <= s < 20 for s in shards):
+              raise SystemExit(f"invalid shards input: {raw!r}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix=" + json.dumps({"shard": shards}) + "\n")
+          print("shard matrix:", shards)
+          PYEOF
+
   build-mesa:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -183,14 +216,12 @@ jobs:
           retention-days: 7
 
   shard:
-    needs: [build-mesa, build-cts]
+    needs: [plan, build-mesa, build-cts]
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     strategy:
       fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
-                10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - name: Check out LGPU (harness + baselines)
         uses: actions/checkout@v4
