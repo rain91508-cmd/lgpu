@@ -266,3 +266,67 @@ crash family) are untouched by this analysis and keep their
 own open status. The 1,200-case SLM explicit-layout cluster in
 particular is a different mechanism (deterministic wrong
 values, not heap-sensitive) and is not explained by this note.
+
+
+## Landing (2026-12-05)
+
+**Fork commits (local on lgpu-sim, NOT pushed):**
+
+- `efd48c3` — the `def_comp_as` fix (`lp_lgpu_nir.c`, +20): new
+  helper `def16_as_f32` (bitcast the i16 bits to LLVM half, then
+  FPExt to f32 — the f2f32-from-f16 idiom) called from both
+  branches of `def_comp_as` when a 16-bit def is fetched as float.
+- `e004a93` — interpreter Zfh coverage the fix exposed
+  (`lp_lgpu_interp.c`, +45/-5); see "Interpreter gap" below.
+
+**`comp_to_bits` audit: mirror defect proven UNREACHABLE; code not
+changed.** `comp_to_bits` is only invoked with a def's own recorded
+(bit_size, is_float) pair (from `def_comp_bits` and `def_set`'s
+slotted store). No producer records a 16-bit def with is_float=true:
+every is_float=true `def_set` site produces f32 LLVM values for
+32-bit NIR defs; `xlate_alu` declines translation unless the result
+def's bit_size is 32, 1 or 64, so `nir_op_f2f16` (the only ALU op
+that would create a 16-bit float def) never creates one; loads,
+load_const and undef all record is_float=false; shfl mirrors its
+source def's recorded kind; phi edge stores go through
+`def_comp_bits` with the source's recorded kind. The float path's
+i32 bitcast is therefore exercised only at widths 32 (correct) and
+64 (i64, correct).
+
+**Interpreter gap (found by verification, not by this analysis).**
+The evidence chain above verified codegen only. The fork's C warp
+interpreter implemented neither FLH (FP loads covered FLW/FLD only)
+nor FCVT.S.H (the fcvt.s.* case accepted only the double source
+form), so with the translator fixed the programs faulted at the
+first flh (REP1: "CS interpreter fault at pc=236 word=0x00461787")
+and all 74 failed deterministically. The f2f32 idiom could emit
+fcvt.s.h before, but its programs had only ever run on Spike (which
+implements Zfh), so the gap was latent. `e004a93` adds FLH
+(NaN-boxed 2-byte load) and FCVT.S.H with an exact integer
+half->float helper, verified exhaustively against `_Float16`
+conversion for all 65,536 inputs (0 mismatches).
+
+**Verification (fixed build; prefix ICD md5
+0cb6248c23fde7755fd773dc9d55dbef):**
+
+- (i) All 74 cases Pass on the sim arm under MALLOC_PERTURB_=165
+  (74/74) and clean (74/74); no interpreter faults in any chunk
+  log. Evidence: /Local/chenpeng/f16fix/sim-pert165.jsonl,
+  sim-clean.jsonl.
+- (ii) REP1 program regenerated (153 words): the four sh/flw
+  stack-temporary idioms are gone; the feq path is now flh (field
+  and constant operands) -> fcvt.s.h x2 -> feq.s (encodings
+  confirmed with llvm-mc: 0x00461787 = flh, 0x402787d3 =
+  fcvt.s.h, 0xa0e7a6d3 = feq.s); must-store READ-BEFORE-WRITE
+  sites: 4 -> 0.
+- (iii) Regression gates, cold shader cache, native and LGPU_SIM
+  modes, all byte-exact: triangle c04b34ff919861e468cd9fe3f76f9,
+  texquad 0904bd97202d8cf4efd65d78a6eb52ac, Mandelbulb
+  (LGPU_REF_SFU=1, 800x600) e05bda4d9a7a777bad0faebfe7f19f98,
+  SAXPY 9b86fc537969567a8d61a55fa7b00633, reduce
+  62778836f7f40cf0cc601b0327130c1c.
+- (iv) LGPU_ACCT accounting code untouched; sim-arm chunk logs
+  carry the `LGPU-ACCT translated stage=CS ...` lines as before.
+
+The 74 entries stay in the diverged baseline until a fixed-build
+CI re-run retires them.
