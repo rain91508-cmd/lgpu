@@ -1,7 +1,12 @@
 # LGPU-owned reference-arm baseline. Recorded from CI run 10
 # (2026-12-05, https://github.com/rain91508-cmd/lgpu/actions/runs/47447177381):
 # the five reference-arm results Mesa's curation did not
-# predict. Checked before mesa-lvp-fails.txt.
+# predict. A sixth entry was added from CI run 11
+# (2026-12-05, https://github.com/rain91508-cmd/lgpu/actions/runs/47497271612); the set was re-verified in the
+# shard-18 re-run, CI run 12 (https://github.com/rain91508-cmd/lgpu/actions/runs/47522096207): the one recorded
+# case in shard 18 (fill_and_update_buffer below) crashed
+# again, unchanged, and no new reference surprise appeared
+# there. Checked before mesa-lvp-fails.txt.
 # Format: case,Verdict per line.
 dEQP-VK.pipeline.monolithic.extended_dynamic_state.two_draws_dynamic.stride_with_offset_and_padding,Pass
 #
@@ -15,3 +20,10 @@ dEQP-VK.api.fill_and_update_buffer.dedicated_alloc.fill_buffer_vk_whole_size_dev
 dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.multiple_interpolation.structured.no_sample_decoration.4_samples,Pass
 dEQP-VK.pipeline.fast_linked_library.extended_dynamic_state.two_draws_dynamic.stride_with_offset_and_padding,Pass
 dEQP-VK.pipeline.monolithic.extended_dynamic_state.after_pipelines.tess_domain_origin_lower_left,Pass
+#
+# Added from run 11: the reference arm (sim off) fails
+# this driver-properties case where Mesa's curation
+# predicts a pass. A reference-side result, not an LGPU
+# sim divergence; recorded so the expectation is explicit
+# and any change surfaces under the diff.
+dEQP-VK.api.driver_properties.conformance_version,Fail
