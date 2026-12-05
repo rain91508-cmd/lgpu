@@ -1,3 +1,17 @@
-# LGPU-owned reference-arm baseline. Empty at Phase-1 seeding:
-# the Mesa prior (mesa-lvp-fails.txt) is the expectation until
-# this suite records its own. Format: case,Verdict per line.
+# LGPU-owned reference-arm baseline. Recorded from CI run 10
+# (2026-12-05, https://github.com/rain91508-cmd/lgpu/actions/runs/47447177381):
+# the five reference-arm results Mesa's curation did not
+# predict. Checked before mesa-lvp-fails.txt.
+# Format: case,Verdict per line.
+dEQP-VK.pipeline.monolithic.extended_dynamic_state.two_draws_dynamic.stride_with_offset_and_padding,Pass
+#
+# The case below crashes Lavapipe itself in the CI
+# environment (native reference arm, sim off): a
+# Lavapipe-side crash, recorded so the case sits
+# outside the target set while it stands. Any change
+# in its verdict surfaces as an unexpected result in
+# either direction under the diff.
+dEQP-VK.api.fill_and_update_buffer.dedicated_alloc.fill_buffer_vk_whole_size_device_address,Crash
+dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.multiple_interpolation.structured.no_sample_decoration.4_samples,Pass
+dEQP-VK.pipeline.fast_linked_library.extended_dynamic_state.two_draws_dynamic.stride_with_offset_and_padding,Pass
+dEQP-VK.pipeline.monolithic.extended_dynamic_state.after_pipelines.tess_domain_origin_lower_left,Pass
