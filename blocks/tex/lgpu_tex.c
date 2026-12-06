@@ -77,6 +77,7 @@ static int format_known(uint8_t f) { return f >= 1 && f <= 12; }
 struct tex_entry {
   uint8_t img0[32];        // level-0 image descriptor bytes
   uint32_t levels;
+  uint64_t last_use;
   uint8_t samp[16];        // sampler descriptor bytes (zero for fetch)
   uint64_t base_off;       // GPU offset of level-0 texel data
   uint32_t mip_offsets[16];
@@ -85,6 +86,7 @@ struct tex_entry {
 };
 static struct tex_entry tex_cache[TEX_CACHE_MAX];
 static unsigned nr_tex_cache;
+static uint64_t tex_tick;
 
 // Build (or fetch) the decoded state for one image entry.
 // img_handle is the validated byte offset into the image table.
@@ -116,12 +118,25 @@ static struct tex_entry *tex_synthesize(const struct lgpu_tex_req *rq,
     if (e->levels == img0->levels &&
         memcmp(e->img0, img0, 32) == 0 &&
         e->base_off == img0->base_va &&
-        (is_fetch || memcmp(e->samp, sd, 16) == 0))
+        (is_fetch || memcmp(e->samp, sd, 16) == 0)) {
+      e->last_use = ++tex_tick;
       return e;
+    }
   }
-  if (nr_tex_cache >= TEX_CACHE_MAX) return NULL;
-  struct tex_entry *e = &tex_cache[nr_tex_cache];
+  /* Full table: evict the least-recently-used entry rather than
+   * failing the request (mirror of the fork sampler-cache fix:
+   * a long stream of distinct descriptors must not lose sampling
+   * past the 64th configuration). */
+  struct tex_entry *e;
+  if (nr_tex_cache >= TEX_CACHE_MAX) {
+    e = &tex_cache[0];
+    for (unsigned i = 1; i < nr_tex_cache; i++)
+      if (tex_cache[i].last_use < e->last_use) e = &tex_cache[i];
+  } else {
+    e = &tex_cache[nr_tex_cache++];
+  }
   memset(e, 0, sizeof(*e));
+  e->last_use = ++tex_tick;
   memcpy(e->img0, img0, 32);
   e->levels = img0->levels;
   e->base_off = img0->base_va;
