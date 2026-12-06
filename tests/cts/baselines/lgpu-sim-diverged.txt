@@ -22,8 +22,19 @@
 # workgroups interleave on llvmpipe's CS thread pool and
 # lose updates the ISA's device scope forbids. Root cause
 # and evidence: runs/atomic-instability-2026-12-05.md.
-# The fix is owed at that AMO case (process-wide
-# serialization); until it lands, these three stay here.
+# The fix has now LANDED LOCALLY (2026-12-05, not yet
+# pushed): the bus-atomic landing -- AMOs are issued to
+# the memory side as one atomic request per lane and
+# executed where the data lives (in the block model, by
+# the new lgpu_bus_atomic primitive in the bus at L2; in
+# the sim, by the shim's host-atomic binding) -- lgpu
+# ae2897c, fork a6e2589. The three cases pass 30/30
+# repetitions at the default thread count on whss5. The
+# entries themselves are unchanged: they retire only
+# after a future CI recount confirms the fix under
+# gate=all; until then they stay here, and under that
+# gate a recorded case that stops diverging is itself
+# unexpected.
 # Format: case,RefVerdict,SimVerdict.
 dEQP-VK.compute.pipeline.cooperative_matrix.khr_a.subgroupscope.tensorlayout5d.float16_float16.buffer.rowmajor.tensorlayout,Pass,Fail
 dEQP-VK.compute.pipeline.cooperative_matrix.khr_a.subgroupscope.tensorlayout5d.sint8_sint8.buffer.rowmajor.tensorlayout,Pass,Fail
