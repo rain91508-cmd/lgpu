@@ -312,6 +312,8 @@ static int run_vs(const struct lgpu_sh_req *q,
   w.local_param_size = sizeof(zero_params);
   w.local_stack_addr = (uint64_t)(uintptr_t)stack_base;
   w.local_stack_size = 32 * STACK_PER_LANE;
+  w.stack_base = stack_base;
+  w.stack_stride = STACK_PER_LANE;
   int rc = lp_lgpu_warp_run(&w, prog, b->vs_words);
   if (rc != 0)
     LGPU_LOG(SH, "lgpu_sh: VS fault pc=%u word=0x%08x\n",
@@ -356,6 +358,8 @@ static int run_fs(const struct lgpu_sh_req *q,
   w.local_param_size = sizeof(params);
   w.local_stack_addr = (uint64_t)(uintptr_t)stack_base;
   w.local_stack_size = 32 * STACK_PER_LANE;
+  w.stack_base = stack_base;
+  w.stack_stride = STACK_PER_LANE;
   w.interp_a0 = q->coef_a0;
   w.interp_dadx = q->coef_dadx;
   w.interp_dady = q->coef_dady;
@@ -802,6 +806,8 @@ static void sh3_launch(struct sh3_slot *s, const struct lgpu_sh2_req *q) {
   // declared local windows, the SLM class.
   w->local_stack_addr = (uint64_t)(uintptr_t)s->stack;
   w->local_stack_size = 32 * STACK_PER_LANE;
+  w->stack_base = s->stack;
+  w->stack_stride = STACK_PER_LANE;
   if (q->stage == LGPU_SH_VS) {
     s->ds = NULL;
     static const float zero_params[16] = {0};
@@ -1182,6 +1188,9 @@ static void sh4_run_workgroup(const struct lgpu_sh4_req *q) {
     w->local_stack_addr = (uint64_t)(uintptr_t)cs_stack_arena;
     w->local_stack_size = (size_t)LGPU_M4_MAX_WG_WARPS * 32 *
                           LGPU_M4_CS_STACK_PER_LANE;
+    w->stack_base = cs_stack_arena +
+                    (size_t)wi * 32 * LGPU_M4_CS_STACK_PER_LANE;
+    w->stack_stride = LGPU_M4_CS_STACK_PER_LANE;
     w->csr_read = sh4_csr_read;
     w->csr_opaque = c;
     // tex_op stays NULL: a tex send in a CS warp faults (the sim

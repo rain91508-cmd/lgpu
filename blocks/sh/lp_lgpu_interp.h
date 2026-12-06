@@ -136,6 +136,21 @@ struct lp_lgpu_warp_state {
    uint8_t *slm;                   /**< SLM scratch (may be NULL) */
    uint32_t slm_size;
 
+   /* Per-lane stack window: the shell binds the base of this warp's
+    * slice of its stack arena and the per-lane stride it
+    * provisioned. Lane l's own stack window is
+    * [stack_base + l*stack_stride, stack_base + (l+1)*stack_stride).
+    * Stores into it are the lane's private data flow (the
+    * translator demotes cross-block SSA values and phis to stack
+    * slots), not side effects, and are exempt from the killed gate
+    * in the interpreter's store cases; stores that leave the lane
+    * (global/SSBO/image) and AMOs stay gated. (Mirror of the fork
+    * interpreter's fields of the same name; distinct from the
+    * local_stack_* window below, which names the whole arena for
+    * address classification.) */
+   uint8_t *stack_base;
+   uint32_t stack_stride;
+
    /* Bus seam (block copy only): guest addresses that are neither
     * SLM nor inside one of these two declared local windows are
     * GPU-space offsets, served by the shell-bound bus accessors
