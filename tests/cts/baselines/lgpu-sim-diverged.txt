@@ -14,20 +14,26 @@
 # AMOs issued to the memory side and executed where the
 # data lives) is confirmed under gate=all at scale, and
 # all three pass on the LGPU path in run 14 (see
-# runs/ci-run-13-2026-12-06.md). Two entries are new in
-# run 14, both query_pool statistics cases
-# (multiple_queries ...partial_cmdcopy and
-# ...partial_cmdcopy_dstoffset). The fork change cannot
-# explain them -- it touches only the AMO execution path --
-# and the statistics cluster's sim verdicts vary between
-# repetitions (...partial_cmdcopy: Fail in runs 10-11,
-# Pass in run 13, Fail here). The third statistics case,
-# ...cmdcopy_dstoffset, flagged unstable after run 13,
-# diverges again and keeps its unstable flag. This update
-# is committed locally and NOT pushed: the two additions
-# and one decline-count drift are not explained by the
-# fork change, and the recording is held for the user's
-# decision, as run 13's was.
+# runs/ci-run-13-2026-12-06.md). The three query_pool
+# statistics entries in this ledger -- the two new in
+# run 14 (multiple_queries ...partial_cmdcopy and
+# ...partial_cmdcopy_dstoffset) and ...cmdcopy_dstoffset,
+# flagged unstable after run 13 -- are diagnosed debt,
+# not instability: on the sim path the fragment-shader
+# invocation counter is never incremented (the sim's
+# fragment entry point, lp_lgpu_frag_func, never touches
+# ps_invocations, which the gallivm JIT increments in its
+# emitted code), so fragment invocations read exactly 0
+# in every run. Their verdicts vary only in
+# observability: these cases copy results without
+# WAIT_BIT, the copy samples the scene completion fence,
+# and when the result is unavailable the checker skips
+# every value check, masking the defect
+# nondeterministically (root cause and evidence:
+# runs/statistics-instability-2026-12-06.md). The fix is
+# owed at lp_lgpu_frag_func -- per-stamp active-lane
+# counting following the JIT increment's convention --
+# and the three entries stay until it lands.
 # Format: case,RefVerdict,SimVerdict.
 dEQP-VK.compute.pipeline.cooperative_matrix.khr_a.subgroupscope.tensorlayout5d.float16_float16.buffer.rowmajor.tensorlayout,Pass,Fail
 dEQP-VK.compute.pipeline.cooperative_matrix.khr_a.subgroupscope.tensorlayout5d.sint8_sint8.buffer.rowmajor.tensorlayout,Pass,Fail
