@@ -236,3 +236,117 @@ trace), `words_*.log` (per-program words dumps),
 `layer/bdump.c` + `dump-ref/` / `dump-sim/` (output-buffer
 dumps), `coop30_bigstack.jsonl` (control run),
 `restore2.jsonl` (pristine-state re-verification).
+
+## Landing (2026-12-06)
+
+Landed in the Mesa fork as commit `3108963` (branch lgpu-sim,
+local only, on top of `db706b0`). No lgpu-repo code change: the
+SH audit cleared with evidence (below). All verification on
+whss5; evidence in `/Local/chenpeng/coop-fix/`.
+
+### The frame-size mechanism as implemented
+
+- **Measured at codegen**: `lp_lgpu_measure_frame()` in
+  `lp_lgpu_nir.c`, run by `codegen()` on the accepted attempt's
+  `.text`. It decodes the entry prologue's sp adjustments — the
+  immediate `addi sp, sp, imm` plus the materialised-constant
+  form (`lui`/`addi`/`addiw`/`slli` into the register a
+  `sub sp, sp, reg` subtracts), interleaved only with
+  callee-save stores — and stops at the first word outside that
+  vocabulary, and 64 words past the last adjustment regardless,
+  so body code is never mistaken for prologue. A prologue that
+  writes sp in a form the scan cannot evaluate declines the
+  program rather than running it unmeasured. Validation: the
+  scan reproduces this note's frame census exactly for all 10
+  family programs (83,936 / 84,064 / 84,800 / 84,816 B), both as
+  a prototype over the diagnosis's words dumps and as the
+  landed build's own debug line over the 30 cases.
+- **Carried on the program**: `lp_lgpu_program.frame_size`
+  (`lp_lgpu_nir.h`), set for every translated program.
+- **Consumed by the CS shim**: `lp_lgpu_cs_func` provisions
+  per-lane stacks of `max(LP_LGPU_CS_STACK_PER_LANE,
+  frame_size)`, the frame 16 B-aligned; the 64 KiB constant is
+  now the floor, not the size. For this family the provision is
+  84,816 B per lane where the frame previously overran a
+  65,536 B slice.
+
+### The cap and its derivation
+
+`LP_LGPU_FRAME_MAX` = 256 KiB per lane, enforced at translation
+time: a program whose measured frame exceeds the bound declines
+(LGPU_ACCT kind `codegen`; the caller keeps the native JIT)
+instead of running. Derivation: the CS launch path provisions
+one stack arena per workgroup, and a workgroup has at most
+1,024 lanes (llvmpipe's `max_threads_per_block`), so the
+worst-case arena at the cap is 1,024 × 256 KiB = 256 MiB per
+workgroup — the most the launch path will provision. The FS
+shim's fixed per-lane allocation is also 256 KiB, so the same
+cap bounds FS frames by that allocation by construction. The
+VS shim's fixed stack is smaller, so VS programs decline past
+`LP_LGPU_VS_FRAME_MAX` = 2,048 B (the shim's own constant, now
+shared). Net invariant: every translated program's frame fits
+the per-lane stack its shim provisions, and anything larger
+never runs on the sim path — silent cross-lane corruption is
+impossible by construction in all three shims.
+
+### Audit outcomes (same fixed-stack contract)
+
+- **FS shim** (`lp_lgpu_fs.c`, fixed 256 KiB per lane):
+  **cleared, no code change.** The translation cap equals the
+  allocation, so no translated program can overrun it.
+  Measured FS frames are far below: peak 2,032 B (the fractal
+  gate shader, 19,559 words), texquad 32 B, triangle 0;
+  CTS samples (statistics / vertex-input / texture / GLSL
+  heads) peak at 32 B.
+- **VS shim** (`lp_lgpu_vs.c`, fixed 2,048 B per lane):
+  **risk closed at translation, no allocation change.** The
+  fixed slice previously had no check; its size is now the
+  shared `LP_LGPU_VS_FRAME_MAX` constant and VS programs past
+  it decline. The shim engages only through draw's LLVM
+  pipeline (gate apps, block capture); measured VS frames
+  there are 0 B, and no VS translation occurs at all in the
+  sampled CTS sets (the Vulkan path does not route VS through
+  draw there).
+- **Block-model SH** (`blocks/sh/lgpu_sh.c`: CS dispatch at
+  `LGPU_M4_CS_STACK_PER_LANE` = 64 KiB per lane, v1/slot paths
+  at 256 KiB per lane): **cleared with evidence, no code
+  change.** The SH runs a fixed program set, measured
+  exhaustively from the chain's own comp dumps (70 logs, 15
+  distinct streams): the CS kernels are leaf 2,032 B,
+  lbvh_main 5,136 B, lbvh_generate_ir 5,584 B, morton_sort
+  38,880 B — the maximum is 59% of the 64 KiB slice (26,656 B
+  of headroom; morton_sort is the binding case if the kernel
+  set ever grows), and every graphics-path program is
+  ≤ 2,032 B against 256 KiB.
+
+### Verification
+
+- coop30 caselist, sim arm: **30/30 Pass, 30 translated,
+  0 declined** — the new decline path does not fire for the
+  family (frames 83,936–84,816 B ≤ the cap, provisioned in
+  full); ACCT otherwise unchanged. Pre-fix state: khr_b
+  sint8/uint8 Crash, the other 28 Fail.
+- Cross-checks on the closing build: SLM explicit-layout set
+  **1,176/1,176 Pass, 0 declined**; statistics set **333/333
+  Pass, 0 declined** — identical to the fix batch's closing
+  build; no new declines anywhere from the frame bounds.
+- Gates: triangle `c04b34ff…`, texquad `0904bd97…`, SAXPY
+  `9b86fc53…`, reduce `62778836…` byte-exact in both modes.
+  Mandelbulb: native `e05bda4d…` (the golden); the sim render
+  was again off-golden, with a third distinct md5
+  (`2b2ace2a…`, after `ce1136e7…` in the batch record and
+  `b7e2f45c…` earlier in this session) — the pre-existing
+  nondeterminism under separate diagnosis, not chased here.
+- Block chain: `run_m5.sh` currently stops at the comp5
+  graphics step — the rtquery capture run segfaults (rc 139)
+  after many FS executions. **Control: the identical segfault
+  reproduces 3/3 on the pristine `db706b0` build with this
+  change stashed**, so it is not a regression of this landing;
+  it belongs to the same FS-path fragility family as the
+  Mandelbulb phenomenon under separate diagnosis. The chain's
+  kernel-compile steps (all four BVH kernels) pass on the
+  fixed build, and the SH audit evidence above is taken from
+  this run's comp logs. The chain was last fully green at the
+  bus-atomic landing; which later change or machine-state
+  shift made the rtquery capture run segfault deterministically
+  is a question for the FS-path diagnosis, not this landing.
