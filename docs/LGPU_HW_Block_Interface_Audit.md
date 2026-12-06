@@ -125,6 +125,22 @@ FP externals are untouched (SH is a processor; the ruling's
 scope is the fixed-function blocks). New totals: MEM-API 105 /
 STREAM 15 / EMBED 80 / CONFIG 0 / SCAFFOLD 5 = 205.
 
+Revision 2026-12-05 (bus atomics): this revision accompanies
+the bus-atomic landing (rulings G1–G3;
+`docs/LGPU_Bus_Interface.md`). The bus gains one entry point,
+`lgpu_bus_atomic` — a single indivisible read-modify-write
+performed by the bus (ISA §5.5 places global AMOs at the L2
+atomic units), GPU space only, its write snooping through the
+shared watch evaluator exactly like a write burst. SH is its
+only caller: the shell forwards the interpreter's new atomic
+seam (`lp_lgpu_bus_atomic`, with `lp_lgpu_local_atomic` for
+the core-local classes) to it, and the interpreter's AMO case
+no longer splits an AMO into a bus read and a bus write (the
+split's correctness had rested on the harness running a
+single SH process). SH's MEM-API set grows by the one name;
+no other block's set moves. New totals: MEM-API 106 /
+STREAM 15 / EMBED 80 / CONFIG 0 / SCAFFOLD 5 = 206.
+
 Governing framing (the user's): a HW block's interface must be
 clearly defined — as call arguments, return data structures, or
 external function calls. An external function call is **embedded**
@@ -258,6 +274,7 @@ Entry points, and which blocks call them:
 | `lgpu_bus_init` | `(unsigned mask, const char *host_path, const char *gpu_path, const char *reg_path)` | all block main TUs |
 | `lgpu_bus_read` / `lgpu_bus_write` | `(int space, uint64_t off, void *, uint64_t len)` — the unified primitives; any length runs as ≤ `LGPU_BUS_MAX_BURST` (default 256 B) transactions | all blocks |
 | `lgpu_bus_copy` | `(dst_space, dst_off, src_space, src_off, len)` — burst-by-burst through a bounded staging buffer | DMA, BE v1, BE v2 |
+| `lgpu_bus_atomic` | `(int space, uint64_t off, int op, unsigned width, uint64_t operand) -> uint64_t` — one indivisible RMW of an aligned word, performed by the bus; GPU space only; snoops like a write (bus-atomic landing, 2026-12-05) | SH shell |
 | `lgpu_bus_rd32` / `lgpu_bus_wr32` | `(int space, uint64_t off) -> uint32_t` / `(int space, uint64_t off, uint32_t)` | all blocks (rd64/wr64: all but DMA) |
 | `lgpu_bus_reg_rd` / `lgpu_bus_reg_wr` | `(uint32_t off) -> uint32_t` / `(uint32_t off, uint32_t v)` | reg_rd: DMA, GEOM v1, GEOM v2; reg_wr: all |
 | `lgpu_bus_fence` | `()` — full-barrier transaction (F11) | all blocks |
@@ -785,6 +802,17 @@ uint64_t lp_lgpu_bus_load(uint64_t addr, unsigned size);
 void     lp_lgpu_bus_store(uint64_t addr, uint64_t value, unsigned size);
     // the interpreter's memory seam, implemented by the shell
     // over lgpu_bus_read / lgpu_bus_write (GPU space)
+
+uint64_t lp_lgpu_bus_atomic(uint64_t addr, unsigned amo_op,
+                            unsigned size, uint64_t operand);
+uint64_t lp_lgpu_local_atomic(uint8_t *ptr, unsigned amo_op,
+                              unsigned size, uint64_t operand);
+    // the atomic seam (bus-atomic landing, 2026-12-05): the
+    // interpreter issues each AMO as one request and never
+    // performs the RMW; bus_atomic forwards to
+    // lgpu_bus_atomic (the bus executes, at L2), local_atomic
+    // performs the RMW on a core-local pointer the shell
+    // resolved (the SLM unit executes)
 ```
 
 How the interpreter routes a guest access (`load_mem` /
@@ -798,7 +826,11 @@ shell's host pointer, dereferenced directly; (3) anything else
 core-local classes (see F4); class (3) is MEM-API. Instruction
 fetch is *not* routed: the run loop dereferences
 `prog[pc / 4]` through the pointer the shell grants via
-`lgpu_bus_window` at launch (F2).
+`lgpu_bus_window` at launch (F2). AMOs route by the same
+classes through the atomic seam: classes (1)/(2) to
+`lp_lgpu_local_atomic` on the resolved pointer, class (3) to
+`lp_lgpu_bus_atomic` — one request per lane, the RMW executed
+on the memory side in both cases.
 
 The tex/trace callbacks are the model's originating STREAM
 calls: each marshals the warp's op into the pinned request
@@ -817,8 +849,8 @@ fabric stage 1 the transport itself is the fabric's stream API
 
 | Call | TU | Class | Note |
 |---|---|---|---|
-| `lgpu_bus_init`, `lgpu_bus_fence`, `lgpu_bus_rd32`, `lgpu_bus_rd64`, `lgpu_bus_read`, `lgpu_bus_reg_wr`, `lgpu_bus_watch_set_self`, `lgpu_bus_watch_wait`, `lgpu_bus_window`, `lgpu_bus_wr32`, `lgpu_bus_wr64`, `lgpu_bus_write` | shell | MEM-API (12) | read/write appear as the `lp_lgpu_bus_load`/`store` definitions; `lgpu_bus_window` is the setup-time grant for the interpreter's program pointer (F2) |
-| `lp_lgpu_bus_load`, `lp_lgpu_bus_store` | interp (undefined) → shell (definition) | MEM-API (the seam) | counted at block level in the 5 above |
+| `lgpu_bus_atomic`, `lgpu_bus_init`, `lgpu_bus_fence`, `lgpu_bus_rd32`, `lgpu_bus_rd64`, `lgpu_bus_read`, `lgpu_bus_reg_wr`, `lgpu_bus_watch_set_self`, `lgpu_bus_watch_wait`, `lgpu_bus_window`, `lgpu_bus_wr32`, `lgpu_bus_wr64`, `lgpu_bus_write` | shell | MEM-API (13) | read/write appear as the `lp_lgpu_bus_load`/`store` definitions; `lgpu_bus_window` is the setup-time grant for the interpreter's program pointer (F2); `lgpu_bus_atomic` is the AMO seam's forward (bus-atomic landing) |
+| `lp_lgpu_bus_load`, `lp_lgpu_bus_store`, `lp_lgpu_bus_atomic`, `lp_lgpu_local_atomic` | interp (undefined) → shell (definition) | MEM-API (the seam) | counted at block level in the 5 above |
 | tex callback (`sh3_tex_op` via `lp_lgpu_tex_fn`) | interp→shell | STREAM (1) | originates the SH→TEX request stream |
 | trace callback (`sh5_trace_op` via `lp_lgpu_trace_fn`) | interp→shell | STREAM (1) | originates the SH→RT request stream |
 | `lgpu_bus_stream_push`, `lgpu_bus_stream_try_push`, `lgpu_bus_stream_try_pop_any` | shell | STREAM (3) | FRAG posts (blocking push, FRAG1/FRAG2); tex/trace sends (try-push, from the callbacks); response collection and graphics input (try-pop-any over the tunnel pairs) |
@@ -847,8 +879,8 @@ Distinct external call names per block process, by class
 | BE v2 (`lgpu_be2`) | 12 | 1 | 7 | 0 | 0 | 20 |
 | TEX (`lgpu_tex`: shell + sampler) | 6 | 2 | 16 | 0 | 1 | 25 |
 | RT (`lgpu_rt`: shell + traveller) | 5 | 2 | 10 | 0 | 1 | 18 |
-| SH (`lgpu_sh`: shell + interpreter) | 12 | 5 | 14 | 0 | 3 | 34 |
-| **Total** | **105** | **15** | **80** | **0** | **5** | **205** |
+| SH (`lgpu_sh`: shell + interpreter) | 13 | 5 | 14 | 0 | 3 | 35 |
+| **Total** | **106** | **15** | **80** | **0** | **5** | **206** |
 
 Reading of the table:
 

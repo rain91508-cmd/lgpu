@@ -26,6 +26,13 @@
  *     the *request*, never the block).
  *   - lgpu_bus_fence() is the ordering transaction (full-barrier
  *     semantics); blocks never call __sync_synchronize directly.
+ *   - lgpu_bus_atomic() is the atomic transaction (bus-atomic
+ *     landing, 2026-12-05): one indivisible read-modify-write of
+ *     a naturally aligned 4- or 8-byte word, GPU space only,
+ *     performed by the bus itself — atomics live where the data
+ *     is coherent (ISA §5.5), so the RMW is the bus's, never the
+ *     issuing block's. Its write snoops exactly like a write
+ *     burst (the shared lgpu_watch_snoop below).
  *   - lgpu_bus_window() is the ONLY pointer the bus hands out: a
  *     setup-time grant for the two compiled-code paths that cannot
  *     transact per access — (i) the TEX shell programming the JIT
@@ -513,6 +520,133 @@ static inline void lgpu_bus_copy(int dst_space, uint64_t dst_off,
              (unsigned long long)n);
     done += n;
   }
+}
+
+/* ------------------------------------------------ atomic RMW
+ * lgpu_bus_atomic(): the bus's atomic transaction (bus-atomic
+ * landing, 2026-12-05, rulings G1–G3). The ISA assigns a global
+ * AMO's read-modify-write to the memory system — "atomics live
+ * where the data is coherent" (ISA §5.5: global addresses
+ * execute at the L2 atomic units, .gpu scope) — so the bus
+ * performs the RMW itself, in one place, and returns the old
+ * value; the issuing block never splits it into a read and a
+ * write.
+ *
+ * G1: one generic primitive; the operation is an enum whose
+ * values are the RISC-V A-extension funct5[6:2] codes — the
+ * same decode the SH interpreter produces from the instruction
+ * — so an AMO passes from decoder to bus with no remapping
+ * table. G2: GPU space only; any other space faults, as do an
+ * unaligned address and an out-of-range one (an AMO is a single
+ * naturally aligned word, never a burst). G3: the atomic's
+ * write snoops exactly like a write burst — the shared
+ * lgpu_watch_snoop above, address-only trip semantics (fabric
+ * W5), not a copy of it. aq/rl are not modeled, exactly as the
+ * interpreter treats them today.
+ *
+ * The RMW is performed per-address on the shared backing with
+ * host __atomic builtins: a compare-exchange loop, so every
+ * operation in the set — including the min/max forms, which
+ * have no fetch-op builtin — is one indivisible step. The
+ * backing is a MAP_SHARED mapping, so the host atomics are
+ * indivisible across the block PROCESSES sharing it, not just
+ * across threads.
+ */
+enum lgpu_bus_atomic_op {
+  LGPU_BUS_AMO_ADD  = 0x00,
+  LGPU_BUS_AMO_SWAP = 0x01,
+  LGPU_BUS_AMO_XOR  = 0x04,
+  LGPU_BUS_AMO_OR   = 0x08,
+  LGPU_BUS_AMO_AND  = 0x0C,
+  LGPU_BUS_AMO_MIN  = 0x10,  /* signed */
+  LGPU_BUS_AMO_MAX  = 0x14,  /* signed */
+  LGPU_BUS_AMO_MINU = 0x18,
+  LGPU_BUS_AMO_MAXU = 0x1C,
+};
+
+static inline uint32_t lgpu_bus_amo_apply32(uint32_t o, int op,
+                                            uint32_t r) {
+  switch (op) {
+    case LGPU_BUS_AMO_ADD:  return o + r;
+    case LGPU_BUS_AMO_SWAP: return r;
+    case LGPU_BUS_AMO_XOR:  return o ^ r;
+    case LGPU_BUS_AMO_OR:   return o | r;
+    case LGPU_BUS_AMO_AND:  return o & r;
+    case LGPU_BUS_AMO_MIN:  return (int32_t)o < (int32_t)r ? o : r;
+    case LGPU_BUS_AMO_MAX:  return (int32_t)o > (int32_t)r ? o : r;
+    case LGPU_BUS_AMO_MINU: return o < r ? o : r;
+    case LGPU_BUS_AMO_MAXU: return o > r ? o : r;
+    default:                return o;  /* unreachable: validated */
+  }
+}
+
+static inline uint64_t lgpu_bus_amo_apply64(uint64_t o, int op,
+                                            uint64_t r) {
+  switch (op) {
+    case LGPU_BUS_AMO_ADD:  return o + r;
+    case LGPU_BUS_AMO_SWAP: return r;
+    case LGPU_BUS_AMO_XOR:  return o ^ r;
+    case LGPU_BUS_AMO_OR:   return o | r;
+    case LGPU_BUS_AMO_AND:  return o & r;
+    case LGPU_BUS_AMO_MIN:  return (int64_t)o < (int64_t)r ? o : r;
+    case LGPU_BUS_AMO_MAX:  return (int64_t)o > (int64_t)r ? o : r;
+    case LGPU_BUS_AMO_MINU: return o < r ? o : r;
+    case LGPU_BUS_AMO_MAXU: return o > r ? o : r;
+    default:                return o;  /* unreachable: validated */
+  }
+}
+
+static inline uint64_t lgpu_bus_atomic(int space, uint64_t off,
+                                       int op, unsigned width,
+                                       uint64_t operand) {
+  if (space != LGPU_BUS_GPU)
+    lgpu_bus_fault("atomic outside GPU space", space, off, width);
+  if (width != 4 && width != 8)
+    lgpu_bus_fault("bad atomic width", space, off, width);
+  if (off & (uint64_t)(width - 1))
+    lgpu_bus_fault("unaligned atomic", space, off, width);
+  if (!lgpu_bus_range_ok(space, off, width))
+    lgpu_bus_fault("bad atomic", space, off, width);
+  switch (op) {
+    case LGPU_BUS_AMO_ADD: case LGPU_BUS_AMO_SWAP:
+    case LGPU_BUS_AMO_XOR: case LGPU_BUS_AMO_OR:
+    case LGPU_BUS_AMO_AND: case LGPU_BUS_AMO_MIN:
+    case LGPU_BUS_AMO_MAX: case LGPU_BUS_AMO_MINU:
+    case LGPU_BUS_AMO_MAXU:
+      break;
+    default:
+      lgpu_bus_fault("bad atomic op", space, off, width);
+  }
+  uint64_t old;
+  if (width == 4) {
+    uint32_t *q = (uint32_t *)(void *)(lgpu_bus_base[space] + off);
+    uint32_t o = __atomic_load_n(q, __ATOMIC_SEQ_CST);
+    for (;;) {
+      uint32_t n = lgpu_bus_amo_apply32(o, op, (uint32_t)operand);
+      if (__atomic_compare_exchange_n(q, &o, n, false,
+                                      __ATOMIC_SEQ_CST,
+                                      __ATOMIC_SEQ_CST))
+        break;
+    }
+    old = o;
+  } else {
+    uint64_t *q = (uint64_t *)(void *)(lgpu_bus_base[space] + off);
+    uint64_t o = __atomic_load_n(q, __ATOMIC_SEQ_CST);
+    for (;;) {
+      uint64_t n = lgpu_bus_amo_apply64(o, op, operand);
+      if (__atomic_compare_exchange_n(q, &o, n, false,
+                                      __ATOMIC_SEQ_CST,
+                                      __ATOMIC_SEQ_CST))
+        break;
+    }
+    old = o;
+  }
+  LGPU_LOG(BUS, "lgpu_bus: %s atomic gpu off=0x%llx width=%u "
+           "op=0x%x old=0x%llx\n",
+           program_invocation_short_name, (unsigned long long)off,
+           width, (unsigned)op, (unsigned long long)old);
+  lgpu_watch_snoop(space, off, width);
+  return old;
 }
 
 /* The ordering transaction: full-barrier semantics, traced under

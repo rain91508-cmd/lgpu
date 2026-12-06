@@ -61,6 +61,10 @@ void lgpu_bus_wr64(int space, uint64_t off, uint64_t v);
 uint32_t lgpu_bus_reg_rd(uint32_t off);
 void     lgpu_bus_reg_wr(uint32_t off, uint32_t v);
 
+/* the atomic transaction (bus-atomic landing, 2026-12-05) */
+uint64_t lgpu_bus_atomic(int space, uint64_t off, int op,
+                         unsigned width, uint64_t operand);
+
 /* ordering, validation, and the window exception */
 void lgpu_bus_fence(void);
 bool lgpu_bus_range_ok(int space, uint64_t off, uint64_t len);
@@ -100,6 +104,45 @@ same sites — ring publication (record write → fence → head
 advance) and consumption (head read → fence → record read) keep
 exactly the v1 ordering. No block calls `__sync_synchronize`
 itself.
+
+### The atomic transaction: `lgpu_bus_atomic`
+
+`lgpu_bus_atomic(space, off, op, width, operand)` performs one
+indivisible read-modify-write of a single naturally aligned
+word (width 4 or 8) and returns the old value (bus-atomic
+landing, 2026-12-05, rulings G1–G3). The ISA assigns a global
+AMO's RMW to the memory system — global addresses execute at
+the L2 atomic units, `.gpu` scope, "atomics live where the
+data is coherent" (ISA §5.5) — so the bus performs the RMW
+itself, in one place; an issuing block never splits an AMO
+into a bus read and a bus write. Before this landing the SH
+interpreter did exactly that split, and its correctness rested
+entirely on the harness running a single SH process.
+
+- **G1 — one generic primitive.** `op` is an
+  `enum lgpu_bus_atomic_op` whose values are the RISC-V
+  A-extension funct5[6:2] codes (add, swap, xor, or, and,
+  signed/unsigned min/max) — the same decode the SH
+  interpreter produces from the instruction, so an AMO passes
+  from decoder to bus with no remapping table.
+- **G2 — GPU space only.** Any other space faults, as do a bad
+  width, an unaligned address, and an out-of-range one (an AMO
+  is a single aligned word, never a burst). aq/rl are not
+  modeled, exactly as the interpreter treats them.
+- **G3 — the write snoops like a write.** After the RMW, the
+  atomic runs the shared watch evaluator
+  (`lgpu_watch_snoop`, address-only trips, fabric W5) over its
+  word, exactly as a write burst does — the snoop domain stays
+  "every GPU-side bus write", with no atomic-shaped hole.
+
+Inside the bus the RMW is a host `__atomic` compare-exchange
+loop on the mapped word: per-address, and indivisible across
+the block *processes* sharing the MAP_SHARED backing, not just
+across threads. Directed coverage:
+`blocks/checker/bus_atomic_test.c` (every op × width against a
+sequential reference; eight processes hammering adds on one
+word with the exact old-value multiset checked; a live watch
+trip on an atomic's write; the HOST-space fault).
 
 ### Validation without data movement: `lgpu_bus_range_ok`
 
@@ -414,6 +457,17 @@ space. Address classes, in order:
 
 Instruction fetch is the window exception above: the shell
 grants the program pointer via `lgpu_bus_window` at launch.
+
+AMOs take the same seam (bus-atomic landing, 2026-12-05): the
+interpreter issues each lane's AMO as one atomic request
+(`amo_mem`) and never performs the RMW itself. A bus-class
+address goes to `lp_lgpu_bus_atomic`, which the shell forwards
+to `lgpu_bus_atomic` — the RMW is executed in the bus, at L2.
+A core-local address (SLM aperture or a declared local window)
+goes to `lp_lgpu_local_atomic` with the resolved pointer, and
+the shell performs the RMW on its own memory — the SLM unit
+executing. Killed lanes issue no request: they read the
+current value and lose the side effect, like stores.
 
 The block copy of the interpreter therefore diverges from the
 Mesa fork's sim copy by this seam (as it already did by the M3

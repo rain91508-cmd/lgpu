@@ -180,6 +180,10 @@ numbering, not table indices.
   on its own tail updates.)
 - **Register writes are snooped like data writes.** The doorbell
   rendezvous (§4.2) depends on this.
+- **Atomic writes are snooped like data writes.** The bus's
+  atomic transaction (`lgpu_bus_atomic`; bus-atomic landing,
+  2026-12-05, ruling G3) is a write transaction in the domain:
+  its read-modify-write runs the same evaluation over its word.
 - **Coalescing.** Repeated trips of an entry before the owner
   waits set one pending bit; no trip count is kept or returned.
 
@@ -686,6 +690,16 @@ well: both fabric features now exist in code.
   from a clean state with both fabric stages in place:
   342 check-ok, all pixel-exact, TEX checker 40/40,
   traffic 18,765 unchanged.
+- **Bus atomics (2026-12-05).** `lgpu_bus_atomic` joins the
+  bus API (`docs/LGPU_Bus_Interface.md`): one indivisible
+  read-modify-write performed by the bus itself — ISA §5.5
+  places global AMOs at the L2 atomic units — GPU space only,
+  its write snooping exactly like a write burst (§2.4, ruling
+  G3). SH's interpreter now issues each AMO to the memory side
+  as one request instead of splitting it into a bus read and
+  a bus write (the split's correctness had rested on the
+  harness running a single SH process). Directed test:
+  `blocks/checker/bus_atomic_test.c`.
 
 ## 6. References
 

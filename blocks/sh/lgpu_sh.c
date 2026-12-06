@@ -141,6 +141,81 @@ void lp_lgpu_bus_store(uint64_t addr, uint64_t value, unsigned size) {
   lgpu_bus_write(LGPU_BUS_GPU, addr, &value, size);
 }
 
+/* The interpreter's atomic binding (bus-atomic landing): a
+ * global AMO is forwarded to the bus's atomic primitive — the
+ * bus performs the read-modify-write at L2 and returns the old
+ * value (ISA §5.5). */
+uint64_t lp_lgpu_bus_atomic(uint64_t addr, unsigned amo_op,
+                            unsigned size, uint64_t operand) {
+  return lgpu_bus_atomic(LGPU_BUS_GPU, addr, (int)amo_op, size,
+                         operand);
+}
+
+static uint64_t sh_amo_apply(uint64_t o, unsigned amo_op,
+                             uint64_t r, unsigned size) {
+  if (size == 4) {
+    const uint32_t o32 = (uint32_t)o, r32 = (uint32_t)r;
+    uint32_t n32 = o32;
+    switch (amo_op) {
+    case 0x00: n32 = o32 + r32; break;          /* add  */
+    case 0x01: n32 = r32; break;                /* swap */
+    case 0x04: n32 = o32 ^ r32; break;          /* xor  */
+    case 0x08: n32 = o32 | r32; break;          /* or   */
+    case 0x0C: n32 = o32 & r32; break;          /* and  */
+    case 0x10: n32 = (int32_t)o32 < (int32_t)r32 ? o32 : r32; break;
+    case 0x14: n32 = (int32_t)o32 > (int32_t)r32 ? o32 : r32; break;
+    case 0x18: n32 = o32 < r32 ? o32 : r32; break;
+    case 0x1C: n32 = o32 > r32 ? o32 : r32; break;
+    default: break;  /* unreachable: the interpreter validated */
+    }
+    return n32;
+  }
+  uint64_t nv = o;
+  switch (amo_op) {
+  case 0x00: nv = o + r; break;
+  case 0x01: nv = r; break;
+  case 0x04: nv = o ^ r; break;
+  case 0x08: nv = o | r; break;
+  case 0x0C: nv = o & r; break;
+  case 0x10: nv = (int64_t)o < (int64_t)r ? o : r; break;
+  case 0x14: nv = (int64_t)o > (int64_t)r ? o : r; break;
+  case 0x18: nv = o < r ? o : r; break;
+  case 0x1C: nv = o > r ? o : r; break;
+  default: break;  /* unreachable: the interpreter validated */
+  }
+  return nv;
+}
+
+/* The core-local atomic perform: ptr resolves into shell-owned
+ * memory — the workgroup's SLM buffer (the SLM unit executing)
+ * or a declared local window. One indivisible host-atomic
+ * read-modify-write on the word (a compare-exchange loop, as
+ * in the bus), returning the old value. */
+uint64_t lp_lgpu_local_atomic(uint8_t *ptr, unsigned amo_op,
+                              unsigned size, uint64_t operand) {
+  if (size == 4) {
+    uint32_t *q = (uint32_t *)(void *)ptr;
+    uint32_t o = __atomic_load_n(q, __ATOMIC_SEQ_CST);
+    for (;;) {
+      uint32_t n =
+          (uint32_t)sh_amo_apply(o, amo_op, operand, 4);
+      if (__atomic_compare_exchange_n(q, &o, n, false,
+                                      __ATOMIC_SEQ_CST,
+                                      __ATOMIC_SEQ_CST))
+        return o;
+    }
+  }
+  uint64_t *q = (uint64_t *)(void *)ptr;
+  uint64_t o = __atomic_load_n(q, __ATOMIC_SEQ_CST);
+  for (;;) {
+    uint64_t n = sh_amo_apply(o, amo_op, operand, 8);
+    if (__atomic_compare_exchange_n(q, &o, n, false,
+                                    __ATOMIC_SEQ_CST,
+                                    __ATOMIC_SEQ_CST))
+      return o;
+  }
+}
+
 // Per-lane interpreter stacks (host-local launch state, as in the
 // sim shims: 256 KiB per lane covers the S5-demoted SSA frames).
 #define STACK_PER_LANE (256 * 1024)

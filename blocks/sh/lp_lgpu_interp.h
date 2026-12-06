@@ -258,5 +258,23 @@ int lp_lgpu_warp_run(struct lp_lgpu_warp_state *w,
 uint64_t lp_lgpu_bus_load(uint64_t addr, unsigned size);
 void lp_lgpu_bus_store(uint64_t addr, uint64_t value, unsigned size);
 
+/* Atomic hooks (bus-atomic landing, 2026-12-05): an AMO is
+ * issued to the memory side as ONE request and performed there;
+ * the interpreter never splits it into a load and a store. The
+ * classification matches load/store exactly: a bus-class
+ * (global) address goes to lp_lgpu_bus_atomic, which the shell
+ * forwards to the bus's own atomic primitive (lgpu_bus_atomic —
+ * the RMW is executed in the bus, at L2; ISA §5.5); a
+ * core-local address (the SLM aperture or a declared local
+ * window) goes to lp_lgpu_local_atomic with the resolved
+ * pointer into shell-owned memory, and the shell performs the
+ * RMW there (the SLM unit executing). Both return the old
+ * value. amo_op carries the A-extension funct5[6:2] decode,
+ * unchanged from the instruction to the memory side. */
+uint64_t lp_lgpu_bus_atomic(uint64_t addr, unsigned amo_op,
+                            unsigned size, uint64_t operand);
+uint64_t lp_lgpu_local_atomic(uint8_t *ptr, unsigned amo_op,
+                              unsigned size, uint64_t operand);
+
 #endif
 
