@@ -1,40 +1,33 @@
 # LGPU-owned sim-vs-reference divergences. Recorded from CI
-# run 13 (2026-12-05, https://github.com/rain91508-cmd/lgpu/actions/runs/47554750614):
-# 6,408 cases whose sim-arm verdict differed from the
-# reference arm on the target set (266 Crash, 6,142 Fail).
-# This is the debt ledger after run 13; an entry is removed
-# only when a fix retires the divergence — under gate=all a
-# recorded case that stops diverging is itself unexpected.
-# The 74 environment-sensitive entries recorded after
-# run 11 are RETIRED by this update: the def_comp_as f16
-# fix (fork efd48c3) and the interpreter's Zfh support
-# (fork e004a93) removed the width-losing bitcast that
-# manufactured them, and all 74 pass on the LGPU path in
-# run 13 (see runs/ci-run-12-2026-12-05.md). Four entries
-# are new in run 13. One, a query_pool statistics case,
-# is flagged unstable in that note: untouched by the fork
-# changes, its sim verdict varies between repetitions.
-# The other three — glsl.atomic_operations
-# *_compute_reference cases — are diagnosed debt, not
-# instability: the fork's warp interpreter executes a
-# global AMO as an unsynchronized host load/compute/store
-# (lp_lgpu_interp.c, AMO case), so atomics from different
-# workgroups interleave on llvmpipe's CS thread pool and
-# lose updates the ISA's device scope forbids. Root cause
-# and evidence: runs/atomic-instability-2026-12-05.md.
-# The fix has now LANDED LOCALLY (2026-12-05, not yet
-# pushed): the bus-atomic landing -- AMOs are issued to
-# the memory side as one atomic request per lane and
-# executed where the data lives (in the block model, by
-# the new lgpu_bus_atomic primitive in the bus at L2; in
-# the sim, by the shim's host-atomic binding) -- lgpu
-# ae2897c, fork a6e2589. The three cases pass 30/30
-# repetitions at the default thread count on whss5. The
-# entries themselves are unchanged: they retire only
-# after a future CI recount confirms the fix under
-# gate=all; until then they stay here, and under that
-# gate a recorded case that stops diverging is itself
-# unexpected.
+# run 14 (2026-12-06,
+# https://github.com/rain91508-cmd/lgpu/actions/runs/47592216540,
+# with shard 18 recovered by run 47606374392 after four
+# runner terminations): 6,407 cases whose sim-arm verdict
+# differed from the reference arm on the target set (266
+# Crash, 6,141 Fail). This is the debt ledger after
+# run 14; an entry is removed only when a fix retires the
+# divergence -- under gate=all a recorded case that stops
+# diverging is itself unexpected.
+# The three glsl.atomic_operations *_compute_reference
+# entries recorded after run 13 are RETIRED by this
+# update: the bus-atomic fix (fork a6e2589; lgpu ae2897c --
+# AMOs issued to the memory side and executed where the
+# data lives) is confirmed under gate=all at scale, and
+# all three pass on the LGPU path in run 14 (see
+# runs/ci-run-13-2026-12-06.md). Two entries are new in
+# run 14, both query_pool statistics cases
+# (multiple_queries ...partial_cmdcopy and
+# ...partial_cmdcopy_dstoffset). The fork change cannot
+# explain them -- it touches only the AMO execution path --
+# and the statistics cluster's sim verdicts vary between
+# repetitions (...partial_cmdcopy: Fail in runs 10-11,
+# Pass in run 13, Fail here). The third statistics case,
+# ...cmdcopy_dstoffset, flagged unstable after run 13,
+# diverges again and keeps its unstable flag. This update
+# is committed locally and NOT pushed: the two additions
+# and one decline-count drift are not explained by the
+# fork change, and the recording is held for the user's
+# decision, as run 13's was.
 # Format: case,RefVerdict,SimVerdict.
 dEQP-VK.compute.pipeline.cooperative_matrix.khr_a.subgroupscope.tensorlayout5d.float16_float16.buffer.rowmajor.tensorlayout,Pass,Fail
 dEQP-VK.compute.pipeline.cooperative_matrix.khr_a.subgroupscope.tensorlayout5d.sint8_sint8.buffer.rowmajor.tensorlayout,Pass,Fail
@@ -1248,9 +1241,6 @@ dEQP-VK.compute.shader_object_spirv.workgroup_memory_explicit_layout.zero.uvec4_
 dEQP-VK.compute.shader_object_spirv.workgroup_memory_explicit_layout.zero.uvec4_array_to_vec4_double_array_4,Pass,Fail
 dEQP-VK.compute.shader_object_spirv.zero_initialize_workgroup_memory.composites.5,Pass,Fail
 dEQP-VK.compute.shader_object_spirv.zero_initialize_workgroup_memory.composites.9,Pass,Fail
-dEQP-VK.glsl.atomic_operations.or_signed64bit_compute_reference,Pass,Fail
-dEQP-VK.glsl.atomic_operations.or_signed_compute_reference,Pass,Fail
-dEQP-VK.glsl.atomic_operations.xor_unsigned64bit_compute_reference,Pass,Fail
 dEQP-VK.glsl.builtin.precision.ceil.highp.scalar,Pass,Fail
 dEQP-VK.glsl.builtin.precision.ceil.highp.vec2,Pass,Fail
 dEQP-VK.glsl.builtin.precision.ceil.highp.vec3,Pass,Fail
@@ -5479,6 +5469,8 @@ dEQP-VK.query_pool.statistics_query.multiple_queries.input_assembly_vertex_fragm
 dEQP-VK.query_pool.statistics_query.multiple_queries.input_assembly_vertex_fragment_cmdcopy_dstoffset_stride_zero,Pass,Fail
 dEQP-VK.query_pool.statistics_query.multiple_queries.input_assembly_vertex_fragment_cmdcopy_stride_zero,Pass,Fail
 dEQP-VK.query_pool.statistics_query.multiple_queries.input_assembly_vertex_fragment_partial,Pass,Fail
+dEQP-VK.query_pool.statistics_query.multiple_queries.input_assembly_vertex_fragment_partial_cmdcopy,Pass,Fail
+dEQP-VK.query_pool.statistics_query.multiple_queries.input_assembly_vertex_fragment_partial_cmdcopy_dstoffset,Pass,Fail
 dEQP-VK.query_pool.statistics_query.multiple_queries.input_assembly_vertex_fragment_wait,Pass,Fail
 dEQP-VK.query_pool.statistics_query.multiple_queries.input_assembly_vertex_fragment_wait_cmdcopy,Pass,Fail
 dEQP-VK.query_pool.statistics_query.multiple_queries.input_assembly_vertex_fragment_wait_cmdcopy_dstoffset,Pass,Fail
