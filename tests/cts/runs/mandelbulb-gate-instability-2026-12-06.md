@@ -202,3 +202,57 @@ recorded before item 3 changes.
 Diagnosis complete. The fix is a small, well-scoped interpreter
 change plus its SH mirror; landing it, and re-running the owed
 push + CI recount, are separate decisions for the user.
+
+## Landing (2026-12-06)
+
+The fix shape above is landed: fork `95fce84` (interpreter +
+FS/CS/VS shims), lgpu `83e998b` (SH mirror, G5). Local commits
+only; no pushes.
+
+Mechanism as implemented: `stack_base` / `stack_stride` on
+`lp_lgpu_warp_state` (next to `slm` / `slm_size`), bound by
+each shim to the arena it provisioned -- FS: the thread-local
+arena (256 KiB/lane); CS: the per-warp slice of the workgroup
+arena at the frame-size-provisioned stride of fork `3108963`;
+VS: its fixed arena. In the interpreter, a new `in_own_stack()`
+test in the store cases (0x23 integer, 0x27 FP) exempts a store
+whose target lies wholly inside the executing lane's own window
+`[base + l*stride, base + (l+1)*stride)` from the killed gate;
+all other stores and AMOs gate exactly as before, so item 3's
+vertex_input semantics (born-dead lanes' side-effecting stores
+suppressed) are preserved by construction. The SH copy carries
+the identical fields, helper and store changes; the shell binds
+them at its four launch sites (v1 VS, v1 FS, per-slot VS/FS,
+CS with its per-warp slice of the CS arena). Nothing is
+hard-coded: both copies read the geometry from the warp state,
+so the exemption tracks whatever arena geometry the shim
+provisioned, frame-size-aware CS stacks included.
+
+Verification (fixed build, cold shader cache throughout):
+
+- Mandelbulb sim gate: 10/10 consecutive renders byte-exact
+golden (md5 e05bda4d...), default thread count, 10.7-11.2 s
+each (the faulting shape took 80-100 s), zero interpreter
+faults; plus one LP_NUM_THREADS=1 render, golden, zero
+faults. The other four gates byte-exact in both modes
+(triangle c04b34ff, texquad 0904bd97, SAXPY 9b86fc53,
+reduce 62778836).
+- vertex_input (item 3's set): 658/658 Pass, 0 declines --
+the intended half of the seeding is intact.
+- FS-heavy sets verified on defect-containing builds during
+the batch, re-run in full on the fixed build: GLSL 789/789,
+texture swizzle 871/871, image view swizzle 208/208, pipeline
+residue 27/27, statistics 333/333 -- all Pass.
+- CS cross-checks: SLM explicit layout 1,176/1,176, coop
+matrix 30/30 -- all Pass. LGPU_ACCT across every re-run set:
+4,098 translations, 0 declines (unchanged).
+- Block chain (run_m5.sh, cold roots): full PASS, 342
+check-ok. The comp5 rtquery capture step -- which segfaulted
+3/3 on fork db706b0 (the same defect in the SH copy) -- now
+completes, render md5 dd9cc4b6 == golden. (One stale-state
+note: the chain's M4 Spike-differential checker copies into a
+fixed workdir under the default m4-runs root and cannot
+tolerate a pre-existing tree; the first chain attempt stopped
+there on a leftover from an earlier run. The stale run-output
+roots were cleared and the chain re-run cold; no code was
+changed for this.)
