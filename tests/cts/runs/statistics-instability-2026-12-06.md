@@ -304,3 +304,106 @@ correct as recorded. Do not hold the push for the fix
 itself — it is separate fork work with its own landing
 decision, and the ledger's purpose is to record
 diagnosed debt, as it did for the atomic entries.
+
+## Landing record (2026-12-06)
+
+The fix described above is landed in the fork as
+**`c042bc3`** ("llvmpipe/lgpu: count fragment invocations
+in lp_lgpu_frag_func", on top of `a6e2589`; local commit,
+not pushed). One file, +18 lines:
+`src/gallium/drivers/llvmpipe/lp_lgpu_fs.c`.
+
+**Convention as implemented.** In `lp_lgpu_frag_func`, per
+stamp, immediately after the rasterizer's mask is permuted
+into lane order and before the interpreter runs:
+`thread_data->ps_invocations += popcount(stamp_mask)`.
+This mirrors the JIT's increment point for point:
+
+- *What is counted* — the popcount of the execution mask,
+  the same quantity `lp_build_occlusion_count` adds in
+  `generate_fs_loop` (there per loop iteration over the
+  stamp's mask chunks; here once per stamp over the same
+  16 bits — the sums are identical).
+- *When* — at shader entry, before the body, exactly where
+  the JIT emits it (before `lp_build_nir_soa`). Discards in
+  the shader therefore cannot subtract, in either arm.
+- *Helper lanes* — counted exactly as the JIT counts them:
+  the mask is the coverage mask the rasterizer handed in,
+  unmodified. Sim-supported variants have no depth/stencil
+  test, so no early-test mask modification intervenes in
+  either path.
+- *The null-shader guard* — the JIT skips the count when
+  `num_instructions <= 1`. That case cannot reach the sim:
+  the translator declines any FS that writes no color
+  output (`lp_lgpu_nir.c`, "FS writes no color output"),
+  and the shim is only installed for translated programs,
+  so every program the shim runs is a color-writing shader
+  whose NIR necessarily has more than one instruction.
+- The existing snapshot path (`lp_rast_begin/end_query`,
+  `lp_query.c` sums) picks the count up unchanged; the
+  IA/VS counters, the occlusion path, and the query
+  begin/end/copy paths are untouched, as is the translator.
+
+**Verification (whss5, fork `c042bc3`, cold shader cache).**
+
+- *Controls, exact numbers.* The two deterministic
+  controls — `multiple_queries.input_assembly_vertex_fragment`
+  (host read) and `…_wait_cmdcopy` — pass on the sim arm.
+  A verification-only Vulkan layer (scratch tooling, not
+  in either repo) dumped the actual result values on both
+  arms and both read paths: IA vertices 15, IA primitives
+  5, **fragment invocations 2048**, availability 1 —
+  bit-identical between the reference arm and the fixed
+  sim arm. (Pre-fix the same controls failed 48/48 with
+  fragment = 0.) 2048 sits inside the checker's
+  [2016, 2304] latitude, and the sim now lands on the
+  reference's exact value, not merely inside the range.
+- *Family.* All 13 `multiple_queries.input_assembly_vertex_fragment`
+  members pass on the sim arm (all translated, none
+  declined). Honest caveat: the five unwaited-copy members
+  (`…_cmdcopy`, `…_cmdcopy_dstoffset`,
+  `…_cmdcopy_dstoffset_stride_zero`, `…_partial_cmdcopy`,
+  `…_partial_cmdcopy_dstoffset`) may pass locally through
+  the availability gate described above, so their local
+  passes are not, by themselves, counted passes; their
+  proof is the control pair — identical scene and queries,
+  waited reads exposing exactly 2048 on both arms. Their
+  retirement is for the next CI recount to confirm, where
+  the gate samples "ready" often enough to expose the
+  value.
+- *Wider sweep.* All **333** `query_pool.statistics_query`
+  entries in the standing diverged baseline were run on
+  the sim arm: **333/333 Pass**, every one translated,
+  none declined, no crashes. All 333 check fragment
+  invocations — 120 `fragment_shader_invocations.*`, 120
+  `host_query_reset.fragment_shader_invocations.*`, 81
+  `reset_after_copy.fragment_shader_invocations.*`
+  (including the cases this note saw failing with the
+  got-0 signature), and 12 `multiple_queries.…_fragment`
+  members — so the fragment/non-fragment split of the
+  retirement is 333 / 0: the baseline's statistics set
+  contains no fragment-free entries (the IA/VS-only
+  siblings were never diverged, as this note's boundary
+  section records). Of the 333, 329 read through waited
+  or host paths (all non-multiple_queries copies in the
+  CTS source carry `VK_QUERY_RESULT_WAIT_BIT`) and are
+  counted passes outright; the remaining 4 are the
+  unwaited family members covered by the caveat above.
+- *Regression gates* (fork ICD, native + `LGPU_SIM`,
+  byte-exact): triangle `c04b34ff…`, texquad `0904bd97…`
+  (run from `gates/tex/` — the app resolves its shaders
+  relative to the working directory), Mandelbulb vs the
+  `LGPU_REF_SFU` contract golden `e05bda4d…`, SAXPY
+  `9b86fc53…`, reduce `62778836…`.
+- *Accounting.* `LGPU_ACCT` output unchanged (translator
+  untouched); the control runs show the usual
+  `LGPU-ACCT translated stage=FS` lines with
+  `translated=1, declined=0`.
+
+Evidence staged at `/Local/chenpeng/stats-fix/` on whss5
+(control/family/sweep jsonl + logs, the layer source, the
+gate outputs). The three baseline entries this note
+diagnosed, and the wider 333, retire only when a CI
+recount runs against the pushed fix; pushing `c042bc3`
+and triggering that recount are, as before, separate
+decisions.
