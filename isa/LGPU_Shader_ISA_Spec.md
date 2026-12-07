@@ -165,6 +165,8 @@ Addresses below are v0.1 assignments.
 | 0x8D5 | `lgpu.helper` | FS | 1 = helper invocation (lane outside coverage, present for derivatives) |
 | 0x8D6 | `lgpu.vertexid` | VS | Vertex ID |
 | 0x8D7 | `lgpu.instanceid` | VS | Instance ID |
+| 0x8D8 | `lgpu.baseinstance` | VS | First instance of the draw (its start-instance parameter) |
+| 0x8D9 | `lgpu.viewindex` | VS/FS | Multiview view index of the draw |
 
 **Configuration — uniform, read-only:**
 | CSR | Name | Value |

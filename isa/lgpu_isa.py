@@ -84,6 +84,8 @@ CSR_GRAPHICS = {
     0x8D5: "lgpu.helper",      # FS: 1 = helper invocation
     0x8D6: "lgpu.vertexid",    # VS: vertex ID
     0x8D7: "lgpu.instanceid",  # VS: instance ID
+    0x8D8: "lgpu.baseinstance",  # VS: first instance of the draw
+    0x8D9: "lgpu.viewindex",     # VS/FS: multiview view index
 }
 
 # Configuration — uniform, read-only.
