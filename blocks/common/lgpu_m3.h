@@ -127,6 +127,23 @@ _Static_assert(sizeof(struct lgpu_draw_state3_ext) == 32,
 // dropped (no fault, no write). Other formats fault, as do
 // misaligned / out-of-table handles (D-ISA-13, as for all ops).
 
+//   IATOM (the iatom group, pinned 2026-12-07): the request's
+//   group field carries LGPU_IATOM_FUNCT5 (tex-group requests
+//   carry LGPU_TEX_FUNCT5); funct3/aux carry the iatom op
+//   family/form. Per lane: coords[0] = x bits (f[B]), coords[1]
+//   = y bits (f[B+1]), coords[2] = z/layer bits (f[B+2]),
+//   coords[3] = f[B+3] (unused), lod = value bits (f[B+4]),
+//   level = compare bits (f[B+5]). The response's rgba[l][0]
+//   carries the old texel value's bits; SH installs it NaN-boxed
+//   at f[B]. TEX executes the integer AMO forms through
+//   lgpu_bus_atomic (the section 5.5 discipline: the RMW is the
+//   memory system's) for descriptor format 8 (R32_FLOAT — the
+//   only 32-bit scalar format the descriptor table carries),
+//   target 2D, level 0; the float forms, the wrap forms and
+//   compare-exchange have no bus primitive and fault, as do
+//   other formats/targets — out of coverage, like LOAD/STORE on
+//   a non-format-1 image.
+//
 // ------------------------------------------------------------ M3 statistics
 // SH block (stats block LGPU_BLK_SH), beyond the M1/M2 slots
 // (c[0]=REQ c[1]=ITEMS c[2]=WARPS c[4]=ERR c[8]=tex sends):

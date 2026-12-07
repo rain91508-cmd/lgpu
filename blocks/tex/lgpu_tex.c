@@ -160,8 +160,94 @@ static struct tex_entry *tex_synthesize(const struct lgpu_tex_req *rq,
 
 // ------------------------------------------------------------ execution
 #define TDBG(...) LGPU_LOG(TEX, __VA_ARGS__)
+// iatom group (pinned 2026-12-07): image atomic RMW, marshaled
+// per lgpu_m3.h. The RMW itself is the bus's (lgpu_bus_atomic —
+// the section 5.5 discipline: atomics live where the data is
+// coherent), on the texel's first component. Coverage follows
+// the block's texel-path scope: descriptor format 8 (R32_FLOAT —
+// the only 32-bit scalar format the descriptor table carries),
+// target 2D, level 0 (the handle names the level entry). The
+// integer AMO forms map onto the bus op set (isub rides ADD with
+// the negated operand); the float forms, the wrap forms and
+// compare-exchange have no bus primitive and fault, as do other
+// formats/targets — out of coverage, like a LOAD/STORE on a
+// non-format-1 image. Out-of-range lanes drop the RMW and read
+// back 0; lanes dead at issue do not write.
+static int tex_exec_iatom(const struct lgpu_tex_req *rq,
+                          struct lgpu_tex_resp *rp) {
+  int bus_op;
+  int negate = 0;
+  switch (rq->funct3) {
+    case LGPU_IATOM_F3_ADD:
+      if (rq->aux != LGPU_IATOM_AUX_ADD_IADD) return LGPU_TEX_FAULT;
+      bus_op = LGPU_BUS_AMO_ADD;
+      break;
+    case LGPU_IATOM_F3_SUB:
+      if (rq->aux != LGPU_IATOM_AUX_SUB_ISUB) return LGPU_TEX_FAULT;
+      bus_op = LGPU_BUS_AMO_ADD;
+      negate = 1;
+      break;
+    case LGPU_IATOM_F3_MIN:
+      if (rq->aux == LGPU_IATOM_AUX_MIN_IMIN) bus_op = LGPU_BUS_AMO_MIN;
+      else if (rq->aux == LGPU_IATOM_AUX_MIN_UMIN) bus_op = LGPU_BUS_AMO_MINU;
+      else return LGPU_TEX_FAULT;
+      break;
+    case LGPU_IATOM_F3_MAX:
+      if (rq->aux == LGPU_IATOM_AUX_MAX_IMAX) bus_op = LGPU_BUS_AMO_MAX;
+      else if (rq->aux == LGPU_IATOM_AUX_MAX_UMAX) bus_op = LGPU_BUS_AMO_MAXU;
+      else return LGPU_TEX_FAULT;
+      break;
+    case LGPU_IATOM_F3_AND:
+      if (rq->aux != LGPU_IATOM_AUX_BITOP) return LGPU_TEX_FAULT;
+      bus_op = LGPU_BUS_AMO_AND;
+      break;
+    case LGPU_IATOM_F3_OR:
+      if (rq->aux != LGPU_IATOM_AUX_BITOP) return LGPU_TEX_FAULT;
+      bus_op = LGPU_BUS_AMO_OR;
+      break;
+    case LGPU_IATOM_F3_XOR:
+      if (rq->aux != LGPU_IATOM_AUX_BITOP) return LGPU_TEX_FAULT;
+      bus_op = LGPU_BUS_AMO_XOR;
+      break;
+    case LGPU_IATOM_F3_XCHG:
+      if (rq->aux != LGPU_IATOM_AUX_XCHG_XCHG) return LGPU_TEX_FAULT;
+      bus_op = LGPU_BUS_AMO_SWAP;
+      break;
+    default:
+      return LGPU_TEX_FAULT;
+  }
+  const uint32_t lanes = rq->active & ~rq->dead;
+  for (unsigned l = 0; l < 32; l++) {
+    if (!(lanes & (1u << l))) continue;
+    const uint64_t img_h = rq->img_handle[l];
+    if (img_h % 32 != 0 || img_h + 32 > rq->img_table_bytes)
+      return LGPU_TEX_FAULT;
+    struct lgpu_img_desc drec;
+    lgpu_bus_read(LGPU_BUS_GPU, rq->img_table_off + img_h, &drec,
+                  sizeof(drec));
+    const struct lgpu_img_desc *d = &drec;
+    if (d->format != 8 || d->target != 2 || d->tiling != 0)
+      return LGPU_TEX_FAULT;
+    int32_t x, y;
+    memcpy(&x, &rq->coords[l][0], 4);
+    memcpy(&y, &rq->coords[l][1], 4);
+    if (x < 0 || y < 0 || (uint32_t)x >= d->width ||
+        (uint32_t)y >= d->height)
+      continue;  // out of range: RMW dropped, old value reads 0
+    const uint64_t px_off = d->base_va + (uint64_t)y * d->row_stride +
+                            (uint64_t)x * 4;
+    uint32_t operand;
+    memcpy(&operand, &rq->lod[l], 4);
+    if (negate) operand = 0u - operand;
+    rp->rgba[l][0] = (uint32_t)lgpu_bus_atomic(LGPU_BUS_GPU, px_off,
+                                               bus_op, 4, operand);
+  }
+  return LGPU_TEX_OK;
+}
+
 static int tex_exec(const struct lgpu_tex_req *rq,
                     struct lgpu_tex_resp *rp) {
+  if (rq->group == LGPU_IATOM_FUNCT5) return tex_exec_iatom(rq, rp);
   const unsigned f3 = rq->funct3;
   if (f3 == LGPU_TEX_F3_LOAD || f3 == LGPU_TEX_F3_STORE) {
     // M3 direct texel path (lgpu_m3.h): storage-image load/store
@@ -413,7 +499,8 @@ int main(int argc, char **argv) {
         stat_inc(LGPU_STAT_REQ);
         stat_inc(LGPU_STAT_ITEMS);
         stat_inc(7);
-        if (e->rq.funct3 < 8) stat_inc(8 + e->rq.funct3);
+        if (e->rq.group != LGPU_IATOM_FUNCT5 && e->rq.funct3 < 8)
+          stat_inc(8 + e->rq.funct3);  // per-funct3 counts are tex-space
         lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * (LGPU_BLK_TEX) + 4, (uint32_t)e->rq.request_id);
         e->used = 0;
         nr_inflight--;

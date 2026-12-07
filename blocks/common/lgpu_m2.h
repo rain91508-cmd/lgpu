@@ -336,9 +336,15 @@ _Static_assert(sizeof(struct lgpu_be2_req) == 512, "be2 req stride");
 
 struct lgpu_tex_req {
   uint32_t type;       // 1
-  uint32_t funct3;     // LGPU_TEX_F3_*
-  uint32_t aux;        // LGPU_TEX_AUX_* for SIZE; gather component
-  uint32_t reserved0;
+  uint32_t funct3;     // LGPU_TEX_F3_* / LGPU_IATOM_F3_* (per group)
+  uint32_t aux;        // LGPU_TEX_AUX_* for SIZE; gather component;
+                       // LGPU_IATOM_AUX_* form for the iatom group
+  uint32_t group;      // funct7 low-5 group tag: LGPU_TEX_FUNCT5 or
+                       // LGPU_IATOM_FUNCT5 (was reserved0; claimed
+                       // by the iatom landing 2026-12-07 — the
+                       // record size and layout do not change, and
+                       // records fabricated with the field zeroed
+                       // still read as the tex group everywhere)
   uint64_t request_id;
   uint64_t img_table_off;    // descriptor tables (launch state)
   uint64_t samp_table_off;

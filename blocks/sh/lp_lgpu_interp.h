@@ -40,8 +40,13 @@ struct lp_lgpu_warp_state;
 /* Tex op descriptor handed to the shim's tex callback (S3). The run
  * loop fills the masks from its locals at dispatch; group_base is the
  * f-register group base (sample-class) or x-register destination
- * (tex.size/tex.levels, funct3 == LGPU_TEX_F3_SIZE). */
+ * (tex.size/tex.levels, funct3 == LGPU_TEX_F3_SIZE). The group field
+ * carries the funct7 low-5 tag (LGPU_TEX_FUNCT5 / LGPU_IATOM_FUNCT5,
+ * iatom pinned 2026-12-07); funct3/aux are read in the group's
+ * space. IATOM: no sampler (rs2 unused); coords f[B..B+3], value
+ * f[B+4], compare f[B+5] in; the old value lands in f[B]. */
 struct lp_lgpu_tex_op {
+   unsigned group;
    unsigned funct3;
    unsigned aux;
    unsigned group_base;

@@ -454,6 +454,7 @@ enum sh3_slot_state { SH3_FREE = 0, SH3_ACTIVE, SH3_DONE };
 
 struct sh3_texent {
   uint64_t id;
+  uint32_t group;    // funct7 low-5 tag of the op (tex / iatom)
   uint32_t funct3;
   uint32_t base;   // f-group base (sample-class/load) or rd (SIZE)
   uint32_t part;   // participating lanes at issue
@@ -523,13 +524,18 @@ static int sh3_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
   const struct lgpu_draw_state *ds = s->ds;
   if (!ds) return LP_LGPU_TEXCB_FAULT;
   const unsigned f3 = op->funct3;
-  const int is_fetch = f3 == LGPU_TEX_F3_FETCH;
-  const int is_size = f3 == LGPU_TEX_F3_SIZE;
-  const int is_load = f3 == LGPU_TEX_F3_LOAD;
-  const int is_store = f3 == LGPU_TEX_F3_STORE;
+  const int is_tex = op->group == LGPU_TEX_FUNCT5;
+  const int is_iatom = op->group == LGPU_IATOM_FUNCT5;
+  const int is_fetch = is_tex && f3 == LGPU_TEX_F3_FETCH;
+  const int is_size = is_tex && f3 == LGPU_TEX_F3_SIZE;
+  const int is_load = is_tex && f3 == LGPU_TEX_F3_LOAD;
+  const int is_store = is_tex && f3 == LGPU_TEX_F3_STORE;
   const unsigned B = op->group_base;
+  if (!is_tex && !is_iatom) return LP_LGPU_TEXCB_FAULT;
   if (is_store) {
     if (B + 7 > 31) return LP_LGPU_TEXCB_FAULT;  // data group f[B..B+7]
+  } else if (is_iatom) {
+    if (B + 5 > 31) return LP_LGPU_TEXCB_FAULT;  // value+compare f[B+4..B+5]
   } else if (!is_size && B + 3 > 31) {
     return LP_LGPU_TEXCB_FAULT;
   }
@@ -540,6 +546,7 @@ static int sh3_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
   rq.type = LGPU_TEX_REQ_TYPE;
   rq.request_id = tex_next_id++;
   rq.funct3 = f3;
+  rq.group = op->group;
   rq.aux = op->aux;
   rq.img_table_off = ds->img_table_off;
   rq.img_table_bytes = ds->img_table_bytes;
@@ -549,7 +556,7 @@ static int sh3_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
   rq.dead = op->dead;
   for (unsigned l = 0; l < 32; l++) {
     rq.img_handle[l] = w->x[l][op->rs1];
-    if (!is_fetch && !is_size && !is_load && !is_store)
+    if (!is_fetch && !is_size && !is_load && !is_store && !is_iatom)
       rq.samp_handle[l] = w->x[l][op->rs2];
     if (is_size) rq.level[l] = (uint32_t)w->x[l][op->rs2];
     if (is_store) {
@@ -571,6 +578,7 @@ static int sh3_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
         uint64_t v = w->f[l][B + 4];
         memcpy(&rq.lod[l], &v, 4);
       }
+      if (is_iatom) rq.level[l] = (uint32_t)w->f[l][B + 5];
     }
   }
   if (!lgpu_bus_stream_try_push(LGPU_TUN_TEX_REQ, &rq))
@@ -585,6 +593,7 @@ static int sh3_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
   }
   struct sh3_texent *e = &s->tq[s->tq_count++];
   e->id = rq.request_id;
+  e->group = op->group;
   e->funct3 = f3;
   e->base = is_size ? op->rd : B;
   e->part = part;
@@ -613,7 +622,18 @@ static void sh3_install_response(const struct lgpu_tex_resp *rp) {
   struct lp_lgpu_warp_state *w = &owner->w;
   if (rp->status != LGPU_TEX_OK)
     sh3_hard_error("tex fault response", owner);
-  if (e.funct3 == LGPU_TEX_F3_STORE) {
+  if (e.group == LGPU_IATOM_FUNCT5) {
+    // iatom: the old value lands NaN-boxed at f[B] (one register,
+    // not the 4-wide sample group); the op retires store-class
+    // (it counted in tex_out_stores for the implicit drains).
+    const uint32_t gone = e.part & (w->exec_killed | w->exec_exited);
+    stat_add(15, __builtin_popcount(gone));
+    for (unsigned l = 0; l < 32; l++)
+      if ((e.part & (1u << l)) && !(gone & (1u << l)))
+        w->f[l][e.base] = sh_box_f32_bits(rp->rgba[l][0]);
+    w->pend_f &= ~(1u << e.base);
+    w->tex_out_stores--;
+  } else if (e.funct3 == LGPU_TEX_F3_STORE) {
     w->tex_out_stores--;
   } else if (e.funct3 == LGPU_TEX_F3_SIZE) {
     const uint32_t gone = e.part & (w->exec_killed | w->exec_exited);

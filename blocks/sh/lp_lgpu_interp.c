@@ -769,6 +769,14 @@ insn_access(uint32_t insn, uint32_t *fr, uint32_t *fw,
             *fr |= 1u << (rd + c);
             *fw |= 1u << (rd + c);
          }
+      } else if ((f7 & 0x1F) == LGPU_IATOM_FUNCT5) {
+         /* iatom: the image handle is an x read; the group reads
+          * coords + value + compare (f[B..B+5]) and the old value
+          * writes f[B]. */
+         *xr = 1u << rs1;
+         for (unsigned c = 0; c < 6 && rd + c < 32; c++)
+            *fr |= 1u << (rd + c);
+         *fw = 1u << rd;
       } else if ((f7 & 0x1F) == LGPU_TEX_FUNCT5) {
          /* tex: handles (and the SIZE level) are x reads; the
           * f-group is read in place; sample-class results write
@@ -1729,8 +1737,11 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             }
             break;
          }
-         if ((f7 & 0x1F) == LGPU_TEX_FUNCT5) {
-            /* tex group (S3): funct7 = (aux<<5)|0x03. M3: the
+         if ((f7 & 0x1F) == LGPU_TEX_FUNCT5 ||
+             (f7 & 0x1F) == LGPU_IATOM_FUNCT5) {
+            /* tex group (S3): funct7 = (aux<<5)|0x03; the iatom
+             * group (2026-12-07) rides the same callback with
+             * funct7 = (aux<<5)|0x04. M3: the
              * callback is the shell's async tex client (see
              * lp_lgpu_interp.h for the result codes). On ASYNC the
              * destinations become pending in the scoreboard and
@@ -1740,6 +1751,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             if (!w->tex_op)
                FAULT();
             struct lp_lgpu_tex_op op;
+            op.group = f7 & 0x1F;
             op.funct3 = f3;
             op.aux = f7 >> 5;
             op.group_base = rd;
@@ -1758,7 +1770,16 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                return LP_LGPU_RUN_TEXWAIT;
             }
             if (trc == LP_LGPU_TEXCB_ASYNC) {
-               if (op.funct3 == LGPU_TEX_F3_SIZE) {
+               if (op.group == LGPU_IATOM_FUNCT5) {
+                  /* iatom: an RMW — store-class for the implicit
+                   * drains (the side effect must complete before
+                   * barriers), with the old value pending in f[B]
+                   * like a load's result. */
+                  if (op.group_base > 31)
+                     FAULT();
+                  w->pend_f |= 1u << op.group_base;
+                  w->tex_out_stores++;
+               } else if (op.funct3 == LGPU_TEX_F3_SIZE) {
                   w->pend_x |= 1u << op.rd;
                   w->tex_out_loads++;
                } else if (op.funct3 == LGPU_TEX_F3_STORE) {
