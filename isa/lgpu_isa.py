@@ -624,6 +624,145 @@ def decode(word):
     }
 
 
+# iatom group (custom-1, send class): image atomic read-modify-write
+# (spec section 5.3). Pinned 2026-12-07 by the user's (a') ruling:
+# image atomics get their own funct7 low-5 group tag beside tex
+# (0x03), a fresh funct3 space for the atomic ops, and tex's operand
+# format shared unchanged. The tag 0x04 is free on custom-1: the
+# pinned funct7 allocations there are interp (0x01), gfxio (0x02),
+# tex ((funct7 & 0x1F) == 0x03) and trace (0x7F, low5 = 0x1F); no
+# decoder matches low5 0x04. (setrecon.far's funct7 0x04 is on
+# custom-0, a different opcode.)
+#
+# funct7 = (aux << 5) | 0x04, aux is 2 bits. Decoder rule:
+# (funct7 & 0x1F) == 0x04 identifies the iatom group.
+#
+#   [24:20]  rs2 = unused / 0 (image atomics take no sampler)
+#   [19:15]  rs1 = x-register holding the 64-bit image handle
+#   [14:12]  funct3 = op family (IATOM_F3_* below)
+#   [11:7]   rd  = the f-register GROUP BASE, exactly as for the
+#                  tex group: texel coordinates are read from
+#                  f[base..base+3] as integer bit patterns on the
+#                  descriptor axes (as for tex.store), the value
+#                  operand from f[base+4] and the compare operand
+#                  (compare-exchange forms) from f[base+5]; the
+#                  OLD texel value is written back to f[base]
+#                  (in place, like tex.load's group result).
+#
+# The atomic applies to the FIRST component of the addressed texel
+# (the GLSL / SPIR-V rule for image atomics), at the level the
+# handle names: storage handles name one level, so there is no lod
+# operand. funct3 names the op family, aux the form within it:
+#   ADD:  0 = iadd, 1 = fadd, 2 = inc_wrap, 3 = dec_wrap
+#   SUB:  0 = isub (1..3 reserved)
+#   MIN:  0 = imin (signed), 1 = umin, 2 = fmin (3 reserved)
+#   MAX:  0 = imax (signed), 1 = umax, 2 = fmax (3 reserved)
+#   AND / OR / XOR: 0 (1..3 reserved)
+#   XCHG: 0 = exchange, 1 = cmpxchg, 2 = fcmpxchg (3 reserved)
+# inc_wrap: new = (old == operand) ? 0 : old + 1;
+# dec_wrap: new = (old == 0) ? operand : old - 1; the operand rides
+# in f[base+4] for both, as for every other form.
+IATOM_FUNCT5 = 0x04
+
+
+def IATOM_FUNCT7(aux):
+    if not 0 <= aux <= 3:
+        raise ValueError("iatom aux out of range: %r" % (aux,))
+    return (aux << 5) | IATOM_FUNCT5
+
+
+IATOM_F3_ADD = 0
+IATOM_F3_SUB = 1
+IATOM_F3_MIN = 2
+IATOM_F3_MAX = 3
+IATOM_F3_AND = 4
+IATOM_F3_OR = 5
+IATOM_F3_XOR = 6
+IATOM_F3_XCHG = 7
+
+IATOM_AUX_ADD_IADD = 0
+IATOM_AUX_ADD_FADD = 1
+IATOM_AUX_ADD_INC_WRAP = 2
+IATOM_AUX_ADD_DEC_WRAP = 3
+IATOM_AUX_SUB_ISUB = 0
+IATOM_AUX_MIN_IMIN = 0
+IATOM_AUX_MIN_UMIN = 1
+IATOM_AUX_MIN_FMIN = 2
+IATOM_AUX_MAX_IMAX = 0
+IATOM_AUX_MAX_UMAX = 1
+IATOM_AUX_MAX_FMAX = 2
+IATOM_AUX_BITOP = 0        # AND / OR / XOR: the only form
+IATOM_AUX_XCHG_XCHG = 0
+IATOM_AUX_XCHG_CMPXCHG = 1
+IATOM_AUX_XCHG_FCMPXCHG = 2
+
+IATOM_MNEMONICS = {
+    (IATOM_F3_ADD, IATOM_AUX_ADD_IADD): "iatom.add",
+    (IATOM_F3_ADD, IATOM_AUX_ADD_FADD): "iatom.fadd",
+    (IATOM_F3_ADD, IATOM_AUX_ADD_INC_WRAP): "iatom.inc_wrap",
+    (IATOM_F3_ADD, IATOM_AUX_ADD_DEC_WRAP): "iatom.dec_wrap",
+    (IATOM_F3_SUB, IATOM_AUX_SUB_ISUB): "iatom.sub",
+    (IATOM_F3_MIN, IATOM_AUX_MIN_IMIN): "iatom.imin",
+    (IATOM_F3_MIN, IATOM_AUX_MIN_UMIN): "iatom.umin",
+    (IATOM_F3_MIN, IATOM_AUX_MIN_FMIN): "iatom.fmin",
+    (IATOM_F3_MAX, IATOM_AUX_MAX_IMAX): "iatom.imax",
+    (IATOM_F3_MAX, IATOM_AUX_MAX_UMAX): "iatom.umax",
+    (IATOM_F3_MAX, IATOM_AUX_MAX_FMAX): "iatom.fmax",
+    (IATOM_F3_AND, IATOM_AUX_BITOP): "iatom.and",
+    (IATOM_F3_OR, IATOM_AUX_BITOP): "iatom.or",
+    (IATOM_F3_XOR, IATOM_AUX_BITOP): "iatom.xor",
+    (IATOM_F3_XCHG, IATOM_AUX_XCHG_XCHG): "iatom.xchg",
+    (IATOM_F3_XCHG, IATOM_AUX_XCHG_CMPXCHG): "iatom.cmpxchg",
+    (IATOM_F3_XCHG, IATOM_AUX_XCHG_FCMPXCHG): "iatom.fcmpxchg",
+}
+
+
+def enc_iatom(funct3, aux, group_base, rs1, rs2=0):
+    """Encode one iatom-group instruction (see the layout comment
+    above). group_base is the f-register group base; rs1 is the
+    x-register holding the image handle; rs2 is unused and must
+    be 0."""
+    if (funct3, aux) not in IATOM_MNEMONICS:
+        raise ValueError("iatom form out of range: funct3 %r aux %r"
+                         % (funct3, aux))
+    if rs2 != 0:
+        raise ValueError("iatom rs2 must be 0: %r" % (rs2,))
+    for v in (group_base, rs1):
+        if not 0 <= v <= 31:
+            raise ValueError("iatom register field out of range: %r" % (v,))
+    return _r(OP_CUSTOM1, IATOM_FUNCT7(aux), funct3, group_base,
+              rs1, rs2)
+
+
+def decode_iatom(word):
+    """Decode one 32-bit word. Returns a dict of fields for the
+    iatom group, or None if the word is not an iatom-group
+    instruction. The mnemonic is None for a reserved
+    (funct3, aux) combination.
+
+    Iatom-group identification: opcode == custom-1 and
+    (funct7 & 0x1F) == IATOM_FUNCT5.
+    """
+    if (word & 0x7F) != OP_CUSTOM1:
+        return None
+    funct7 = (word >> 25) & 0x7F
+    if (funct7 & 0x1F) != IATOM_FUNCT5:
+        return None
+    funct3 = (word >> 12) & 0x7
+    aux = (funct7 >> 5) & 0x3
+    return {
+        "mnemonic": IATOM_MNEMONICS.get((funct3, aux)),
+        "opcode": OP_CUSTOM1,
+        "funct7": funct7,
+        "funct3": funct3,
+        "aux": aux,
+        "group_base": (word >> 7) & 0x1F,
+        "rd": (word >> 7) & 0x1F,
+        "rs1": (word >> 15) & 0x1F,
+        "rs2": (word >> 20) & 0x1F,
+    }
+
+
 # trace group (custom-1, send class): ray queries against the RTU
 # (spec section 5.3; section 8 reserved custom-1 funct7 = 0x7F for
 # it). Pinned at block-validation milestone M5 (2026-11-29); see
@@ -835,6 +974,13 @@ DECODERS = [
         "funct7_mask": 0x1F,
         "funct7_value": TEX_FUNCT5,
         "decode": decode,
+    },
+    {
+        "name": "iatom",
+        "opcode": OP_CUSTOM1,
+        "funct7_mask": 0x1F,
+        "funct7_value": IATOM_FUNCT5,
+        "decode": decode_iatom,
     },
 ]
 

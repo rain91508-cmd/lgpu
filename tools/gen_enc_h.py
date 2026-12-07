@@ -79,6 +79,18 @@ def main():
     lines.append("#define LGPU_TEX_AUX_SIZE %uu" % lgpu_isa.TEX_AUX_SIZE)
     lines.append("#define LGPU_TEX_AUX_LEVELS %uu" % lgpu_isa.TEX_AUX_LEVELS)
     lines.append("")
+    lines.append("/* iatom group (custom-1, funct7 = (aux<<5)|LGPU_IATOM_FUNCT5;")
+    lines.append(" * funct3 = op family, aux = form within the family;")
+    lines.append(" * pinned 2026-12-07, user ruling (a')). */")
+    lines.append("#define LGPU_IATOM_FUNCT5 0x%02Xu" % lgpu_isa.IATOM_FUNCT5)
+    for _n in ("ADD", "SUB", "MIN", "MAX", "AND", "OR", "XOR", "XCHG"):
+        lines.append("#define LGPU_IATOM_F3_%s %uu" % (_n, getattr(lgpu_isa, "IATOM_F3_" + _n)))
+    for _n in ("ADD_IADD", "ADD_FADD", "ADD_INC_WRAP", "ADD_DEC_WRAP",
+               "SUB_ISUB", "MIN_IMIN", "MIN_UMIN", "MIN_FMIN",
+               "MAX_IMAX", "MAX_UMAX", "MAX_FMAX", "BITOP",
+               "XCHG_XCHG", "XCHG_CMPXCHG", "XCHG_FCMPXCHG"):
+        lines.append("#define LGPU_IATOM_AUX_%s %uu" % (_n, getattr(lgpu_isa, "IATOM_AUX_" + _n)))
+    lines.append("")
     lines.append("/* trace group (custom-1, funct7 = 0x7F; funct3 = 0 = query;")
     lines.append(" * pinned M5, E-M5-1). rs1 = TLAS handle, rs2 = packed query")
     lines.append(" * word (ray flags [15:0], cull mask [23:16]); rd = f-group")

@@ -265,9 +265,31 @@ PARAM_*_QW).
 | `tex.store fB, rs1(imghandle)` | storage-image store: texel coords in f[B..B+3], data = f[B+4..B+7] | — |
 | `tex.size rd, rs1(imghandle), rs2(lod)` | image dimensions query | `rd` = packed (width, height, depth/layers) fields; `tex.levels rd, rs1` gives mip count |
 
-Image atomics are **not** in v1 (global AMOs cover the compute
-cases; render-target atomics do not exist in this architecture —
-ROP blending is a backend function, not a shader atomic).
+Image atomics are the **iatom group** (pinned 2026-12-07, user
+ruling (a')): a sibling send group beside tex on custom-1, with
+funct7 = (aux<<5)|0x04 — the low-5 tag 0x04 was free on custom-1
+(interp 0x01, gfxio 0x02, tex 0x03, trace 0x7F) — a fresh funct3
+space for the atomic ops, and tex's operand format shared
+unchanged: `rs1` = image handle, `rs2` unused/0, and the rd field
+names the f-register group base `B`. Coordinates are read from
+f[B..B+3] as integer bit patterns on the descriptor axes (as for
+`tex.store`), the value operand from f[B+4] and the
+compare-exchange operand from f[B+5]; the OLD texel value is
+written back to f[B]. The atomic applies to the FIRST component
+of the addressed texel (the GLSL / SPIR-V rule for image atomics)
+at the level the handle names (storage handles name one level;
+there is no lod operand). funct3 names the op family and aux the
+form within it: ADD (0 = iadd, 1 = fadd, 2 = inc_wrap,
+3 = dec_wrap), SUB (0 = isub), MIN (0 = imin, 1 = umin, 2 = fmin),
+MAX (0 = imax, 1 = umax, 2 = fmax), AND / OR / XOR (0), XCHG
+(0 = exchange, 1 = cmpxchg, 2 = fcmpxchg); all other (funct3,
+aux) combinations are reserved. inc_wrap computes
+`(old == operand) ? 0 : old + 1` and dec_wrap
+`(old == 0) ? operand : old - 1`. The RMW itself is performed by
+the texture unit as one indivisible operation at the texel (the
+§5.5 rule: atomics live where the data is coherent). Render-target
+atomics still do not exist in this architecture — ROP blending is
+a backend function, not a shader atomic.
 
 ### 5.4 Graphics I/O
 
@@ -395,6 +417,7 @@ the reservation, bit-level polish is Stage 2 work):
 | custom-1 | f7=(aux<<5)+0x03, f3=0x0–0x3 | `tex.sample`, `tex.sample.lod`, `tex.sample.bias`, `tex.gather` (pinned S3, E-S3-1) |
 | custom-1 | f7=(aux<<5)+0x03, f3=0x4–0x6 | `tex.fetch`, `tex.load`, `tex.store` |
 | custom-1 | f7=(aux<<5)+0x03, f3=0x7 | `tex.size`, `tex.levels` (aux distinguishes: 0 = size, 1 = levels) |
+| custom-1 | f7=(aux<<5)+0x04 | `iatom.*` — image atomic RMW (f3 = op family, aux = form; rs1 = image handle, rs2 = 0, rd = f-group base: coords f[B..B+3], value f[B+4], compare f[B+5], old value out at f[B]) (pinned 2026-12-07, user ruling (a')) |
 | custom-1 | f7=0x01 | `interp` (mode in imm) |
 | custom-1 | f7=0x02 | `rtwrite`, `zwrite` (f3) |
 | custom-1 | f7=0x7F | `trace.query` — ray query send (RTU): rs1 = TLAS handle, rs2 = packed query word (ray flags [15:0], cull mask [23:16]), rd = f-group base (ray in, committed hit record out, in place) (pinned M5, E-M5-1) |
