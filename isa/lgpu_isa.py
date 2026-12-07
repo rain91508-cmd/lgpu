@@ -985,11 +985,28 @@ PARAM_MAX_TEX_SLOTS = 32   # handle qwords 4..35 (4 + 32 = 36)
 # lp_jit_resources bases verbatim (identity VA = host pointer), and
 # the translator's load_ssbo / load_ubo lowerings read the base for
 # their binding from these qwords and add the access offset.
+#
+# Amendment (user ruling, 2026-12-07): the CS block appends the
+# FS-identical handle area after the buffer area -- qwords 48..51
+# publish the resident descriptor tables and qwords 52..83 carry the
+# tex-slot handles, exactly the FS area's shape (see the handle-area
+# block above) at a stage-specific base. The translator reads handles
+# through the stage-dependent base (FS: PARAM_FIRST_HANDLE_QW; CS:
+# PARAM_CS_FIRST_HANDLE_QW), the CS shim publishes tables/handles via
+# the same builder the FS shim uses, and the block model's CS param
+# block follows at PARAM_CS_QWORDS. Before the amendment the CS
+# block ended at qword 48 and CS tex/image programs had no handle
+# area at all (their handle reads would have aliased SSBO bases).
 # ---------------------------------------------------------------------------
 
 PARAM_CS_SSBO_BASE_QW = 0     # + binding (0..31): u64 SSBO base VA
 PARAM_CS_CONST_BASE_QW = 32   # + binding (0..15): u64 const-buffer base VA
-PARAM_CS_QWORDS = 48
+PARAM_CS_IMG_TABLE_BASE_QW = 48    # u64: image descriptor table base VA
+PARAM_CS_IMG_TABLE_BYTES_QW = 49   # u64: image descriptor table size, bytes
+PARAM_CS_SAMP_TABLE_BASE_QW = 50   # u64: sampler descriptor table base VA
+PARAM_CS_SAMP_TABLE_BYTES_QW = 51  # u64: sampler descriptor table size, bytes
+PARAM_CS_FIRST_HANDLE_QW = 52      # + slot (0..31): tex-slot handle qwords
+PARAM_CS_QWORDS = 84
 
 
 def param_handle_qword(index):
@@ -997,6 +1014,13 @@ def param_handle_qword(index):
     if not 0 <= index < PARAM_MAX_TEX_SLOTS:
         raise ValueError("tex slot index out of range: %r" % (index,))
     return PARAM_FIRST_HANDLE_QW + index
+
+
+def param_cs_handle_qword(index):
+    """CS param qword carrying tex slot `index`'s handle."""
+    if not 0 <= index < PARAM_MAX_TEX_SLOTS:
+        raise ValueError("tex slot index out of range: %r" % (index,))
+    return PARAM_CS_FIRST_HANDLE_QW + index
 
 
 # ---------------------------------------------------------------------------

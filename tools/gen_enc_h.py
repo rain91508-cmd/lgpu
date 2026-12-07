@@ -120,6 +120,15 @@ def main():
     lines.append("#define LGPU_PARAM_CS_CONST_BASE_QW %uu" % lgpu_isa.PARAM_CS_CONST_BASE_QW)
     lines.append("#define LGPU_PARAM_CS_QWORDS %uu" % lgpu_isa.PARAM_CS_QWORDS)
     lines.append("")
+    lines.append("/* CS param-block handle area qwords (section 9 amendment,")
+    lines.append(" * 2026-12-07: the FS-identical area appended after the CS")
+    lines.append(" * buffer area; isa/lgpu_isa.py). */")
+    lines.append("#define LGPU_PARAM_CS_IMG_TABLE_BASE_QW %uu" % lgpu_isa.PARAM_CS_IMG_TABLE_BASE_QW)
+    lines.append("#define LGPU_PARAM_CS_IMG_TABLE_BYTES_QW %uu" % lgpu_isa.PARAM_CS_IMG_TABLE_BYTES_QW)
+    lines.append("#define LGPU_PARAM_CS_SAMP_TABLE_BASE_QW %uu" % lgpu_isa.PARAM_CS_SAMP_TABLE_BASE_QW)
+    lines.append("#define LGPU_PARAM_CS_SAMP_TABLE_BYTES_QW %uu" % lgpu_isa.PARAM_CS_SAMP_TABLE_BYTES_QW)
+    lines.append("#define LGPU_PARAM_CS_FIRST_HANDLE_QW %uu" % lgpu_isa.PARAM_CS_FIRST_HANDLE_QW)
+    lines.append("")
     lines.append("/* Xlgpu CSR addresses used by the Mesa shims (spec section 4). */")
     csr_names = {
         0x8C0: "LGPU_CSR_LANEID",

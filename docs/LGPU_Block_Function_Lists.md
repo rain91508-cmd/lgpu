@@ -365,7 +365,11 @@ block shell. One block serves all three stage roles.
    table bases/sizes), 4+slot (handles), 36 (FS constant-buffer
    base, M3), 52..67 (FS SSBO bases, M5), 68+ (position
    coefficients, E-S5-1); CS param blocks with SSBO bases,
-   qword 32 → the desc record's push bytes *in place*, qword
+   constant-buffer bases, and the handle area appended at
+   qwords 48..83 by the 2026-12-07 §9 amendment (descriptor
+   tables 48..51, handles 52..83; SH publishes the area
+   zeroed — the block CS kernels issue no tex), qword 32 →
+   the desc record's push bytes *in place*, qword
    33 → the per-workgroup descriptor heap SH builds in GPU
    space (M4).
 3. Resident-warp scheduling: up to 8 resident warps, one slice

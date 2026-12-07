@@ -40,7 +40,10 @@
 // M4 (CS path): a third service, sh4_service, consumes Q4_SH
 // workgroup requests (firmware -> SH dispatch tokens, lgpu_m4.h).
 // One request is one workgroup: SH builds the S9 CS param block
-// (SSBO bases at qwords [0,32), const bases at [32,48); qword 32
+// (SSBO bases at qwords [0,32), const bases at [32,48), and the
+// handle area appended by the 2026-12-07 section 9 amendment at
+// [48,84) -- descriptor tables [48,52), handles [52,84) -- which
+// SH leaves zeroed: the block CS kernels issue no tex; qword 32
 // points at the desc record's push bytes in place, qword 33 at
 // the descriptor heap SH builds in GPU space from the desc's
 // bindings), wires the workgroup's SLM region (GPU space,
@@ -1139,9 +1142,11 @@ static void sh4_run_workgroup(const struct lgpu_sh4_req *q) {
   }
   lgpu_bus_write(LGPU_BUS_GPU, LGPU_GPU_OFF_CS_HEAP, heap, sizeof(heap));
   // S9 CS param block: SSBO base VAs at [0,32), const bases at
-  // [32,48). Qword 32 = the push constants, read in place from
+  // [32,48), handle area at [48,84) per the 2026-12-07 section 9
+  // amendment (zeroed here; the block CS kernels issue no tex).
+  // Qword 32 = the push constants, read in place from
   // the desc record; qword 33 = the descriptor heap.
-  static uint64_t params[48];
+  static uint64_t params[LGPU_PARAM_CS_QWORDS];
   memset(params, 0, sizeof(params));
   for (uint32_t i = 0; i < d->n_ssbo && i < 32; i++)
     params[i] = d->ssbo[i].buf_off;

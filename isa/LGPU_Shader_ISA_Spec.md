@@ -468,7 +468,15 @@ past both, so gl_FragCoord.z/.w evaluate from the same
 coefficient convention as interp while .x/.y come from the pix
 CSRs plus 0.5 (pinned S5, E-S5-1). (The CS param block is a
 separate layout on the same pointer: SSBO bases at qwords
-0..31, constant-buffer bases at 32..47.) IDs beyond the entry registers
+0..31, constant-buffer bases at 32..47, and — by the
+2026-12-07 amendment to this section — the FS-identical
+handle area appended after the buffer area: descriptor
+table bases/sizes at qwords 48..51 and tex-slot handles at
+52..83, so the CS block is 84 qwords. The compiler reads
+handles through the stage-dependent base (qword 4 in FS,
+qword 52 in CS); the CS launch marshaller publishes the
+tables and handles with the same builder the FS marshaller
+uses.) IDs beyond the entry registers
 are read from CSRs (§4) at any point — the `%tid`-style model, not
 AMD's launch-register packing, because CSR reads keep entry state
 minimal and let rarely-used IDs cost nothing.
