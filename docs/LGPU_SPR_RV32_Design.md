@@ -53,6 +53,12 @@ stack in memory:
   64 bytes).
 - Spilling the full space is therefore 16 push instructions; the common case
   (a handful of live staging banks around a call) is one or two.
+- Push and pop operate on the lane's **ordinary stack through x2**, the
+  standard stack pointer: push moves the pointer by 32 bytes per bank and
+  stores the banks in slot order; pop is the exact inverse. There is no
+  dedicated SPR stack and no SPR stack pointer.
+- Lanes masked off by divergence do not participate in a push/pop: their
+  stacks and their pointers do not move.
 
 ### 1.2 GPR↔SPR transfers
 
@@ -82,6 +88,18 @@ stack in memory:
 - Consequence for verification: a conformance check on a racy read must
   accept either of the two legal values, never exactly one.
 
+### 1.4 Outstanding operations (ruled)
+
+- Each bank tracks **only one outstanding operation** — a single busy
+  state, no counter and no tag.
+- A tex/iatom **launch whose destination bank already has an outstanding
+  operation waits at launch** until that operation completes. The
+  double-issue case (two operations in flight on one bank) cannot occur.
+- Outstanding state attaches **only to destination banks**: source
+  operands are copied out of the source bank at issue (into the texture
+  request record), so a source bank is never pending. A sync transfer on
+  an idle bank is a no-op wait.
+
 ## 2. Texture-unit operand model
 
 Tex, stex, and image atomics all take their operands from SPR banks — **one
@@ -104,13 +122,15 @@ Source and destination are each **1 or 2 consecutive banks (8 or 16 slots)**,
 chosen independently per instruction.
 
 The bank is the synchronization domain: the sync transfer form (§1.2) waits
-on the outstanding texture operation that wrote the bank it names.
+on the outstanding texture operation that wrote the bank it names (the
+outstanding-operation rules are in §1.4).
 
 ### 2.2 Slot layouts are conventions, not encodings
 
 Which operand sits in which slot inside the source bank(s), and which result
 lands in which slot of the destination bank(s), is a **per-form convention**,
-fixed by the landing brief — not an encoding property. This is the point of
+not an encoding property. The full table is drafted from the forms'
+operand shapes and ruled as one document before Landing 2 starts (§7). This is the point of
 the design: operand-layout questions (gradient carriage, min-lod, offsets,
 residency) stop being encoding questions and become conventions that can be
 set once and, if necessary, changed without touching the encoding.
@@ -142,7 +162,20 @@ included; the old value returns via the destination bank. Image atomics keep
 their custom group and funct3/aux assignments — only the operand carriage
 changes (see also §5: image atomics are not memory atomics).
 
-### 2.4 What this supersedes
+### 2.4 The size query is not a tex form
+
+The size/levels/samples query **leaves the tex group**: it becomes a
+separate **descriptor-query instruction** with a **register result by
+construction** — it touches no texels, only descriptor fields, and it was
+already the odd form in the old encoding (the one result that landed in
+an integer register while everything else wrote the register group). It
+serves both the texture-size and the image-size query shapes, which
+already share one emit path today. The tex group's funct3 7 is freed.
+Under Landing 1 the existing SIZE encoding persists mechanically; the
+query instruction's own encoding is pinned as part of Landing 2
+preparation (§7).
+
+### 2.5 What this supersedes
 
 - The **f-register group convention** for tex, stex, and iatom (operands and
   results staged in an in-place group of the floating-point register file,
@@ -165,6 +198,11 @@ replacing RV64IMAFD.
 - **Doubles** occupy even–odd register pairs (Zdinx).
 - **Half-precision** values occupy the low half of a 32-bit register
   (Zhinx/Zhinxmin).
+- **64-bit integers** likewise occupy register pairs, and Landing 1
+  includes **full register-pair lowering** for them in the translator —
+  a usage census runs first to price the obligation (§6). There is no
+  width carve-out: the pivot does not leave i64 arithmetic behind as a
+  new decline family.
 - The stage CSRs are unchanged: INSTANCEID `0x8D7`, BASEINSTANCE `0x8D8`,
   VIEWINDEX `0x8D9`.
 
@@ -189,6 +227,21 @@ interpreter's memory path gains the region translation. Texture/image data
 accessed through descriptors and the texture service is service-side and is
 not affected — only shader-visible memory (SSBO/UBO contents, global memory,
 buffer-device-address targets) goes through the region table.
+
+Two consequences are ruled with the address space:
+
+- **The parameter block is re-packed to 32-bit words.** It does not stay
+  64-bit qwords: every value in it (buffer bases, table bases, handles)
+  is a 32-bit GPU address or a 32-bit id under this design, and the §9
+  layout offsets are rewritten as part of Landing 1. Vendor binding
+  entries are 64-bit only because vendor address spaces are 64-bit;
+  Intel's binding-table entries are 32-bit offsets — handles and ids are
+  32-bit even in 64-bit machines.
+- **An unmapped address is a clean fault.** An access to a GPU address
+  belonging to no registered region traps, with the faulting GPU address
+  and the access kind recorded, and the launch fails diagnosably. It is
+  not zero-filled, and it does not crash the host process: the region
+  table is what makes a wild access a defined, diagnosable event.
 
 ## 5. Atomics (ruled option (a))
 
@@ -235,7 +288,10 @@ operation's semantics. They therefore land separately:
   32-bit GPU addresses with region translation at the sim's memory boundary.
   Texture groups are **mechanically re-pointed from f-registers to integer
   registers** in this landing (the float file no longer exists); the operand
-  model is otherwise unchanged.
+  model is otherwise unchanged. Landing 1 also carries the §4 parameter-
+  block re-pack (§9 offsets rewritten), the unmapped-address fault, and
+  full i64 register-pair lowering (§3) — with **no width carve-out at
+  its close gate**.
 - **Landing 2 — SPR + texture re-encoding.** The SPR space, transfers
   (plain and sync forms), and push/pop are introduced; tex, stex, and iatom
   move to bank operands per §2.
@@ -271,7 +327,13 @@ Listed, not decided — each is settled in its landing's brief, not here:
   aux = banks − 1 (1 or 2 consecutive banks; aux 2/3 reserved);
   `rs1` = first bank; `rs2`/rd = 0.
 - The per-form SPR slot layout table (source and destination slot maps for
-  every tex/stex/iatom form), fixed in Landing 2's brief.
+  every tex/stex/iatom form) — **process ruled 2026-12-08**: the table is
+  drafted in full from the forms' operand shapes and **ruled as one
+  document before Landing 2 starts**. It is not fixed incrementally
+  during the landing.
+- The **descriptor-query instruction's** encoding (§2.4) — to be pinned
+  in the same encoding-only style as the SPR encodings above, as part of
+  Landing 2 preparation. No bit layout is fixed here.
 - Spike modeling scope for SPR, the transfer forms, and push/pop (decode and
   disassembly at minimum; execution scope to be set in the brief, following
   the existing precedent that Spike executes a narrow slice and the sim's
