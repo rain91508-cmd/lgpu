@@ -293,6 +293,37 @@ the texture unit as one indivisible operation at the texel (the
 atomics still do not exist in this architecture — ROP blending is
 a backend function, not a shader atomic.
 
+Sparse texture and image access is the **stex group** (pinned
+2026-12-07, user rulings: residency at f[base+4] on the sparse
+forms only, sibling group tag): a sibling send group beside tex
+and iatom on custom-1, with funct7 = (aux<<5)|0x05 — the low-5
+tag 0x05 was free (interp 0x01, gfxio 0x02, tex 0x03, iatom
+0x04, trace 0x7F). A flag bit inside tex was not available:
+tex.gather's aux is the component selector (both bits), so
+sparseness is the group tag instead. The funct3 space mirrors
+tex for the forms that have sparse variants — sample,
+sample.lod, sample.bias, gather, fetch, load — with aux
+mirroring tex per funct3 (gather's aux is the component
+selector 0–3); there is no sparse store or size query, so
+funct3 6/7 are reserved. Operands are tex's unchanged: `rs1` =
+image handle, `rs2` = sampler handle (unused/0 for fetch and
+load), and the rd field names the f-register group base `B`;
+coordinates are read from f[B..B+3] and the texel result is
+written back to f[B..B+3] in place, as for tex. The one new
+result: **every stex form writes the per-lane residency code
+to f[B+4] on completion** — the code the sparse result carries
+beside the texel (nonzero = resident; codes from several ops
+combine by AND, the lavapipe NIR convention). The write lands
+after the op's inputs are consumed, so on the forms whose
+f[B+4] first carries an input (sample.lod's LOD, sample.bias's
+bias, fetch/load's level) it overwrites that input. Plain tex
+ops never write f[B+4] as a result; the fifth destination
+exists only in this group. On the device record side, the TEX
+response carries the per-lane codes in the `residency[32]`
+field claimed from its reserved words (the M2 header,
+`lgpu_tex_resp`); the block model's TEX has no sparse path and
+produces no codes — the field reads 0 there.
+
 ### 5.4 Graphics I/O
 
 | Instruction | Semantics |
@@ -420,6 +451,7 @@ the reservation, bit-level polish is Stage 2 work):
 | custom-1 | f7=(aux<<5)+0x03, f3=0x4–0x6 | `tex.fetch`, `tex.load`, `tex.store` |
 | custom-1 | f7=(aux<<5)+0x03, f3=0x7 | `tex.size`, `tex.levels` (aux distinguishes: 0 = size, 1 = levels) |
 | custom-1 | f7=(aux<<5)+0x04 | `iatom.*` — image atomic RMW (f3 = op family, aux = form; rs1 = image handle, rs2 = 0, rd = f-group base: coords f[B..B+3], value f[B+4], compare f[B+5], old value out at f[B]) (pinned 2026-12-07, user ruling (a')) |
+| custom-1 | f7=(aux<<5)+0x05 | `stex.*` — sparse tex/image access (f3 mirrors tex: sample, sample.lod, sample.bias, gather, fetch, load; aux mirrors tex per f3; rs1 = image handle, rs2 = sampler handle, rd = f-group base: texel in place at f[B..B+3], residency code out at f[B+4]) (pinned 2026-12-07, user rulings) |
 | custom-1 | f7=0x01 | `interp` (mode in imm) |
 | custom-1 | f7=0x02 | `rtwrite`, `zwrite` (f3) |
 | custom-1 | f7=0x7F | `trace.query` — ray query send (RTU): rs1 = TLAS handle, rs2 = packed query word (ray flags [15:0], cull mask [23:16]), rd = f-group base (ray in, committed hit record out, in place) (pinned M5, E-M5-1) |

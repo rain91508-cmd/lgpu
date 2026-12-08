@@ -91,6 +91,17 @@ def main():
                "XCHG_XCHG", "XCHG_CMPXCHG", "XCHG_FCMPXCHG"):
         lines.append("#define LGPU_IATOM_AUX_%s %uu" % (_n, getattr(lgpu_isa, "IATOM_AUX_" + _n)))
     lines.append("")
+    lines.append("/* stex group (custom-1, funct7 = (aux<<5)|LGPU_STEX_FUNCT5;")
+    lines.append(" * funct3 mirrors tex for the forms that have sparse")
+    lines.append(" * variants (no store/size); aux mirrors tex per funct3;")
+    lines.append(" * every form writes the residency code to f[base+4];")
+    lines.append(" * pinned 2026-12-07, user rulings: residency at f[base+4]")
+    lines.append(" * on the sparse forms only, sibling group tag. */")
+    lines.append("#define LGPU_STEX_FUNCT5 0x%02Xu" % lgpu_isa.STEX_FUNCT5)
+    for _n in ("SAMPLE", "SAMPLE_LOD", "SAMPLE_BIAS", "GATHER", "FETCH",
+               "LOAD"):
+        lines.append("#define LGPU_STEX_F3_%s %uu" % (_n, getattr(lgpu_isa, "STEX_F3_" + _n)))
+    lines.append("")
     lines.append("/* trace group (custom-1, funct7 = 0x7F; funct3 = 0 = query;")
     lines.append(" * pinned M5, E-M5-1). rs1 = TLAS handle, rs2 = packed query")
     lines.append(" * word (ray flags [15:0], cull mask [23:16]); rd = f-group")

@@ -339,12 +339,14 @@ struct lgpu_tex_req {
   uint32_t funct3;     // LGPU_TEX_F3_* / LGPU_IATOM_F3_* (per group)
   uint32_t aux;        // LGPU_TEX_AUX_* for SIZE; gather component;
                        // LGPU_IATOM_AUX_* form for the iatom group
-  uint32_t group;      // funct7 low-5 group tag: LGPU_TEX_FUNCT5 or
-                       // LGPU_IATOM_FUNCT5 (was reserved0; claimed
-                       // by the iatom landing 2026-12-07 — the
-                       // record size and layout do not change, and
-                       // records fabricated with the field zeroed
-                       // still read as the tex group everywhere)
+  uint32_t group;      // funct7 low-5 group tag: LGPU_TEX_FUNCT5,
+                       // LGPU_IATOM_FUNCT5 or LGPU_STEX_FUNCT5 (was
+                       // reserved0; claimed by the iatom landing
+                       // 2026-12-07, stex added by the sparse
+                       // residency landing 2026-12-07 — the record
+                       // size and layout do not change, and records
+                       // fabricated with the field zeroed still read
+                       // as the tex group everywhere)
   uint64_t request_id;
   uint64_t img_table_off;    // descriptor tables (launch state)
   uint64_t samp_table_off;
@@ -368,7 +370,15 @@ struct lgpu_tex_resp {
   uint32_t reserved0;
   uint32_t rgba[32][4];      // sample-class result bits (SH NaN-boxes)
   uint64_t size_result[32];  // SIZE results
-  uint32_t reserved[60];
+  uint32_t residency[32];    // stex group: per-lane residency code
+                             // (nonzero = resident), claimed from
+                             // reserved by the sparse residency
+                             // landing 2026-12-07 — the record size
+                             // and layout do not change. Written by
+                             // TEX only for stex requests; the block
+                             // TEX has no sparse path, so the field
+                             // reads 0 (not resident) block-side.
+  uint32_t reserved[28];
 };  // 1024 bytes
 _Static_assert(sizeof(struct lgpu_tex_resp) == 1024, "tex resp stride");
 

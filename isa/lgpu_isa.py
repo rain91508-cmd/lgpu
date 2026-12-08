@@ -765,6 +765,122 @@ def decode_iatom(word):
     }
 
 
+# stex group (custom-1, send class): sparse texture and image
+# access (spec section 5.3). Pinned 2026-12-07 by the user's two
+# rulings: the residency code returns at f[base+4] on the sparse
+# forms only, and the sparse forms get a sibling group tag rather
+# than a flag bit in tex -- tex.gather's aux is the component
+# selector (both bits), so no tex-side bit can mark sparseness.
+# funct7 = (aux << 5) | 0x05; decoder rule: (funct7 & 0x1F) ==
+# 0x05 identifies the stex group. The tag is free on custom-1:
+# interp (0x01), gfxio (0x02), tex ((funct7 & 0x1F) == 0x03),
+# iatom (0x04) and trace (0x7F, low5 = 0x1F) are the pinned
+# allocations there.
+#
+# Operands are tex's, unchanged:
+#   [24:20]  rs2 = x-register holding the 64-bit sampler handle
+#                  (unused / 0 for stex.fetch and stex.load)
+#   [19:15]  rs1 = x-register holding the 64-bit image handle
+#   [14:12]  funct3 = op (STEX_F3_* below), mirroring tex for the
+#                  forms that have sparse variants; there is no
+#                  sparse store or size query, so funct3 6/7 are
+#                  reserved
+#   [11:7]   rd  = the f-register GROUP BASE, as for tex:
+#                  coordinates are read from f[base..base+3] and
+#                  the texel result is written back to
+#                  f[base..base+3] (in-place group);
+#                  stex.sample.lod / stex.sample.bias / stex.fetch
+#                  read the scalar lod/bias/level from f[base+4],
+#                  exactly as their tex forms do; stex.load reads
+#                  its level from f[base+4] as tex.load does.
+#
+# aux mirrors tex per funct3: stex.gather -> component selector
+# 0..3; all other ops aux = 0.
+#
+# The residency result: EVERY stex form writes the per-lane
+# residency code to f[base+4] on completion -- the code the
+# sparse result carries beside the texel (nonzero = resident;
+# codes from several ops combine by AND, the lavapipe NIR
+# convention the lvp lowering pins). The write lands after the
+# op's inputs are consumed, so for the lod/bias/fetch/load forms
+# it overwrites the scalar input the slot carried. Plain tex ops
+# never write f[base+4] as a result; the fifth destination
+# exists only in this group.
+STEX_FUNCT5 = 0x05
+
+
+def STEX_FUNCT7(aux):
+    if not 0 <= aux <= 3:
+        raise ValueError("stex aux out of range: %r" % (aux,))
+    return (aux << 5) | STEX_FUNCT5
+
+
+STEX_F3_SAMPLE = 0       # filtered sparse sample, implicit LOD
+STEX_F3_SAMPLE_LOD = 1   # sparse sample, explicit LOD at f[base+4]
+STEX_F3_SAMPLE_BIAS = 2  # sparse sample, LOD bias at f[base+4]
+STEX_F3_GATHER = 3       # sparse gather (aux = component 0..3)
+STEX_F3_FETCH = 4        # sparse texel fetch, no filtering/sampler
+STEX_F3_LOAD = 5         # sparse storage-image load
+
+
+STEX_MNEMONICS = {
+    STEX_F3_SAMPLE: "stex.sample",
+    STEX_F3_SAMPLE_LOD: "stex.sample.lod",
+    STEX_F3_SAMPLE_BIAS: "stex.sample.bias",
+    STEX_F3_GATHER: "stex.gather",
+    STEX_F3_FETCH: "stex.fetch",
+    STEX_F3_LOAD: "stex.load",
+}
+
+
+def enc_stex(funct3, group_base, rs1, rs2, aux=0):
+    """Encode one stex-group instruction (see the layout comment
+    above). group_base is the f-register group base; rs1/rs2 are
+    x-register numbers (rs2 unused / 0 for stex.fetch and
+    stex.load)."""
+    if funct3 not in STEX_MNEMONICS:
+        raise ValueError("stex funct3 out of range: %r" % (funct3,))
+    if funct3 == STEX_F3_GATHER:
+        if not 0 <= aux <= 3:
+            raise ValueError("stex.gather component out of range: %r"
+                             % (aux,))
+    elif aux != 0:
+        raise ValueError("stex aux must be 0 for funct3 %d" % funct3)
+    for v in (group_base, rs1, rs2):
+        if not 0 <= v <= 31:
+            raise ValueError("stex register field out of range: %r" % (v,))
+    return _r(OP_CUSTOM1, STEX_FUNCT7(aux), funct3, group_base,
+              rs1, rs2)
+
+
+def decode_stex(word):
+    """Decode one 32-bit word. Returns a dict of fields for the
+    stex group, or None if the word is not a stex-group
+    instruction. The mnemonic is None for a reserved funct3.
+
+    Stex-group identification: opcode == custom-1 and
+    (funct7 & 0x1F) == STEX_FUNCT5.
+    """
+    if (word & 0x7F) != OP_CUSTOM1:
+        return None
+    funct7 = (word >> 25) & 0x7F
+    if (funct7 & 0x1F) != STEX_FUNCT5:
+        return None
+    funct3 = (word >> 12) & 0x7
+    aux = (funct7 >> 5) & 0x3
+    return {
+        "mnemonic": STEX_MNEMONICS.get(funct3),
+        "opcode": OP_CUSTOM1,
+        "funct7": funct7,
+        "funct3": funct3,
+        "aux": aux,
+        "group_base": (word >> 7) & 0x1F,
+        "rd": (word >> 7) & 0x1F,
+        "rs1": (word >> 15) & 0x1F,
+        "rs2": (word >> 20) & 0x1F,
+    }
+
+
 # trace group (custom-1, send class): ray queries against the RTU
 # (spec section 5.3; section 8 reserved custom-1 funct7 = 0x7F for
 # it). Pinned at block-validation milestone M5 (2026-11-29); see

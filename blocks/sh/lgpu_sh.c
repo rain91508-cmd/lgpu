@@ -456,7 +456,7 @@ enum sh3_slot_state { SH3_FREE = 0, SH3_ACTIVE, SH3_DONE };
 
 struct sh3_texent {
   uint64_t id;
-  uint32_t group;    // funct7 low-5 tag of the op (tex / iatom)
+  uint32_t group;    // funct7 low-5 tag of the op (tex / iatom / stex)
   uint32_t funct3;
   uint32_t base;   // f-group base (sample-class/load) or rd (SIZE)
   uint32_t part;   // participating lanes at issue
@@ -528,16 +528,19 @@ static int sh3_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
   const unsigned f3 = op->funct3;
   const int is_tex = op->group == LGPU_TEX_FUNCT5;
   const int is_iatom = op->group == LGPU_IATOM_FUNCT5;
-  const int is_fetch = is_tex && f3 == LGPU_TEX_F3_FETCH;
+  const int is_stex = op->group == LGPU_STEX_FUNCT5;
+  const int is_fetch = (is_tex || is_stex) && f3 == LGPU_TEX_F3_FETCH;
   const int is_size = is_tex && f3 == LGPU_TEX_F3_SIZE;
-  const int is_load = is_tex && f3 == LGPU_TEX_F3_LOAD;
+  const int is_load = (is_tex || is_stex) && f3 == LGPU_TEX_F3_LOAD;
   const int is_store = is_tex && f3 == LGPU_TEX_F3_STORE;
   const unsigned B = op->group_base;
-  if (!is_tex && !is_iatom) return LP_LGPU_TEXCB_FAULT;
+  if (!is_tex && !is_iatom && !is_stex) return LP_LGPU_TEXCB_FAULT;
   if (is_store) {
     if (B + 7 > 31) return LP_LGPU_TEXCB_FAULT;  // data group f[B..B+7]
   } else if (is_iatom) {
     if (B + 5 > 31) return LP_LGPU_TEXCB_FAULT;  // value+compare f[B+4..B+5]
+  } else if (is_stex) {
+    if (B + 4 > 31) return LP_LGPU_TEXCB_FAULT;  // + residency f[B+4]
   } else if (!is_size && B + 3 > 31) {
     return LP_LGPU_TEXCB_FAULT;
   }
@@ -644,6 +647,22 @@ static void sh3_install_response(const struct lgpu_tex_resp *rp) {
       if ((e.part & (1u << l)) && !(gone & (1u << l)))
         w->x[l][e.base] = rp->size_result[l];
     w->pend_x &= ~(1u << e.base);
+    w->tex_out_loads--;
+  } else if (e.group == LGPU_STEX_FUNCT5) {
+    // stex (2026-12-07): the texel group installs as tex, and
+    // the residency code lands at f[B+4]. The block TEX has no
+    // sparse path (see lgpu_m2.h): the response field reads 0
+    // there, so block-side stex installs residency 0.
+    const uint32_t gone = e.part & (w->exec_killed | w->exec_exited);
+    stat_add(15, __builtin_popcount(gone));
+    for (unsigned l = 0; l < 32; l++)
+      if ((e.part & (1u << l)) && !(gone & (1u << l))) {
+        for (unsigned c = 0; c < 4; c++)
+          w->f[l][e.base + c] = sh_box_f32_bits(rp->rgba[l][c]);
+        w->f[l][e.base + 4] = sh_box_f32_bits(rp->residency[l]);
+      }
+    for (unsigned c = 0; c < 5; c++)
+      w->pend_f &= ~(1u << (e.base + c));
     w->tex_out_loads--;
   } else {
     const uint32_t gone = e.part & (w->exec_killed | w->exec_exited);

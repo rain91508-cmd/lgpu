@@ -777,6 +777,31 @@ insn_access(uint32_t insn, uint32_t *fr, uint32_t *fw,
          for (unsigned c = 0; c < 6 && rd + c < 32; c++)
             *fr |= 1u << (rd + c);
          *fw = 1u << rd;
+      } else if ((f7 & 0x1F) == LGPU_STEX_FUNCT5) {
+         /* stex (2026-12-07): tex's register access, plus the
+          * residency write at f[B+4] on every form. */
+         *xr = (1u << rs1) | (1u << rs2);
+         const unsigned B = rd;
+         switch (f3) {
+         case LGPU_STEX_F3_LOAD:
+            for (unsigned c = 0; c < 4 && B + c < 32; c++) {
+               *fr |= 1u << (B + c);
+               *fw |= 1u << (B + c);
+            }
+            break;
+         default:  /* sample-class + gather + fetch */
+            for (unsigned c = 0; c < 4 && B + c < 32; c++) {
+               *fr |= 1u << (B + c);
+               *fw |= 1u << (B + c);
+            }
+            if ((f3 == LGPU_STEX_F3_SAMPLE_LOD ||
+                 f3 == LGPU_STEX_F3_SAMPLE_BIAS ||
+                 f3 == LGPU_STEX_F3_FETCH) && B + 4 < 32)
+               *fr |= 1u << (B + 4);
+            break;
+         }
+         if (B + 4 < 32)
+            *fw |= 1u << (B + 4);
       } else if ((f7 & 0x1F) == LGPU_TEX_FUNCT5) {
          /* tex: handles (and the SIZE level) are x reads; the
           * f-group is read in place; sample-class results write
@@ -1738,10 +1763,12 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             break;
          }
          if ((f7 & 0x1F) == LGPU_TEX_FUNCT5 ||
-             (f7 & 0x1F) == LGPU_IATOM_FUNCT5) {
+             (f7 & 0x1F) == LGPU_IATOM_FUNCT5 ||
+             (f7 & 0x1F) == LGPU_STEX_FUNCT5) {
             /* tex group (S3): funct7 = (aux<<5)|0x03; the iatom
              * group (2026-12-07) rides the same callback with
-             * funct7 = (aux<<5)|0x04. M3: the
+             * funct7 = (aux<<5)|0x04, and the stex group
+             * (2026-12-07) with (aux<<5)|0x05. M3: the
              * callback is the shell's async tex client (see
              * lp_lgpu_interp.h for the result codes). On ASYNC the
              * destinations become pending in the scoreboard and
@@ -1779,6 +1806,14 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                      FAULT();
                   w->pend_f |= 1u << op.group_base;
                   w->tex_out_stores++;
+               } else if (op.group == LGPU_STEX_FUNCT5) {
+                  /* stex (2026-12-07): the texel group and the
+                   * residency slot at f[B+4] all pend. */
+                  if (op.group_base + 4 > 31)
+                     FAULT();
+                  for (unsigned c = 0; c < 5; c++)
+                     w->pend_f |= 1u << (op.group_base + c);
+                  w->tex_out_loads++;
                } else if (op.funct3 == LGPU_TEX_F3_SIZE) {
                   w->pend_x |= 1u << op.rd;
                   w->tex_out_loads++;

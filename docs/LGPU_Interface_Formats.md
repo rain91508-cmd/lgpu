@@ -297,7 +297,11 @@ table offsets + sizes, active/dead lane masks, per-lane image
 (derivatives and rho are computed sampler-side), per-lane
 lod/level operands. **Response** (`lgpu_tex_resp`, 1024 B):
 request_id, status (OK/FAULT), per-lane RGBA as raw f32 bit
-patterns, per-lane u64 size results.
+patterns, per-lane u64 size results, and — for stex-group
+requests (the sparse group tag 0x05, pinned 2026-12-07) — the
+per-lane residency codes in the `residency[32]` field claimed
+from the record's reserved words (the record stays 1024 B;
+the block TEX has no sparse path and leaves the field 0).
 
 **Async contract (M3, part of the format's contract per plan
 §5):** per-warp outstanding queue bounded at depth 8 (≥ the
