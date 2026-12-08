@@ -265,7 +265,7 @@ PARAM_*_QW).
 | `tex.gather fB, rs1, rs2, comp` | as `sample`; `comp` (the aux field, 0–3) selects the component gathered from the 2×2 footprint | f[B..B+3] = the four footprint values of `comp` |
 | `tex.load fB, rs1(imghandle)` | storage-image load (no sampler, no filtering); texel coords in f[B..B+3] as bit patterns | f[B..B+3] |
 | `tex.store fB, rs1(imghandle)` | storage-image store: texel coords in f[B..B+3], data = f[B+4..B+7] | — |
-| `tex.size rd, rs1(imghandle), rs2(lod)` | image dimensions query | `rd` = packed (width, height, depth/layers) fields; `tex.levels rd, rs1` gives mip count |
+| `tex.size rd, rs1(imghandle), rs2(lod)` | image dimensions query | `rd` = packed (width, height, depth/layers) fields; `tex.levels rd, rs1` gives mip count; `tex.samples rd, rs1` gives the sample count (rs2 unused) |
 
 Image atomics are the **iatom group** (pinned 2026-12-07, user
 ruling (a')): a sibling send group beside tex on custom-1, with
@@ -449,7 +449,7 @@ the reservation, bit-level polish is Stage 2 work):
 | custom-0 | f7=0x20–0x26 | `sfu.rcp/rsqrt/sqrt.approx/sin/cos/exp2/log2` (f-reg R-type) (funct3=0, rs2=0; pinned S5, E-S5-2) |
 | custom-1 | f7=(aux<<5)+0x03, f3=0x0–0x3 | `tex.sample`, `tex.sample.lod`, `tex.sample.bias`, `tex.gather` (pinned S3, E-S3-1) |
 | custom-1 | f7=(aux<<5)+0x03, f3=0x4–0x6 | `tex.fetch`, `tex.load`, `tex.store` |
-| custom-1 | f7=(aux<<5)+0x03, f3=0x7 | `tex.size`, `tex.levels` (aux distinguishes: 0 = size, 1 = levels) |
+| custom-1 | f7=(aux<<5)+0x03, f3=0x7 | `tex.size`, `tex.levels`, `tex.samples` (aux distinguishes: 0 = size, 1 = levels, 2 = samples) |
 | custom-1 | f7=(aux<<5)+0x04 | `iatom.*` — image atomic RMW (f3 = op family, aux = form; rs1 = image handle, rs2 = 0, rd = f-group base: coords f[B..B+3], value f[B+4], compare f[B+5], old value out at f[B]) (pinned 2026-12-07, user ruling (a')) |
 | custom-1 | f7=(aux<<5)+0x05 | `stex.*` — sparse tex/image access (f3 mirrors tex: sample, sample.lod, sample.bias, gather, fetch, load; aux mirrors tex per f3; rs1 = image handle, rs2 = sampler handle, rd = f-group base: texel in place at f[B..B+3], residency code out at f[B+4]) (pinned 2026-12-07, user rulings) |
 | custom-1 | f7=0x01 | `interp` (mode in imm) |

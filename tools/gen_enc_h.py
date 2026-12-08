@@ -78,6 +78,7 @@ def main():
         lines.append("#define LGPU_TEX_F3_%s %uu" % (_n, getattr(lgpu_isa, "TEX_F3_" + _n)))
     lines.append("#define LGPU_TEX_AUX_SIZE %uu" % lgpu_isa.TEX_AUX_SIZE)
     lines.append("#define LGPU_TEX_AUX_LEVELS %uu" % lgpu_isa.TEX_AUX_LEVELS)
+    lines.append("#define LGPU_TEX_AUX_SAMPLES %uu" % lgpu_isa.TEX_AUX_SAMPLES)
     lines.append("")
     lines.append("/* iatom group (custom-1, funct7 = (aux<<5)|LGPU_IATOM_FUNCT5;")
     lines.append(" * funct3 = op family, aux = form within the family;")

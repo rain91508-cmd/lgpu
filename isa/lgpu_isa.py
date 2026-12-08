@@ -534,11 +534,13 @@ def enc_shfl_bfly(rd, rs1, rs2, fclass=False):
 #                  (coordinates in f[base..base+3] as for the other
 #                  ops; tex.load likewise takes its texel coordinates
 #                  from f[base..base+3] as bit patterns and writes
-#                  f[base..base+3]). For tex.size / tex.levels, rd is
-#                  the x-register destination instead.
+#                  f[base..base+3]). For tex.size / tex.levels /
+#                  tex.samples, rd is the x-register destination
+#                  instead.
 #
 # aux: tex.gather -> component selector 0..3; tex.size/levels ->
-# 0 = size (packed dims), 1 = levels. All other ops: aux = 0.
+# 0 = size (packed dims), 1 = levels, 2 = samples. All other
+# ops: aux = 0.
 TEX_FUNCT5 = 0x03
 
 
@@ -559,6 +561,7 @@ TEX_F3_SIZE = 7         # size/levels query (aux selects)
 
 TEX_AUX_SIZE = 0
 TEX_AUX_LEVELS = 1
+TEX_AUX_SAMPLES = 2
 
 TEX_MNEMONICS = {
     TEX_F3_SAMPLE: "tex.sample",
@@ -568,7 +571,8 @@ TEX_MNEMONICS = {
     TEX_F3_FETCH: "tex.fetch",
     TEX_F3_LOAD: "tex.load",
     TEX_F3_STORE: "tex.store",
-    TEX_F3_SIZE: "tex.size",  # aux == TEX_AUX_LEVELS -> "tex.levels"
+    TEX_F3_SIZE: "tex.size",  # aux selects: LEVELS -> "tex.levels",
+    # SAMPLES -> "tex.samples"
 }
 
 
@@ -585,7 +589,7 @@ def enc_tex(funct3, group_base_or_rd, rs1, rs2, aux=0):
         if not 0 <= aux <= 3:
             raise ValueError("tex.gather component out of range: %r" % (aux,))
     elif funct3 == TEX_F3_SIZE:
-        if aux not in (TEX_AUX_SIZE, TEX_AUX_LEVELS):
+        if aux not in (TEX_AUX_SIZE, TEX_AUX_LEVELS, TEX_AUX_SAMPLES):
             raise ValueError("tex.size/levels aux out of range: %r" % (aux,))
     elif aux != 0:
         raise ValueError("tex aux must be 0 for funct3 %d" % funct3)
@@ -613,6 +617,8 @@ def decode(word):
     mnemonic = TEX_MNEMONICS[funct3]
     if funct3 == TEX_F3_SIZE and aux == TEX_AUX_LEVELS:
         mnemonic = "tex.levels"
+    if funct3 == TEX_F3_SIZE and aux == TEX_AUX_SAMPLES:
+        mnemonic = "tex.samples"
     return {
         "mnemonic": mnemonic,
         "opcode": OP_CUSTOM1,
