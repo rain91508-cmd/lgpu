@@ -887,6 +887,220 @@ def decode_stex(word):
     }
 
 
+# spr transfer group (custom-1): GPR<->SPR bulk transfers for the
+# scratchpad register space (docs/LGPU_SPR_RV32_Design.md section
+# 1.2). Pinned 2026-12-08, ahead of Landing 2 of the SPR redesign:
+# the ENCODING is pinned now; execution is reserved in every
+# executor (the sim interpreters fault the group as an unknown
+# custom-1 funct7; Spike decodes/disassembles it and traps) until
+# Landing 2 gives the transfers semantics.
+#
+# SPR geometry (design record section 1): 256 registers of 32
+# bits, organized as 32 banks of 8 slots. A transfer names ONE
+# bank and moves up to 4 GPRs to/from the bank slots selected by
+# an 8-bit mask, one bit per slot: the k-th set bit of the mask
+# (slots counted upward) pairs with GPR[base + k] -- the slot
+# side is positional, the GPR side is dense. popcount(mask) <= 4
+# is required; a mask with popcount > 4 is an illegal encoding.
+# mask = 0 moves nothing and is legal (in the sync form it is a
+# pure wait on the bank).
+#
+# funct7 = (aux << 5) | 0x06; decoder rule: (funct7 & 0x1F) ==
+# 0x06 identifies the group. The tag is free on custom-1: interp
+# (0x01), gfxio (0x02), tex (0x03), iatom (0x04), stex (0x05) and
+# trace (0x7F, low5 0x1F) are the pinned allocations there.
+#
+#   [31:25]  funct7 = (aux << 5) | 0x06; aux is the form:
+#                  bit 0 = direction (0 = spr.st: GPR -> SPR,
+#                                     1 = spr.ld: SPR -> GPR)
+#                  bit 1 = sync (0 = plain form; 1 = sync form --
+#                          the move waits until the outstanding
+#                          texture-unit operation writing the
+#                          named bank has completed, then moves)
+#   [24:20]  rs2 = mask[4:0]
+#   [19:15]  rs1 = bank (0..31)
+#   [14:12]  funct3 = mask[7:5] (immediate payload in the funct3
+#                  position -- the interp / setrecon precedent)
+#   [11:7]   rd  = GPR base (0..31); base + popcount(mask) <= 32
+#                  is required (the dense GPR group may not run
+#                  off the register file)
+SPRX_FUNCT5 = 0x06
+
+# SPR geometry (design record section 1).
+SPR_BANKS = 32
+SPR_BANK_SLOTS = 8
+SPR_REGS = SPR_BANKS * SPR_BANK_SLOTS  # 256
+
+
+def SPRX_FUNCT7(aux):
+    if not 0 <= aux <= 3:
+        raise ValueError("sprx aux out of range: %r" % (aux,))
+    return (aux << 5) | SPRX_FUNCT5
+
+
+SPRX_AUX_ST = 0        # GPR -> SPR, plain form
+SPRX_AUX_LD = 1        # SPR -> GPR, plain form
+SPRX_AUX_ST_SYNC = 2   # GPR -> SPR, sync form
+SPRX_AUX_LD_SYNC = 3   # SPR -> GPR, sync form
+
+SPRX_MNEMONICS = {
+    SPRX_AUX_ST: "spr.st",
+    SPRX_AUX_LD: "spr.ld",
+    SPRX_AUX_ST_SYNC: "spr.st.sync",
+    SPRX_AUX_LD_SYNC: "spr.ld.sync",
+}
+
+
+def _popcount(v):
+    return bin(v).count("1")
+
+
+def enc_sprx(aux, bank, gpr_base, mask):
+    """Encode one spr transfer (see the layout comment above).
+
+    aux is an SPRX_AUX_* form; bank is the SPR bank (0..31);
+    gpr_base is the first GPR of the dense group; mask is the
+    8-bit slot mask (popcount <= 4; mask = 0 is legal)."""
+    if aux not in SPRX_MNEMONICS:
+        raise ValueError("sprx aux out of range: %r" % (aux,))
+    if not 0 <= bank <= 31:
+        raise ValueError("sprx bank out of range: %r" % (bank,))
+    if not 0 <= mask <= 0xFF:
+        raise ValueError("sprx mask out of range: %r" % (mask,))
+    n = _popcount(mask)
+    if n > 4:
+        raise ValueError("sprx mask popcount > 4 (illegal encoding): "
+                         "%#x" % (mask,))
+    if not 0 <= gpr_base <= 31 or gpr_base + n > 32:
+        raise ValueError("sprx GPR group out of range: base %r "
+                         "count %r" % (gpr_base, n))
+    return _r(OP_CUSTOM1, SPRX_FUNCT7(aux), (mask >> 5) & 0x7,
+              gpr_base, bank, mask & 0x1F)
+
+
+def decode_sprx(word):
+    """Decode one 32-bit word. Returns a dict of fields for the
+    spr transfer group, or None if the word is not one. The
+    mnemonic is None for an illegal mask (popcount > 4, or the
+    dense GPR group running off the register file).
+
+    Spr-transfer identification: opcode == custom-1 and
+    (funct7 & 0x1F) == SPRX_FUNCT5.
+    """
+    if (word & 0x7F) != OP_CUSTOM1:
+        return None
+    funct7 = (word >> 25) & 0x7F
+    if (funct7 & 0x1F) != SPRX_FUNCT5:
+        return None
+    aux = (funct7 >> 5) & 0x3
+    mask = (((word >> 12) & 0x7) << 5) | ((word >> 20) & 0x1F)
+    gpr_base = (word >> 7) & 0x1F
+    n = _popcount(mask)
+    legal = n <= 4 and gpr_base + n <= 32
+    return {
+        "mnemonic": SPRX_MNEMONICS[aux] if legal else None,
+        "opcode": OP_CUSTOM1,
+        "funct7": funct7,
+        "funct3": (word >> 12) & 0x7,
+        "aux": aux,
+        "sync": bool(aux & 2),
+        "from_spr": bool(aux & 1),
+        "bank": (word >> 15) & 0x1F,
+        "gpr_base": gpr_base,
+        "mask": mask,
+        "count": n,
+        "rd": gpr_base,
+        "rs1": (word >> 15) & 0x1F,
+        "rs2": (word >> 20) & 0x1F,
+    }
+
+
+# spr push/pop group (custom-1): bulk save/restore of SPR banks
+# to/from the per-lane stack in memory (design record section
+# 1.1). Pinned 2026-12-08 with the transfer group above;
+# execution likewise reserved until Landing 2.
+#
+# funct7 = (aux << 5) | 0x07; decoder rule: (funct7 & 0x1F) ==
+# 0x07 identifies the group (the next free custom-1 low-5 tag
+# after the transfer group's 0x06).
+#
+#   [31:25]  funct7 = (aux << 5) | 0x07; aux = banks - 1
+#                  (0 = one bank, 1 = two consecutive banks;
+#                  aux 2/3 are reserved)
+#   [24:20]  rs2 = 0
+#   [19:15]  rs1 = first bank (0..31; the two-bank form
+#                  requires bank <= 30)
+#   [14:12]  funct3: 0 = spr.push, 1 = spr.pop (2..7 reserved)
+#   [11:7]   rd  = 0
+SPRPP_FUNCT5 = 0x07
+
+
+def SPRPP_FUNCT7(aux):
+    if not 0 <= aux <= 3:
+        raise ValueError("sprpp aux out of range: %r" % (aux,))
+    return (aux << 5) | SPRPP_FUNCT5
+
+
+SPRPP_F3_PUSH = 0
+SPRPP_F3_POP = 1
+
+SPRPP_AUX_ONE_BANK = 0
+SPRPP_AUX_TWO_BANKS = 1
+
+SPRPP_MNEMONICS = {
+    SPRPP_F3_PUSH: "spr.push",
+    SPRPP_F3_POP: "spr.pop",
+}
+
+
+def enc_sprpp(funct3, bank, banks):
+    """Encode one spr push/pop (see the layout comment above).
+
+    funct3 is SPRPP_F3_PUSH or SPRPP_F3_POP; banks is 1 or 2
+    (consecutive banks starting at bank)."""
+    if funct3 not in SPRPP_MNEMONICS:
+        raise ValueError("sprpp funct3 out of range: %r" % (funct3,))
+    if banks not in (1, 2):
+        raise ValueError("sprpp bank count out of range: %r" % (banks,))
+    if not 0 <= bank <= 31 or bank + banks - 1 > 31:
+        raise ValueError("sprpp bank range out of range: %r + %r"
+                         % (bank, banks))
+    return _r(OP_CUSTOM1, SPRPP_FUNCT7(banks - 1), funct3, 0,
+              bank, 0)
+
+
+def decode_sprpp(word):
+    """Decode one 32-bit word. Returns a dict of fields for the
+    spr push/pop group, or None if the word is not one. The
+    mnemonic is None for a reserved funct3 or aux.
+
+    Spr-push/pop identification: opcode == custom-1 and
+    (funct7 & 0x1F) == SPRPP_FUNCT5.
+    """
+    if (word & 0x7F) != OP_CUSTOM1:
+        return None
+    funct7 = (word >> 25) & 0x7F
+    if (funct7 & 0x1F) != SPRPP_FUNCT5:
+        return None
+    funct3 = (word >> 12) & 0x7
+    aux = (funct7 >> 5) & 0x3
+    mnemonic = SPRPP_MNEMONICS.get(funct3)
+    if aux not in (SPRPP_AUX_ONE_BANK, SPRPP_AUX_TWO_BANKS):
+        mnemonic = None
+    return {
+        "mnemonic": mnemonic,
+        "opcode": OP_CUSTOM1,
+        "funct7": funct7,
+        "funct3": funct3,
+        "aux": aux,
+        "bank": (word >> 15) & 0x1F,
+        "banks": aux + 1,
+        "rd": (word >> 7) & 0x1F,
+        "rs1": (word >> 15) & 0x1F,
+        "rs2": (word >> 20) & 0x1F,
+    }
+
+
 # trace group (custom-1, send class): ray queries against the RTU
 # (spec section 5.3; section 8 reserved custom-1 funct7 = 0x7F for
 # it). Pinned at block-validation milestone M5 (2026-11-29); see
@@ -1105,6 +1319,20 @@ DECODERS = [
         "funct7_mask": 0x1F,
         "funct7_value": IATOM_FUNCT5,
         "decode": decode_iatom,
+    },
+    {
+        "name": "sprx",
+        "opcode": OP_CUSTOM1,
+        "funct7_mask": 0x1F,
+        "funct7_value": SPRX_FUNCT5,
+        "decode": decode_sprx,
+    },
+    {
+        "name": "sprpp",
+        "opcode": OP_CUSTOM1,
+        "funct7_mask": 0x1F,
+        "funct7_value": SPRPP_FUNCT5,
+        "decode": decode_sprpp,
     },
 ]
 
