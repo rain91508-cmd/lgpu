@@ -131,3 +131,44 @@ for the user's ruling.
 
 Commits (all local, no pushes, no CI): lgpu f4e9e46 (pin, spec,
 docs, blocks) + this record; fork 6190cb2; spike 8a35e60.
+
+## Addendum (2026-12-07): Spike stex scope -- RULED and landed
+
+The open item above is settled. The user ruled that Spike be
+updated and asked whether the group could be un-reserved; it
+could, and is. Spike 2b7697a replaces the group-wide trap with
+per-form dispatch mirroring Spike's tex scope exactly:
+
+- stex.sample and stex.sample.lod EXECUTE in Spike, through the
+  same sampling path as tex.sample / tex.sample.lod (the only
+  tex forms Spike executes), plus the residency writeback at
+  f[base+4] after input consumption -- for sample.lod the write
+  overwrites the lod input slot, as in the sim.
+- stex.sample.bias, stex.gather, stex.fetch and stex.load trap
+  per-form, exactly as their tex counterparts trap in Spike;
+  funct3 6/7 remain reserved in the pin and trap likewise. The
+  group tag is no longer reserved; disasm names are unchanged.
+
+Residency source: Spike's descriptor model carries no residency
+bitmap, so no resource it can describe is sparse and the
+writeback is the resident constant 1 -- the same all-resident
+convention the sim applies to entries with no bitmap (the native
+lp_texture_handle.c substitutes all-resident when no residency
+value is produced). BOUNDARY, stated not built: truthful
+residency for a genuinely sparse resource in Spike would need a
+residency bitmap in its descriptor model; none exists, and none
+was invented for this landing.
+
+Verification: the rebuilt extlib passes the new directed tests
+(xlgpu/stex_directed.c, replacing stex_illegal.c; run_stex.sh):
+cases 1-2 execute and self-check the texel bits and f[base+4]
+== 1 (case 1 preloads the slot with garbage, case 2 with the lod
+input); cases 3-5 (gather / load / sample.bias) trap with exit
+238. Disasm names verified in the execution log (stex.sample
+executes, stex.gather names and traps). The existing suite is
+regression-free: differential harness + all 10 directed base-ISA
+groups, tex S3 (38/38 + 3/3 illegal), CS harness, SFU S5, and
+the setrecon.far harness.
+
+Commits (all local, no pushes, no CI): spike 2b7697a; this
+addendum in lgpu.
