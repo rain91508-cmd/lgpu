@@ -1,10 +1,10 @@
-# LGPU SPR Slot Layout Table — DRAFT for ruling
+# LGPU SPR Slot Layout Table
 
-Status: DRAFT, written 2026-12-08 for ruling as one document before
-Landing 2 starts (process ruled 2026-12-08, item 4(a) of the
-pre-implementation set). Companion to `docs/LGPU_SPR_RV32_Design.md`.
-Nothing in this table is implemented yet; Landing 2 codes the
-translator and the shader core against it once ruled.
+Status: RULED as drafted, 2026-12-12. Written 2026-12-08 for ruling
+as one document before Landing 2 starts (process ruled 2026-12-08,
+item 4(a) of the pre-implementation set). Companion to
+`docs/LGPU_SPR_RV32_Design.md`. Nothing in this table is implemented
+yet; Landing 2 codes the translator and the shader core against it.
 
 ## 0. Conventions that govern every form
 
@@ -34,12 +34,10 @@ translator and the shader core against it once ruled.
   never one for the layer. The fetch/load level is an integer
   scalar; a multisample sample index is an integer scalar.
 - A 64-bit value (the R64 image forms) occupies two consecutive
-  slots, low word first. **Draft decision: no alignment
-  constraint** — a pair may start at any slot. (Alternative, if
-  ruled otherwise: pairs start on even slots, and a form whose
-  coordinate block has odd length pads one slot before a pair.
-  This draft takes the unconstrained form; it is the one place
-  where the table makes a non-forced choice.)
+  slots, low word first. **Ruled: no alignment constraint** — a
+  pair may start at any slot. (The even-start alternative, with a
+  pad slot after an odd-length coordinate block, was considered
+  and not taken: the iatom worst case in §8 has no slot to give.)
 - Destination layouts are one bank for every current form: the
   result set never exceeds 5 slots. The encoding's second
   destination bank is headroom no current form uses.
@@ -141,7 +139,7 @@ Source, exactly one bank in all cases:
 | 0–3 | integer coordinates, then array layer (unused coordinate slots undefined) |
 | 4–7 | the four data components to store |
 
-**Draft decision:** the data block is anchored at slots 4–7 for
+**Ruled:** the data block is anchored at slots 4–7 for
 every dimensionality, rather than packed immediately after the
 coordinates. The store is the one form whose data has no other
 positional cue, and a fixed anchor gives the shader core a single
