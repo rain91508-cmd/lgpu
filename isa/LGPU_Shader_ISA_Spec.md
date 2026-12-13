@@ -68,27 +68,38 @@ ABI obligations (§9), not hardware checks, unless stated otherwise.
 
 ## 2. Base ISA selection
 
-The shader core executes **RV64IMAFD + Zfh + Zicsr + Zba + Zbb +
-Zbs + Zca**, plus the **Xlgpu** custom extension (§5). March string:
-`rv64imafd_zicsr_zba_zbb_zbs_zca_zfh_xlgpu`.
+The shader core executes **RV32GC + Zicsr + Zba + Zbb + Zbs + Zacas
++ Zfinx + Zdinx + Zhinx + Zhinxmin**, plus the **Xlgpu** custom
+extension (§5). March string:
+`rv32imac_zicsr_zba_zbb_zbs_zacas_zfinx_zdinx_zhinx_zhinxmin_xlgpu`
+(spelled out: the G shorthand would drag in the separate-file F/D
+extensions, which the Zfinx family replaces).
+
+*History: the base was RV64IMAFD + Zfh through 2026-12-08. The
+SPR/RV32 design record (docs/LGPU_SPR_RV32_Design.md, ruled
+2026-12-08) pivoted it to the form below — one 32-bit register file
+holding integers and FP bit patterns alike, and one 32-bit GPU
+address space — and Landing 1 (2026-12-12) carried the pivot into
+the pin, this spec, and every executor.*
 
 | Component | Verdict | Rationale |
 |---|---|---|
-| **RV64I** | **Required** | The scalar thread core. 64-bit because device virtual addresses are 64-bit and pointers live in per-lane registers; RV32 remains a documented fallback if Stage 2 shows register-file area dominating (plan S0-1). |
+| **RV32I** | **Required** | The scalar thread core. 32-bit because device addresses are 32-bit GPU addresses (§6) held in single per-lane registers; a 64-bit integer is a register pair, never an address. |
 | **M** | **Required** | Integer multiply/divide: addressing, loop math, and the integer half of real shaders. Division is rare but must exist architecturally. |
 | **A** | **Required, AMO subset** | AMO operations are the atomic primitive set (executed per §7). **LR/SC are excluded in v1**: a per-lane reservation under a shared warp PC has no clean meaning (lanes reserve independently but issue jointly; a failed SC in a subset re-opens divergence inside the retry loop), and neither PTX nor AMD exposes a load-linked primitive to shaders — both expose atomic *operations*. LR/SC encodings raise illegal-instruction in the shader environment. |
-| **F** | **Required** | FP32 arithmetic including the FMA forms (`fmadd/fmsub/fnmadd/fnmsub` are part of F). FP32 is the graphics workhorse. With D also required, FLEN = 64 and narrower values are NaN-boxed per the standard rules. Rounding follows the standard `fcsr`; the default shader rounding mode is round-to-nearest-even, set at launch. |
+| **Zacas** | **Required** | `AMOCAS.W` / `AMOCAS.D` (the .D form operates on an even–odd register pair) are the compare-and-swap primitives: the only 64-bit RMW with a standard encoding, and the mechanism the compiler's CAS retry loops for 64-bit and floating-point RMWs are built from (§5.5). |
+| **Zfinx** | **Required** | FP32 arithmetic including the FMA forms (`fmadd/fmsub/fnmadd/fnmsub`), executed on the **integer register file**: FP values are bit patterns in x-registers and there is no separate FP register file and no f↔x move instructions. FP32 is the graphics workhorse. Rounding follows the standard `fcsr` (which Zfinx retains); the default shader rounding mode is round-to-nearest-even, set at launch. |
+| **Zdinx (FP64)** | **Required (D-ISA-11)** | Standard RISC-V double precision, full stop — no profile — in even–odd register pairs. Support is architectural; *throughput* is an implementation parameter (an implementation may give FP64 a narrow, multi-cycle datapath, e.g. 1/16 rate). |
+| **Zhinx / Zhinxmin (FP16)** | **Required (D-ISA-11)** | Standard RISC-V scalar half precision, including converts to/from FP32/FP64, held in the low half of a 32-bit register (NaN-boxed per the Zhinx rules). **Packed `f16x2` forms are excluded** — no packed-half instruction group exists in Xlgpu; packed math, if ever wanted, is a future decision on throughput data. Throughput is an implementation parameter, as for FP64. |
 | **Zicsr** | **Required** | The CSR instruction mechanism itself; Xlgpu identity/config CSRs (§4) are accessed through it. |
 | **Zba** | **Required** | Address-generation shifts (`sh1add`–`sh3add`) — the single most common shader arithmetic pattern after FMA is base + index×scale. |
 | **Zbb** | **Required** | `clz/ctz/cpop` implement GLSL/SPIR-V `bitCount`, `findMSB`, `findLSB` in one instruction instead of library sequences; `andn/orn/xnor`, `rol/ror`, `rev8`, `sext` are all shader-common. |
 | **Zbs** | **Required** | Single-bit set/clear/invert/extract — flag and mask manipulation in shader control code. (Zba+Zbb+Zbs together are the ratified B extension set.) |
-| **Zca (C)** | **Required** | Compressed instructions for I-cache density. Fetch/decode is warp-shared, so the variable-length decode cost is paid once per warp, not per lane; code size is the binding constraint on shader I$ residency. FP compressed loads (Zcf) are permitted but not required. |
-| **D (FP64)** | **Required (D-ISA-11)** | Standard RISC-V double precision, full stop — no profile. Support is architectural; *throughput* is an implementation parameter (an implementation may give FP64 a narrow, multi-cycle datapath, e.g. 1/16 rate). |
-| **Zfh (FP16)** | **Required (D-ISA-11)** | Standard RISC-V scalar half precision, including converts to/from FP32/FP64. **Packed `f16x2` forms are excluded** — no packed-half instruction group exists in Xlgpu; packed math, if ever wanted, is a future decision on throughput data. Throughput is an implementation parameter, as for D. |
+| **Zca (C)** | **Required** | Compressed instructions for I-cache density. Fetch/decode is warp-shared, so the variable-length decode cost is paid once per warp, not per lane; code size is the binding constraint on shader I$ residency. (The Zfinx family has no compressed FP loads; Zcf does not apply.) |
 | **V (RVV)** | **Excluded** | The warp *is* the vector. A second, per-thread vector model would double the register state and contradict the SIMT design (plan S0-1, explicit). |
 | **H / privileged** | **Excluded** | Shaders execute in a single flat environment (§3). No paging, interrupts, or privilege transitions are visible to shader code. |
 
-**Environment.** Shader code runs with a flat 64-bit device VA (§6),
+**Environment.** Shader code runs with a flat 32-bit device VA (§6),
 translation performed by the MEM block's MMU/TLB, invisible except for
 faults (§1.7). There is no shader-visible timer, interrupt, or
 debug facility in v1.
@@ -96,12 +107,16 @@ debug facility in v1.
 ## 3. Architectural state
 
 **Per lane (per thread):**
-- `x0–x31`: 64-bit general registers, standard RISC-V semantics;
+- `x0–x31`: 32-bit general registers, standard RISC-V semantics;
   `x0` reads 0. `x2` is `sp` by ABI (§9); the value is per-lane.
-- `f0–f31`: 64-bit floating-point registers (FLEN = 64; FP32 and
-  FP16 values are NaN-boxed in the low bits per the standard D/Zfh
-  rules), plus the standard `fcsr` (rounding mode + accrued flags).
-  `fcsr` is per-lane state with warp-uniform values in practice.
+  This is the only register file: under the Zfinx family, FP
+  values are bit patterns in these registers — an FP32 value in
+  one register, an FP64 value in an even–odd register pair (low
+  word in the even register), an FP16 value in the low half of a
+  register, NaN-boxed per the Zhinx rules. A 64-bit integer is
+  likewise an even–odd pair. The standard `fcsr` (rounding mode +
+  accrued flags) remains, per Zfinx; it is per-lane state with
+  warp-uniform values in practice.
 - The thread's private stack in device memory, addressed via `sp`.
 
 **Per warp (engine state; visible only as §5 defines):**
@@ -217,10 +232,10 @@ unchanged.
 
 | Instruction | Semantics |
 |---|---|
-| `shfl.idx rd, rs1, rs2, rs3(mask)` | Each participant lane *i* receives the `rs1` value of participant lane `rs2[i]` (per-lane source index, PTX `shfl.sync.idx` semantics). x-register (64-bit) form. |
-| `shfl.f.idx fd, fs1, rs2, rs3(mask)` | As above on f-registers (32-bit values). |
+| `shfl.idx rd, rs1, rs2, rs3(mask)` | Each participant lane *i* receives the `rs1` value of participant lane `rs2[i]` (per-lane source index, PTX `shfl.sync.idx` semantics). x-register form. |
+| `shfl.f.idx rd, rs1, rs2, rs3(mask)` | As above; the moved value is an f32 bit pattern (under Zfinx both forms move x-register values — the class bit is retained in the encoding). |
 | `shfl.up / shfl.down rd, rs1, rs2(delta), rs3(mask)` | Source = own lane ∓ delta, within aligned segments of `width` lanes (segment width in a format field; width = 32 = whole warp; width = 4 = within quad — the derivative lowering). Out-of-segment sources return the lane's own value. x- and f-forms. |
-| `shfl.bfly rd, rs1, rs2(xormask), rs3(mask)` | Source = own lane XOR xormask, segmented as above. x- and f-forms. Derivatives lower to `shfl.f.bfly` with width = 4 plus `fsub` (no dedicated derivative opcode — NVIDIA and AMD both reach derivatives this way; AMD uses DPP under whole-quad mode). |
+| `shfl.bfly rd, rs1, rs2(xormask), rs3(mask)` | Source = own lane XOR xormask, segmented as above. x- and f-forms. Derivatives lower to `shfl.f.bfly` with width = 4 plus `fsub.s` (no dedicated derivative opcode — NVIDIA and AMD both reach derivatives this way; AMD uses DPP under whole-quad mode). |
 | `redux.op rd, rs1, rs2(mask)` | Reduction of `rs1` across participants, result broadcast to every participant's `rd`. `op` ∈ {add, min, max} × {f32, s32, u32} and {and, or, xor} × {s32}. FP add reduction order is implementation-defined (documented non-determinism, as in PTX `redux.sync`). |
 
 ### 5.3 Texture and image access (send class)
@@ -231,7 +246,7 @@ Instructions reference them by **handle** (**D-ISA-13**, the NVIDIA
 bindless model): two **resident descriptor tables** — one image,
 one sampler — live in device memory, allocated and populated by
 the driver; their base addresses and sizes are launch state set by
-the CS, not instruction operands. A handle is an opaque 64-bit
+the CS, not instruction operands. A handle is an opaque 32-bit
 value in an x-register: the byte offset of the descriptor within
 its table. The sampler unit forms the descriptor address as
 table base + handle and **bounds-checks the handle against the
@@ -242,29 +257,29 @@ them in the param block for static bindings, and in handle arrays
 in memory for descriptor indexing, where a shader loads the handle
 it needs (per-lane handles are legal and are how non-uniform
 indexing works; warp-uniform handles are the fast path).
-Coordinates and results occupy consecutive f-registers starting at
+Coordinates and results occupy consecutive x-registers starting at
 the named base register. These instructions are *sends*: they
 issue to the sampler unit and complete asynchronously under the
 §1.6 interlock.
 
 **Pinned encoding (S3, erratum E-S3-1):** all tex ops are custom-1
 with funct7 = (aux<<5)|0x03 and funct3 selecting the op; the rd
-field names the single f-register group base `B` used in the table
+field names the single x-register group base `B` used in the table
 below (coordinates and results share the group, in place), and the
 handles are x-register operands in rs1/rs2. The descriptor byte
 formats and the param-block handle area are pinned in
 isa/lgpu_isa.py (IMG_DESC_FIELDS / SAMP_DESC_FIELDS,
-PARAM_*_QW).
+PARAM_*_W).
 
 | Instruction | Operands | Result |
 |---|---|---|
-| `tex.sample fB, rs1(imghandle), rs2(samphandle)` | coords = f[B..B+3]: (u, v, w/layer, —) per dimensionality in the descriptor; LOD computed by the sampler from derivatives the hardware derives from the warp's quad values (implicit LOD, FS) or 0 (CS) | f[B..B+3] = (r, g, b, a) filtered texels, per lane (in place) |
-| `tex.sample.lod … ` | as `sample`, explicit per-lane LOD in f[B+4] | as above |
-| `tex.sample.bias … ` | as `sample`, LOD bias in f[B+4] added | as above |
-| `tex.fetch fB, rs1(imghandle)` | integer texel coords in f[B..B+3] (as bit patterns), no filtering, no sampler | f[B..B+3] raw texel (converted per descriptor format) |
-| `tex.gather fB, rs1, rs2, comp` | as `sample`; `comp` (the aux field, 0–3) selects the component gathered from the 2×2 footprint | f[B..B+3] = the four footprint values of `comp` |
-| `tex.load fB, rs1(imghandle)` | storage-image load (no sampler, no filtering); texel coords in f[B..B+3] as bit patterns | f[B..B+3] |
-| `tex.store fB, rs1(imghandle)` | storage-image store: texel coords in f[B..B+3], data = f[B+4..B+7] | — |
+| `tex.sample xB, rs1(imghandle), rs2(samphandle)` | coords = x[B..B+3]: (u, v, w/layer, —) per dimensionality in the descriptor; LOD computed by the sampler from derivatives the hardware derives from the warp's quad values (implicit LOD, FS) or 0 (CS) | x[B..B+3] = (r, g, b, a) filtered texels, per lane (in place) |
+| `tex.sample.lod … ` | as `sample`, explicit per-lane LOD in x[B+4] | as above |
+| `tex.sample.bias … ` | as `sample`, LOD bias in x[B+4] added | as above |
+| `tex.fetch xB, rs1(imghandle)` | integer texel coords in x[B..B+3] (as bit patterns), no filtering, no sampler | x[B..B+3] raw texel (converted per descriptor format) |
+| `tex.gather xB, rs1, rs2, comp` | as `sample`; `comp` (the aux field, 0–3) selects the component gathered from the 2×2 footprint | x[B..B+3] = the four footprint values of `comp` |
+| `tex.load xB, rs1(imghandle)` | storage-image load (no sampler, no filtering); texel coords in x[B..B+3] as bit patterns | x[B..B+3] |
+| `tex.store xB, rs1(imghandle)` | storage-image store: texel coords in x[B..B+3], data = x[B+4..B+7] | — |
 | `tex.size rd, rs1(imghandle), rs2(lod)` | image dimensions query | `rd` = packed (width, height, depth/layers) fields; `tex.levels rd, rs1` gives mip count; `tex.samples rd, rs1` gives the sample count (rs2 unused) |
 
 Image atomics are the **iatom group** (pinned 2026-12-07, user
@@ -273,11 +288,11 @@ funct7 = (aux<<5)|0x04 — the low-5 tag 0x04 was free on custom-1
 (interp 0x01, gfxio 0x02, tex 0x03, trace 0x7F) — a fresh funct3
 space for the atomic ops, and tex's operand format shared
 unchanged: `rs1` = image handle, `rs2` unused/0, and the rd field
-names the f-register group base `B`. Coordinates are read from
-f[B..B+3] as integer bit patterns on the descriptor axes (as for
-`tex.store`), the value operand from f[B+4] and the
-compare-exchange operand from f[B+5]; the OLD texel value is
-written back to f[B]. The atomic applies to the FIRST component
+names the x-register group base `B`. Coordinates are read from
+x[B..B+3] as integer bit patterns on the descriptor axes (as for
+`tex.store`), the value operand from x[B+4] and the
+compare-exchange operand from x[B+5]; the OLD texel value is
+written back to x[B]. The atomic applies to the FIRST component
 of the addressed texel (the GLSL / SPIR-V rule for image atomics)
 at the level the handle names (storage handles name one level;
 there is no lod operand). funct3 names the op family and aux the
@@ -294,7 +309,7 @@ atomics still do not exist in this architecture — ROP blending is
 a backend function, not a shader atomic.
 
 Sparse texture and image access is the **stex group** (pinned
-2026-12-07, user rulings: residency at f[base+4] on the sparse
+2026-12-07, user rulings: residency at x[base+4] on the sparse
 forms only, sibling group tag): a sibling send group beside tex
 and iatom on custom-1, with funct7 = (aux<<5)|0x05 — the low-5
 tag 0x05 was free (interp 0x01, gfxio 0x02, tex 0x03, iatom
@@ -307,17 +322,17 @@ mirroring tex per funct3 (gather's aux is the component
 selector 0–3); there is no sparse store or size query, so
 funct3 6/7 are reserved. Operands are tex's unchanged: `rs1` =
 image handle, `rs2` = sampler handle (unused/0 for fetch and
-load), and the rd field names the f-register group base `B`;
-coordinates are read from f[B..B+3] and the texel result is
-written back to f[B..B+3] in place, as for tex. The one new
+load), and the rd field names the x-register group base `B`;
+coordinates are read from x[B..B+3] and the texel result is
+written back to x[B..B+3] in place, as for tex. The one new
 result: **every stex form writes the per-lane residency code
-to f[B+4] on completion** — the code the sparse result carries
+to x[B+4] on completion** — the code the sparse result carries
 beside the texel (nonzero = resident; codes from several ops
 combine by AND, the lavapipe NIR convention). The write lands
 after the op's inputs are consumed, so on the forms whose
-f[B+4] first carries an input (sample.lod's LOD, sample.bias's
+x[B+4] first carries an input (sample.lod's LOD, sample.bias's
 bias, fetch/load's level) it overwrites that input. Plain tex
-ops never write f[B+4] as a result; the fifth destination
+ops never write x[B+4] as a result; the fifth destination
 exists only in this group. On the device record side, the TEX
 response carries the per-lane codes in the `residency[32]`
 field claimed from its reserved words (the M2 header,
@@ -353,9 +368,9 @@ model of this section is unchanged until Landing 2.
 
 | Instruction | Semantics |
 |---|---|
-| `interp fd, attr, mode` | **Interpolated attribute fetch** (FS). `attr` = attribute index (imm, 0–31). Returns in `fd` this lane's interpolated value of the attribute for the current primitive, computed by the INTERP unit from the stamp's plane equations. `mode` bits: perspective-correct (default) / no-perspective, flat (provoking-vertex value broadcast), centroid, at-sample. The p1/p2 split of AMD's form is microarchitecture here; the ISA presents one operation. In non-FS stages this is an illegal instruction. |
-| `rtwrite rs1(rtidx), fs1(datbase)` | **Render-target write** (FS). Send-class. Delivers, for the warp's stamp: per-lane color f[fs1..fs1+3], the stamp identity (from launch context), and each lane's live/dead state to the slice backends (ZS/ROP path). `rtidx` imm 0–7 selects the target. A lane dead by `kill` contributes nothing. Executed once per written target in the shader epilogue; ordering against `zwrite` and other targets follows program order per stamp. |
-| `zwrite fs1` | **Depth override** (FS, `gl_FragDepth`). Sets this lane's depth for the stamp to f[fs1], replacing the interpolated depth in the backend path. Must precede the stamp's `rtwrite`s in program order to take effect for them. |
+| `interp rd, attr, mode` | **Interpolated attribute fetch** (FS). `attr` = attribute index (imm, 0–31). Returns in `rd` (an f32 bit pattern) this lane's interpolated value of the attribute for the current primitive, computed by the INTERP unit from the stamp's plane equations. `mode` bits: perspective-correct (default) / no-perspective, flat (provoking-vertex value broadcast), centroid, at-sample. The p1/p2 split of AMD's form is microarchitecture here; the ISA presents one operation. In non-FS stages this is an illegal instruction. |
+| `rtwrite rs1(rtidx), datbase` | **Render-target write** (FS). Send-class. Delivers, for the warp's stamp: per-lane color x[datbase..datbase+3] (datbase occupies the rd-position field), the stamp identity (from launch context), and each lane's live/dead state to the slice backends (ZS/ROP path). `rtidx` is the x-register named by rs1, holding the target index 0–7. A lane dead by `kill` contributes nothing. Executed once per written target in the shader epilogue; ordering against `zwrite` and other targets follows program order per stamp. |
+| `zwrite datreg` | **Depth override** (FS, `gl_FragDepth`). Sets this lane's depth for the stamp to the f32 bit pattern in x[datreg] (datreg occupies the rd-position field), replacing the interpolated depth in the backend path. Must precede the stamp's `rtwrite`s in program order to take effect for them. |
 | `endpgm` | **Thread exit.** The executing lanes terminate (equivalent to PTX `exit` / AMD `s_endpgm`). In FS, lanes that have not executed their `rtwrite`s contribute nothing. The warp retires when all its lanes have exited or the warp PC passes the shader's final instruction with all lanes dead. |
 
 **Fragment-warp composition.** A fragment warp covers **two 4×4
@@ -382,18 +397,31 @@ critical list for v1. Revisit if Stage 2 profiles say otherwise.
 |---|---|
 | `bar.wg` | **Workgroup barrier.** All warps of the workgroup resident in this Xe-core must arrive before any proceeds. Includes an acquire+release fence at `.wg` scope (§7) covering SLM and global accesses of the workgroup's threads. Lanes dead by `kill` or exited do not block arrival (their warps arrive with their live lanes). |
 | `fence.acq.scope` / `fence.rel.scope` / `fence.acqrel.scope` | Scoped fences; `scope` ∈ {`wg`, `gpu`, `sys`} encoded in the instruction. `gpu` orders at L2, the device coherence point; `sys` orders with respect to host/peer-visible memory. Extends RVWMO ordering with PTX-style scopes (§7). |
-| base AMOs (`amo*.d/w`, `.aq/.rl` forms) | Execute **at the scope of the address**: SLM addresses → the core's SLM unit, `.wg` scope; global addresses → L2 atomic units, `.gpu` scope (HW doc / deep-dive R8). Ordering bits follow RVWMO. This address-determined scope matches how the hardware is built (atomics live where the data is coherent) and avoids a scoped-AMO encoding explosion. |
+| base AMOs (`amo*.w` and Zacas `amocas.w/d`, `.aq/.rl` forms) | Execute **at the scope of the address**: SLM addresses → the core's SLM unit, `.wg` scope; global addresses → L2 atomic units, `.gpu` scope (HW doc / deep-dive R8). Ordering bits follow RVWMO. This address-determined scope matches how the hardware is built (atomics live where the data is coherent) and avoids a scoped-AMO encoding explosion. |
 
 ## 6. Address spaces and the device VA map
 
-One flat 64-bit VA per launch context, translated by the MEM MMU.
-The *kind* of an access is determined by its address:
+One flat 32-bit VA per launch context, translated by the MEM MMU.
+Every shader-visible address — buffer bases, stack pointers,
+buffer-device-address values — is a GPU address in this one space;
+host addresses never appear in shader-visible registers. The
+*kind* of an access is determined by its address:
 
 | Range | Space | Properties |
 |---|---|---|
 | All other VAs | **Global** (device DRAM via L2) | Cached in L1/L2; the default for loads, stores, AMOs, descriptor fetches, stacks. |
-| `0xFFFE_0000_0000 + [0, slmsize)` | **SLM aperture** | Core-local shared memory: accesses never leave the executing Xe-core, are not L1-cached (the SLM *is* the storage), and AMOs to them execute in-core. The aperture base is a fixed architectural constant; each core maps its own SLM there (AMD FLAT-aperture precedent). Only the low `lgpu.slmsize` bytes are valid; beyond → fault. |
+| `0xFFFE_0000 + [0, slmsize)` | **SLM aperture** | Core-local shared memory: accesses never leave the executing Xe-core, are not L1-cached (the SLM *is* the storage), and AMOs to them execute in-core. The aperture base is a fixed architectural constant; each core maps its own SLM there (AMD FLAT-aperture precedent). Only the low `lgpu.slmsize` bytes are valid; beyond → fault. |
 | Per-lane stack ranges | **Private** | Ordinary global addresses by construction (the driver allocates per-thread stack slots in DRAM); "private" is an allocation convention, not an address space — exactly PTX's `.local` realization. Stack traffic is L1-cached and typically coalesces poorly; that is accepted, as on NVIDIA. |
+
+An access to an address that belongs to no mapped object is a
+**clean fault**: the access traps with the faulting GPU address
+and the access kind (load / store / AMO) recorded, and the launch
+fails diagnosably. It is never zero-filled and never satisfied
+from unrelated memory. (In the functional simulator the mapping
+is the launch's region table: the driver registers every object
+a launch can touch, and the interpreter's memory path translates
+through it — the same discipline the block model's bus applies
+to GPU-space addresses.)
 
 Texture/image accesses do not use this map from the shader's point
 of view (they name descriptors, §5.3) and are outside the memory
@@ -468,7 +496,7 @@ the reservation, bit-level polish is Stage 2 work):
 | custom-0 | f7=0x01 | `syncwarp`, `bar.wg` (f3 distinguishes) |
 | custom-0 | f7=0x02 | `activemask` (f3=0), `ballot` (f3=1), `vote.all/any/uni` (f3=2/3/4); rs1 = predicate, rd = result, rs2 = 0; participants = current exec mask (pinned M5, E-M5-3) |
 | custom-0 | f7=0x03 | `kill`, `endpgm` (f3) |
-| custom-0 | f7=0x05–0x07 | `shfl.idx` (f7=0x05), `shfl.up`/`shfl.down` (f7=0x06, f3 bit 0 = down), `shfl.bfly` (f7=0x07); f3 bit 1 = f-register class; rs1 = value, rs2 = source selector (absolute lane / delta / xor mask), rd = destination; participants = current exec mask, segment width = warp (pinned M5, E-M5-3) |
+| custom-0 | f7=0x05–0x07 | `shfl.idx` (f7=0x05), `shfl.up`/`shfl.down` (f7=0x06, f3 bit 0 = down), `shfl.bfly` (f7=0x07); f3 bit 1 = f class (the moved value is an f32 bit pattern; under Zfinx both classes move x-register values), rs2 = source selector (absolute lane / delta / xor mask), rd = destination; participants = current exec mask, segment width = warp (pinned M5, E-M5-3) |
 | custom-0 | f7=0x08 | `redux.*` (f3 = op/type) |
 | custom-0 | f7=0x10–0x12 | `fence.acq/rel/acqrel` (f3 = scope) |
 | custom-0 | f7=0x20–0x26 | `sfu.rcp/rsqrt/sqrt.approx/sin/cos/exp2/log2` (f-reg R-type) (funct3=0, rs2=0; pinned S5, E-S5-2) |
@@ -513,8 +541,10 @@ tools/sfu_ref.py (pinned S5, E-S5-2).
 
 ## 9. Launch ABI and calling convention
 
-**Intra-thread code** follows the standard RISC-V psABI (LP64D
-conventions minus D): argument registers `a0–a7`, `sp` = x2 per-lane
+**Intra-thread code** follows the standard RISC-V psABI (ILP32
+conventions with the Zfinx family: integer and FP arguments alike
+ride in `a0–a7` as values / bit patterns, FP64 and 64-bit integer
+arguments in even–odd register pairs), `sp` = x2 per-lane
 stack pointer, `ra` = x1. A call executes under the caller's current
 mask; the return address value is identical in all participating
 lanes. Callee-saved registers are per-lane state and are saved to
@@ -533,32 +563,36 @@ undefined):
 
 The **param block** is a driver-built, read-only memory object
 (uniforms, descriptor handles, push constants); its layout is a
-software contract (SW doc), not ISA. For FS, the block's layout is pinned (S3/S5, reconciled
+software contract (SW doc), not ISA. The block is an array of
+32-bit words (re-packed from 64-bit qwords at Landing 1,
+2026-12-12: every value in it is a 32-bit GPU address or a 32-bit
+id, so the word indices are numerically the old qword indices and
+the block halves in bytes). For FS, the block's layout is pinned (S3/S5, reconciled
 2026-11-29, D-ISA-14) as one map:
 
-| Qwords | Contents |
+| Words | Contents |
 |---|---|
 | 0..3 | Resident descriptor tables: image table base VA, image table size (bytes), sampler table base VA, sampler table size (bytes) |
-| 4..35 | Tex-slot handles, one qword per slot. A slot is one deduplicated descriptor reference (constant-buffer index, byte offset, image-vs-sampler kind) traced by the compiler; its qword carries the slot's handle (an opaque 64-bit table offset, D-ISA-13). A tex instruction names an image slot and a sampler slot and reads both handles from their qwords. At most 32 slots per program (the compiler declines beyond that), so this area ends at qword 35 by construction |
+| 4..35 | Tex-slot handles, one word per slot. A slot is one deduplicated descriptor reference (constant-buffer index, byte offset, image-vs-sampler kind) traced by the compiler; its word carries the slot's handle (an opaque 32-bit table offset, D-ISA-13). A tex instruction names an image slot and a sampler slot and reads both handles from their words. At most 32 slots per program (the compiler declines beyond that), so this area ends at word 35 by construction |
 | 36..51 | Constant-buffer base VAs, one per constant buffer (16; push constants ride UBO 0), read by FS `load_ubo` |
 | 52..67 | SSBO base VAs, one per SSBO binding (16), read by FS `load_ssbo` / `store_ssbo` (pinned M5, E-M5-2; previously reserved) |
-| 68.. | Position slot's z/w plane coefficients at PARAM_FS_POS_QW = 68 (six f32) |
+| 68.. | Position slot's z/w plane coefficients at PARAM_FS_POS_W = 68 (six f32, byte offset 272) |
 
 The allocation rule that keeps the areas disjoint is the slot
-cap: handles can never reach qword 36 because a program holds at
+cap: handles can never reach word 36 because a program holds at
 most 32 of them, and the constant-buffer area is exactly the 16
-qwords that follow. The position coefficients sit at qword 68,
+words that follow. The position coefficients sit at word 68,
 past both, so gl_FragCoord.z/.w evaluate from the same
 coefficient convention as interp while .x/.y come from the pix
 CSRs plus 0.5 (pinned S5, E-S5-1). (The CS param block is a
-separate layout on the same pointer: SSBO bases at qwords
+separate layout on the same pointer: SSBO bases at words
 0..31, constant-buffer bases at 32..47, and — by the
 2026-12-07 amendment to this section — the FS-identical
 handle area appended after the buffer area: descriptor
-table bases/sizes at qwords 48..51 and tex-slot handles at
-52..83, so the CS block is 84 qwords. The compiler reads
-handles through the stage-dependent base (qword 4 in FS,
-qword 52 in CS); the CS launch marshaller publishes the
+table bases/sizes at words 48..51 and tex-slot handles at
+52..83, so the CS block is 84 words. The compiler reads
+handles through the stage-dependent base (word 4 in FS,
+word 52 in CS); the CS launch marshaller publishes the
 tables and handles with the same builder the FS marshaller
 uses.) IDs beyond the entry registers
 are read from CSRs (§4) at any point — the `%tid`-style model, not
@@ -610,12 +644,14 @@ base in `t1` from the VA map, §6):
 **Fragment epilogue** (sample → shade → write):
 
 ```
-        tex.sample  f0, a1, a2    # a1/a2 = image/sampler handles
+        tex.sample  x10, a1, a2   # a1/a2 = image/sampler handles
                                       # addrs from the param block; coords
-                                      # at f0..; colour returns in place, f0..f3
-        # ... shading arithmetic on f0..f3 ...
-        rtwrite     0, f0             # MRT0 ← f0..f3 for this stamp,
-                                      # live lanes only
+                                      # at x10..; colour returns in place,
+                                      # x10..x13
+        # ... shading arithmetic on x10..x13 ...
+        rtwrite     t6, x10           # t6 = target index; MRT[t6] ←
+                                      # x10..x13 for this stamp, live
+                                      # lanes only
         endpgm
 ```
 
@@ -713,6 +749,23 @@ base in `t1` from the VA map, §6):
   reserved 52..67, position coefficients at 68. The adoption
   changes no implementation behavior; it conforms the contract
   to what the Mesa sim and Spike extlib already execute.
+
+- **D-ISA-15** Base pivot + address space **RULED 2026-12-08
+  (user)**, landed as Landing 1 (2026-12-12); design record
+  docs/LGPU_SPR_RV32_Design.md: the base becomes **RV32GC +
+  Zfinx/Zdinx/Zhinx/Zhinxmin + Zacas** (§2) — one 32-bit register
+  file, FP as bit patterns in x-registers (FP64 in even–odd
+  pairs), no f register file, superseding D-ISA-1's RV64 base and
+  restating D-ISA-11's FP16/FP64 support in the *inx forms
+  (FLEN is gone; there is no FLEN). Shader addresses are 32-bit
+  GPU addresses in one space (§6); an unmapped access is a clean
+  fault with the address and access kind recorded. Handles
+  (D-ISA-13) become opaque **32-bit** table offsets. The param
+  block (§9) is re-packed to 32-bit words at the same indices.
+  Memory atomics are standard `AMO*.W` + Zacas `AMOCAS.W/D`;
+  64-bit and floating-point RMWs without a standard encoding are
+  compiler CAS retry loops, not custom encodings. Image atomics
+  stay in the iatom group (§5.3).
 
 **Open items:**
 - *(none — the v0.1 open-item queue closed 2026-11-28 with

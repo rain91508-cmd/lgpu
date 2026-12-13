@@ -649,6 +649,49 @@ static inline uint64_t lgpu_bus_atomic(int space, uint64_t off,
   return old;
 }
 
+/* The compare-exchange transaction (Landing 1, Zacas): the CAS
+ * half of the A-extension atomic set — funct5 00101 — which the
+ * plain-op primitive above does not carry because it takes a
+ * second operand (the comparand). Same contract as
+ * lgpu_bus_atomic (G2 checks, G3 snoop): if the word at off
+ * equals comparand it is replaced by operand; the old value is
+ * returned either way. One indivisible host compare-exchange on
+ * the shared backing, so it is atomic across the block
+ * processes sharing it. */
+static inline uint64_t lgpu_bus_atomic_cas(int space, uint64_t off,
+                                           unsigned width,
+                                           uint64_t comparand,
+                                           uint64_t operand) {
+  if (space != LGPU_BUS_GPU)
+    lgpu_bus_fault("atomic outside GPU space", space, off, width);
+  if (width != 4 && width != 8)
+    lgpu_bus_fault("bad atomic width", space, off, width);
+  if (off & (uint64_t)(width - 1))
+    lgpu_bus_fault("unaligned atomic", space, off, width);
+  if (!lgpu_bus_range_ok(space, off, width))
+    lgpu_bus_fault("bad atomic", space, off, width);
+  uint64_t old;
+  if (width == 4) {
+    uint32_t *q = (uint32_t *)(void *)(lgpu_bus_base[space] + off);
+    uint32_t o = (uint32_t)comparand;
+    __atomic_compare_exchange_n(q, &o, (uint32_t)operand, false,
+                                __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    old = o;
+  } else {
+    uint64_t *q = (uint64_t *)(void *)(lgpu_bus_base[space] + off);
+    uint64_t o = comparand;
+    __atomic_compare_exchange_n(q, &o, operand, false,
+                                __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    old = o;
+  }
+  LGPU_LOG(BUS, "lgpu_bus: %s atomic-cas gpu off=0x%llx width=%u "
+           "old=0x%llx\n",
+           program_invocation_short_name, (unsigned long long)off,
+           width, (unsigned long long)old);
+  lgpu_watch_snoop(space, off, width);
+  return old;
+}
+
 /* The ordering transaction: full-barrier semantics, traced under
  * the BUS flag. Blocks call this, never __sync_synchronize. */
 static inline void lgpu_bus_fence(void) {

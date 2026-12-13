@@ -39,6 +39,14 @@ FREG = {"ft0": 0, "ft1": 1, "ft2": 2, "ft3": 3, "ft4": 4, "ft5": 5,
         "ft9": 29, "ft10": 30, "ft11": 31}
 FREG.update({"f%d" % i: i for i in range(32)})
 
+# Landing 1 (Zfinx): FP operand positions name x registers — there
+# is one register file. FREG spellings still resolve (same numbers)
+# so older sources assemble, but new sources should name x regs.
+def FOPERAND(name):
+    if name in XREG:
+        return XREG[name]
+    return FREG[name]
+
 CSR_BY_NAME = {name: addr for addr, name in lgpu_isa.CSRS.items()}
 
 # ---------------------------------------------------------------------------
@@ -174,13 +182,13 @@ def encode(mn, ops, pc, labels):
         return enc_i(0x03, LOADS[mn], XREG[ops[0]], rs1, imm)
     if mn in FLOADS:
         imm, rs1 = parse_mem(ops[1])
-        return enc_i(0x07, FLOADS[mn], FREG[ops[0]], rs1, imm)
+        return enc_i(0x07, FLOADS[mn], FOPERAND(ops[0]), rs1, imm)
     if mn in STORES:
         imm, rs1 = parse_mem(ops[1])
         return enc_s(0x23, STORES[mn], rs1, XREG[ops[0]], imm)
     if mn in FSTORES:
         imm, rs1 = parse_mem(ops[1])
-        return enc_s(0x27, FSTORES[mn], rs1, FREG[ops[0]], imm)
+        return enc_s(0x27, FSTORES[mn], rs1, FOPERAND(ops[0]), imm)
     if mn in BRANCHES:
         return enc_b(BRANCHES[mn], XREG[ops[0]], XREG[ops[1]], target(ops[2]))
     if mn == "jal":
@@ -204,10 +212,9 @@ def encode(mn, ops, pc, labels):
         return enc_csr(2, XREG[ops[0]], 0, parse_csr(ops[1]))
     if mn == "csrw":  # pseudo: csrrw x0, csr, rs
         return enc_csr(1, 0, XREG[ops[1]], parse_csr(ops[0]))
-    if mn == "fmv.w.x":
-        return enc_r(0x53, 0x78, 0, FREG[ops[0]], XREG[ops[1]], 0)
-    if mn == "fmv.x.w":
-        return enc_r(0x53, 0x70, 0, XREG[ops[0]], FREG[ops[1]], 0)
+    # fmv cross-file moves do not exist under Zfinx (Landing 1):
+    # a bitcast between the "files" is a plain mv, so the fmv.w.x /
+    # fmv.x.w mnemonics are gone rather than silently re-encoded.
     if mn == "fence":
         return 0x0FF0000F
     if mn == "fence.i":
@@ -238,16 +245,16 @@ def encode(mn, ops, pc, labels):
     if mn == "endpgm":
         return lgpu_isa.enc_endpgm()
     if mn == "interp":
-        # interp fdst, attr, mode  (attr/mode are immediates, lgpu_isa)
+        # interp xdst, attr, mode  (attr/mode are immediates, lgpu_isa)
         return lgpu_isa.enc_interp(parse_int(ops[1]), parse_int(ops[2]),
-                                   FREG[ops[0]])
+                                   FOPERAND(ops[0]))
     if mn == "rtwrite":
-        return lgpu_isa.enc_rtwrite(XREG[ops[0]], FREG[ops[1]])
+        return lgpu_isa.enc_rtwrite(XREG[ops[0]], FOPERAND(ops[1]))
     if mn == "zwrite":
-        return lgpu_isa.enc_zwrite(FREG[ops[0]])
+        return lgpu_isa.enc_zwrite(FOPERAND(ops[0]))
     # tex group (custom-1; encodings from lgpu_isa.enc_tex). The first
-    # operand names the f-register group base (sample-class ops) whose
-    # f[base..base+3] hold the coordinates and receive the result;
+    # operand names the x-register group base (sample-class ops) whose
+    # x[base..base+3] hold the coordinates and receive the result;
     # rs1/rs2 are the x-registers holding the image/sampler handles.
     if mn in ("tex.sample", "tex.sample.lod", "tex.sample.bias",
               "tex.fetch", "tex.load", "tex.store"):
@@ -258,10 +265,10 @@ def encode(mn, ops, pc, labels):
               "tex.load": lgpu_isa.TEX_F3_LOAD,
               "tex.store": lgpu_isa.TEX_F3_STORE}[mn]
         rs2 = XREG[ops[2]] if len(ops) > 2 else 0
-        return lgpu_isa.enc_tex(f3, FREG[ops[0]], XREG[ops[1]], rs2)
+        return lgpu_isa.enc_tex(f3, FOPERAND(ops[0]), XREG[ops[1]], rs2)
     if mn == "tex.gather":
-        # tex.gather fB, xI, xS, comp   (comp = aux, 0..3)
-        return lgpu_isa.enc_tex(lgpu_isa.TEX_F3_GATHER, FREG[ops[0]],
+        # tex.gather xB, xI, xS, comp   (comp = aux, 0..3)
+        return lgpu_isa.enc_tex(lgpu_isa.TEX_F3_GATHER, FOPERAND(ops[0]),
                                 XREG[ops[1]], XREG[ops[2]],
                                 aux=parse_int(ops[3]))
     if mn == "tex.size":

@@ -126,8 +126,8 @@ def main():
         shutil.copy(os.path.join(XL, f), os.path.join(workdir, f))
     shutil.copytree(os.path.join(XL, "stub_include"),
                     os.path.join(workdir, "stub_include"))
-    isa = "rv64imafd_zicsr_zba_zbb_zbs_zca_zfh"
-    cmd = [CLANG, "--target=riscv64", "-march=" + isa, "-mabi=lp64d",
+    isa = "rv32imac_zicsr_zba_zbb_zbs_zacas_zfinx_zdinx_zhinx_zhinxmin"
+    cmd = [CLANG, "--target=riscv32", "-march=" + isa, "-mabi=ilp32",
            "-mcmodel=medany", "-nostdlib", "-static", "-T", "link.ld",
            "-I.", "-O2", "-Wall", "-I", "stub_include",
            "-I", os.path.join(LGPU, "tests/workloads"),

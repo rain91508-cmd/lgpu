@@ -82,8 +82,8 @@
 
 // ------------------------------------------------------------ draw state ext
 // The fractal FS reads its push constants as UBO 0: the translator
-// lowers the access to a load from param qword
-// LGPU_PARAM_FS_CONST_BASE_QW (36), whose value must be a pointer
+// lowers the access to a load from param word
+// LGPU_PARAM_FS_CONST_BASE_W (36), whose value must be a pointer
 // the SH block publishes per draw (the sim's FS shim published the
 // llvmpipe constants pointer there). In block form the constants
 // live in GPU space, placed by MEM3; the per-draw pointer source

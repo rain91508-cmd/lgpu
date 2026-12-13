@@ -5,14 +5,15 @@
 # record layout (set by the llvmpipe VS shim in lp_lgpu_vs.c) is 32
 # bytes: vec4 position at offset 0, vec4 color at offset 16, identical
 # in the attribute record and the output slot, so the shader is a plain
-# 32-byte copy loop (4 x ld/sd) and a3 equals the record size.
+# 32-byte copy loop (8 x lw/sw on the 32-bit base) and a3 equals the
+# record size.
     addi  t0, zero, 0        # byte offset within the record
     addi  t1, zero, 32       # record size in bytes
 loop:
     add   t2, a1, t0
-    ld    t3, 0(t2)
+    lw    t3, 0(t2)
     add   t4, a2, t0
-    sd    t3, 0(t4)
-    addi  t0, t0, 8
+    sw    t3, 0(t4)
+    addi  t0, t0, 4
     blt   t0, t1, loop
     endpgm

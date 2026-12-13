@@ -121,8 +121,8 @@ def add(rd, rs1, rs2):
     return r_type(0x33, 0, 0, rd, rs1, rs2)
 
 
-def ld(rd, rs1, imm):
-    return i_type(0x03, 3, rd, rs1, imm)
+def lw(rd, rs1, imm):
+    return i_type(0x03, 2, rd, rs1, imm)
 
 
 def lui(rd, imm20):
@@ -138,14 +138,6 @@ def li(rd, val):
     hi = (val + 0x800) >> 12
     lo = val - (hi << 12)
     return [lui(rd, hi), addi(rd, rd, lo)]
-
-
-def fmv_wx(frd, rs1):
-    return r_type(0x53, 0, 0x78, frd, rs1, 0)
-
-
-def flw(frd, rs1, imm):
-    return i_type(0x07, 2, frd, rs1, imm)
 
 
 def fadd_s(frd, frs1, frs2):
@@ -184,8 +176,9 @@ class Asm:
         return self.emit(li(rd, val))
 
     def fconst(self, frd, val, scratch=31):
-        self.li(scratch, fbits(val))
-        return self.emit(fmv_wx(frd, scratch))
+        # Zfinx: a float constant in an x register is its bit
+        # pattern loaded as an integer (no fmv exists).
+        return self.li(frd, fbits(val))
 
     def done(self):
         return self.w
@@ -196,13 +189,13 @@ def prog_two_samples():
     """A: two samples issued back-to-back, independent ALU, then
     consume both and rtwrite the sum."""
     a = Asm()
-    a.emit(ld(20, 10, 32), ld(21, 10, 40))       # img / samp handles
+    a.emit(lw(29, 10, 16), lw(30, 10, 20))       # img / samp handles
     a.fconst(8, 10.5 / 64.0).fconst(9, 20.5 / 64.0)
     a.fconst(10, 0.0).fconst(11, 0.0)
-    a.emit(isa.enc_tex(F3_SAMPLE, 8, 20, 21))
+    a.emit(isa.enc_tex(F3_SAMPLE, 8, 29, 30))
     a.fconst(16, 30.5 / 64.0).fconst(17, 40.5 / 64.0)
     a.fconst(18, 0.0).fconst(19, 0.0)
-    a.emit(isa.enc_tex(F3_SAMPLE, 16, 20, 21))
+    a.emit(isa.enc_tex(F3_SAMPLE, 16, 29, 30))
     for _ in range(40):                          # independent work
         a.emit(addi(23, 23, 1))
     a.emit(fadd_s(24, 8, 16), fadd_s(25, 9, 17),
@@ -225,13 +218,13 @@ def prog_sibling():
 
 
 def _store_prelude(a, tx, ty, rgba):
-    a.emit(ld(20, 10, 32))
-    a.li(31, tx).emit(fmv_wx(8, 31))
-    a.li(31, ty).emit(fmv_wx(9, 31))
+    a.emit(lw(29, 10, 16))
+    a.li(8, tx)
+    a.li(9, ty)
     a.fconst(10, 0.0).fconst(11, 0.0)
     for i, v in enumerate(rgba):
         a.fconst(12 + i, v)
-    a.emit(isa.enc_tex(F3_STORE, 8, 20, 0))
+    a.emit(isa.enc_tex(F3_STORE, 8, 29, 0))
 
 
 def prog_store_endpgm():
@@ -247,33 +240,38 @@ def prog_store_bar_load():
     a = Asm()
     _store_prelude(a, 9, 3, (0.2, 0.4, 0.6, 0.8))
     a.emit(isa.enc_barwg())
-    a.li(31, 9).emit(fmv_wx(16, 31))
-    a.li(31, 3).emit(fmv_wx(17, 31))
+    a.li(16, 9)
+    a.li(17, 3)
     a.fconst(18, 0.0).fconst(19, 0.0)
-    a.emit(isa.enc_tex(F3_LOAD, 16, 20, 0))
+    a.emit(isa.enc_tex(F3_LOAD, 16, 29, 0))
     a.emit(addi(28, 0, 0), isa.enc_rtwrite(28, 16), isa.enc_endpgm())
     return a.done()
 
 
 def prog_size9():
     a = Asm()
-    a.emit(ld(20, 10, 32), ld(21, 10, 40))
-    for rd in range(5, 14):
-        a.emit(isa.enc_tex(F3_SIZE, rd, 20, 21, aux=0))
+    a.emit(lw(29, 10, 16), lw(30, 10, 20))
+    # SIZE results are x-register PAIRS at rd/rd+1 (Landing 1):
+    # issue at strided bases so no issue's write set overlaps a
+    # pending pair -- the queue-full park in P4 depends on all
+    # nine issues going out back-to-back.
+    for rd in range(5, 23, 2):
+        a.emit(isa.enc_tex(F3_SIZE, rd, 29, 30, aux=0))
     a.emit(add(28, 5, 6))
-    for rd in range(7, 14):
+    for rd in range(7, 23):
         a.emit(add(28, 28, rd))
-    a.emit(fmv_wx(24, 28), fmv_wx(25, 0), fmv_wx(26, 0), fmv_wx(27, 0))
+    a.emit(addi(24, 28, 0), addi(25, 0, 0), addi(26, 0, 0),
+           addi(27, 0, 0))
     a.emit(addi(29, 0, 0), isa.enc_rtwrite(29, 24), isa.enc_endpgm())
     return a.done()
 
 
 def prog_killed_load():
     a = Asm()
-    a.emit(ld(20, 10, 32), ld(21, 10, 40))
+    a.emit(lw(29, 10, 16), lw(30, 10, 20))
     a.fconst(8, 12.5 / 64.0).fconst(9, 12.5 / 64.0)
     a.fconst(10, 0.0).fconst(11, 0.0)
-    a.emit(isa.enc_tex(F3_SAMPLE, 8, 20, 21))
+    a.emit(isa.enc_tex(F3_SAMPLE, 8, 29, 30))
     a.emit(isa.enc_kill())
     for _ in range(8):
         a.emit(addi(23, 23, 1))
@@ -659,9 +657,10 @@ def main():
         sh_before = [stat(BLK_SH, i) for i in range(16)]
         post_warp(4)
         got_e = wait_frag(TILES[4])
-        exp_e = (9 * exp_size) & 0xFFFFFFFF
+        exp_e = (9 * ((exp_size & 0xFFFFFFFF) +
+                       (exp_size >> 32))) & 0xFFFFFFFF
         check("P4: nine tex.size results consumed correctly "
-              "(sum low word == 9 * packed dims)",
+              "(sum of pair words == 9 * (low + high))",
               got_e and frags[TILES[4]][0][0][0] == exp_e)
         d12 = stat(BLK_SH, 12) - sh_before[12]
         print("SH evidence P4: queue-full parks delta=%d, outstanding "

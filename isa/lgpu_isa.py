@@ -7,10 +7,15 @@ group membership, and descriptor constants live here and nowhere else.
 If this file and the spec disagree, that is a bug in one of them — fix
 both together.
 
-Base ISA: rv64imafd_zicsr_zba_zbb_zbs_zca_zfh_xlgpu
-(RV64IMAFD + Zfh + Zicsr + Zba/Zbb/Zbs + Zca + the Xlgpu custom
-extension; D-ISA-11: FP16/FP64 via the standard extensions, no packed
-forms. Explicitly not RVV — SIMT lanes are the vector model.)
+Base ISA: rv32imac_zicsr_zba_zbb_zbs_zacas_zfinx_zdinx_zhinx_zhinxmin_xlgpu
+(RV32GC + Zicsr + Zba/Zbb/Zbs + Zacas + the Zfinx family + the Xlgpu
+custom extension; Landing 1 pivot, ruled 2026-12-08: FP lives in the
+integer registers — Zfinx/Zdinx/Zhinx/Zhinxmin replace F/D/Zfh, so
+there is no separate FP register file; D-ISA-11's FP16/FP64 support
+carries over through the *inx forms, no packed forms. The march
+string is spelled out rather than "rv32gc_..." because the G
+shorthand drags in the separate-file F/D extensions the Zfinx family
+replaces. Explicitly not RVV — SIMT lanes are the vector model.)
 
 Skeleton only: definitions, no execution logic.
 """
@@ -19,7 +24,7 @@ Skeleton only: definitions, no execution logic.
 # Architectural constants
 # ---------------------------------------------------------------------------
 
-MARCH = "rv64imafd_zicsr_zba_zbb_zbs_zca_zfh_xlgpu"
+MARCH = "rv32imac_zicsr_zba_zbb_zbs_zacas_zfinx_zdinx_zhinx_zhinxmin_xlgpu"
 
 # D-ISA-10: the architectural warp is 32 threads. The physical SIMD width
 # is an implementation choice (model/common/params.py: PHYS_SIMD_WIDTH);
@@ -38,8 +43,9 @@ IMAGE_DESC_BYTES = 32
 SAMPLER_DESC_BYTES = 16
 
 # SLM aperture (spec section 6): core-local shared memory is mapped at
-# SLM_APERTURE_BASE + [0, lgpu.slmsize). Accesses never leave the core.
-SLM_APERTURE_BASE = 0xFFFE_0000_0000
+# SLM_APERTURE_BASE + [0, lgpu.slmsize) in the 32-bit GPU address
+# space. Accesses never leave the core.
+SLM_APERTURE_BASE = 0xFFFE_0000
 
 # ---------------------------------------------------------------------------
 # CSR map (spec section 4)
@@ -131,10 +137,13 @@ DIVERGENCE_MASK = [
                    # effects but keep feeding quad data flow
 ]
 
-# 5.2 Lane data exchange (collectives). shfl forms exist on x-registers
-# (64-bit) and f-registers (32-bit, "shfl.f.*"). redux.op: op in
-# {add, min, max} x {f32, s32, u32} and {and, or, xor} x {s32}; FP add
-# reduction order is implementation-defined (documented, as in PTX).
+# 5.2 Lane data exchange (collectives). shfl forms move 32-bit
+# x-register values; the "shfl.f.*" forms name the same move of a
+# value the shader treats as f32 bits (one register file under
+# Zfinx, so the class bit selects no different storage). redux.op:
+# op in {add, min, max} x {f32, s32, u32} and {and, or, xor} x {s32};
+# FP add reduction order is implementation-defined (documented, as
+# in PTX).
 LANE_EXCHANGE = [
     "shfl.idx", "shfl.f.idx",
     "shfl.up", "shfl.f.up",
@@ -147,9 +156,10 @@ LANE_EXCHANGE = [
 ]
 
 # 5.3 Texture and image access (send class). Operands carry descriptor
-# handles (D-ISA-13); coordinates/results occupy consecutive f-registers
-# from the named base register. Sends issue to the sampler unit and
-# complete asynchronously under the hardware scoreboard interlock.
+# handles (D-ISA-13); coordinates/results occupy consecutive
+# x-registers from the named base register. Sends issue to the
+# sampler unit and complete asynchronously under the hardware
+# scoreboard interlock.
 TEX_SENDS = [
     "tex.sample",      # filtered sample, implicit LOD from quad derivatives
     "tex.sample.lod",  # filtered sample, explicit per-lane LOD
@@ -257,8 +267,8 @@ ENDPGM_FUNCT3 = 1
 # rtwrite / zwrite (custom-1, send class): funct7 = 0x02, funct3 selects:
 # 0 = rtwrite, 1 = zwrite. For rtwrite, rs1 names the x-register holding
 # the render-target index and the rd-position field [11:7] names the
-# first of four consecutive f-registers (r, g, b, a). For zwrite the
-# rd-position field names the single f-register holding depth; rs1 = 0.
+# first of four consecutive x-registers (r, g, b, a). For zwrite the
+# rd-position field names the single x-register holding depth; rs1 = 0.
 GFXIO_FUNCT7 = 0x02
 RTWRITE_FUNCT3 = 0
 ZWRITE_FUNCT3 = 1
@@ -329,7 +339,7 @@ def enc_zwrite(fbase):
 # custom-1 funct7=0x01 for interp, "mode in imm"). Pinned at Mesa-sim
 # milestone S2 (2026-11-28). XS-style layout, all non-opcode fields are
 # immediates except the destination:
-#   [11:7]   rd   = destination f-register
+#   [11:7]   rd   = destination x-register (f32 bit pattern)
 #   [19:15]  attr[4:0]
 #   [14:12]  attr[7:5]  (the funct3 field is immediate payload here;
 #                        interp is the only funct7=0x01 op, so no
@@ -473,9 +483,11 @@ def enc_vote(funct3, rd, rs1):
 # funct7 selects the mode (the section 8 reservation f7=0x05-0x07):
 # 0x05 = shfl.idx, 0x06 = shfl.up (funct3 bit 0 = 0) / shfl.down
 # (bit 0 = 1), 0x07 = shfl.bfly. funct3 bit 1 (value 2) selects the
-# f-register class (shfl.f.*: 32-bit values in f-registers); bit 1 = 0
-# is the x-register class (64-bit values). R-type layout:
-#   [19:15] rs1 = value register (x or f per class)
+# f class (shfl.f.*: the moved value is an f32 bit pattern); bit 1 = 0
+# is the plain x class. Under Zfinx both classes move 32-bit
+# x-register values — the bit is retained in the encoding and the
+# two forms are the same move. R-type layout:
+#   [19:15] rs1 = value register (x)
 #   [24:20] rs2 = x-register holding the source selector: for idx,
 #           the ABSOLUTE source lane id; for up/down, the delta; for
 #           bfly, the xor mask.
@@ -525,7 +537,7 @@ def enc_shfl_bfly(rd, rs1, rs2, fclass=False):
 #                  tex.store)
 #   [19:15]  rs1 = x-register holding the 64-bit image handle
 #   [14:12]  funct3 = op (TEX_F3_* below)
-#   [11:7]   rd  = for sample-class ops, the f-register GROUP BASE:
+#   [11:7]   rd  = for sample-class ops, the x-register GROUP BASE:
 #                  coordinates are read from f[base..base+3] and the
 #                  result is written back to f[base..base+3]
 #                  (in-place group). tex.sample.lod / tex.sample.bias
@@ -579,7 +591,7 @@ TEX_MNEMONICS = {
 def enc_tex(funct3, group_base_or_rd, rs1, rs2, aux=0):
     """Encode one tex-group instruction (see the layout comment above).
 
-    funct3 is a TEX_F3_* op; group_base_or_rd is the f-register group
+    funct3 is a TEX_F3_* op; group_base_or_rd is the x-register group
     base (sample-class ops) or the x-register destination
     (tex.size/tex.levels); rs1/rs2 are x-register numbers.
     """
@@ -648,7 +660,7 @@ def decode(word):
 #   [24:20]  rs2 = unused / 0 (image atomics take no sampler)
 #   [19:15]  rs1 = x-register holding the 64-bit image handle
 #   [14:12]  funct3 = op family (IATOM_F3_* below)
-#   [11:7]   rd  = the f-register GROUP BASE, exactly as for the
+#   [11:7]   rd  = the x-register GROUP BASE, exactly as for the
 #                  tex group: texel coordinates are read from
 #                  f[base..base+3] as integer bit patterns on the
 #                  descriptor axes (as for tex.store), the value
@@ -727,7 +739,7 @@ IATOM_MNEMONICS = {
 
 def enc_iatom(funct3, aux, group_base, rs1, rs2=0):
     """Encode one iatom-group instruction (see the layout comment
-    above). group_base is the f-register group base; rs1 is the
+    above). group_base is the x-register group base; rs1 is the
     x-register holding the image handle; rs2 is unused and must
     be 0."""
     if (funct3, aux) not in IATOM_MNEMONICS:
@@ -791,7 +803,7 @@ def decode_iatom(word):
 #                  forms that have sparse variants; there is no
 #                  sparse store or size query, so funct3 6/7 are
 #                  reserved
-#   [11:7]   rd  = the f-register GROUP BASE, as for tex:
+#   [11:7]   rd  = the x-register GROUP BASE, as for tex:
 #                  coordinates are read from f[base..base+3] and
 #                  the texel result is written back to
 #                  f[base..base+3] (in-place group);
@@ -841,7 +853,7 @@ STEX_MNEMONICS = {
 
 def enc_stex(funct3, group_base, rs1, rs2, aux=0):
     """Encode one stex-group instruction (see the layout comment
-    above). group_base is the f-register group base; rs1/rs2 are
+    above). group_base is the x-register group base; rs1/rs2 are
     x-register numbers (rs2 unused / 0 for stex.fetch and
     stex.load)."""
     if funct3 not in STEX_MNEMONICS:
@@ -1105,7 +1117,7 @@ def decode_sprpp(word):
 # (spec section 5.3; section 8 reserved custom-1 funct7 = 0x7F for
 # it). Pinned at block-validation milestone M5 (2026-11-29); see
 # erratum E-M5-1 in docs/Shader_ISA_Bringup_Plan.md. The form
-# mirrors the tex group: an in-place f-register group, a handle in
+# mirrors the tex group: an in-place x-register group, a handle in
 # an x-register operand, asynchronous completion under the
 # hardware scoreboard interlock (spec section 1.6 / 5.3).
 #
@@ -1119,7 +1131,7 @@ def decode_sprpp(word):
 #                  acceleration structure's device address, under
 #                  the D-ISA-13 handle discipline)
 #   [14:12]  funct3 = 0 (trace.query; other funct3 reserved)
-#   [11:7]   rd  = the f-register GROUP BASE B (B <= 24). At issue
+#   [11:7]   rd  = the x-register GROUP BASE B (B <= 24). At issue
 #                  the group carries the ray, per lane:
 #                    f[B+0..2] = origin (x, y, z)
 #                    f[B+3..5] = direction (x, y, z)
@@ -1226,9 +1238,9 @@ def decode_trace(word):
 #
 #   [31:25]  funct7 = SFU_FUNCT7[mnemonic] (0x20-0x26)
 #   [24:20]  rs2 = 0
-#   [19:15]  rs1 = source f-register
+#   [19:15]  rs1 = source x-register
 #   [14:12]  funct3 = 0
-#   [11:7]   rd  = destination f-register
+#   [11:7]   rd  = destination x-register
 #   [6:0]    opcode = custom-0 (0x0B)
 #
 # Precision is contractual per D-ISA-12; the one algorithm per op
@@ -1258,8 +1270,8 @@ def enc_sfu(mnemonic_or_funct7, rd, rs1):
     """Encode one SFU instruction (see the layout comment above).
 
     mnemonic_or_funct7 is an SFU_FUNCT7 key (e.g. "sfu.rcp") or a
-    funct7 value 0x20-0x26; rd is the destination f-register and rs1
-    the source f-register.
+    funct7 value 0x20-0x26; rd is the destination x-register and rs1
+    the source x-register.
     """
     if isinstance(mnemonic_or_funct7, str):
         if mnemonic_or_funct7 not in SFU_FUNCT7:
@@ -1448,92 +1460,100 @@ DESC_TILING_LINEAR = 0
 
 # ---------------------------------------------------------------------------
 # Param-block handle area (FS; spec section 9: the param block layout
-# is a software contract, pinned here at Mesa-sim S3, 2026-11-28)
+# is a software contract, pinned here at Mesa-sim S3, 2026-11-28;
+# re-packed from 64-bit qwords to 32-bit words at Landing 1,
+# 2026-12-12, per the SPR/RV32 design record section 4: every value
+# in the block -- buffer bases, table bases, handles -- is a 32-bit
+# GPU address or a 32-bit id, so the word indices below are
+# numerically the old qword indices and the block halves in bytes)
 #
-# Qwords 0..3 publish the resident descriptor tables. The handle
-# area proper is ONE qword per tex slot, starting at qword 4: a tex
+# Words 0..3 publish the resident descriptor tables. The handle
+# area proper is ONE word per tex slot, starting at word 4: a tex
 # slot is one deduplicated descriptor reference (constant-buffer
 # index, byte offset, image-vs-sampler kind) traced by the
-# translator, and its qword carries that slot's handle (an opaque
-# 64-bit byte offset into the image or sampler table above,
+# translator, and its word carries that slot's handle (an opaque
+# 32-bit byte offset into the image or sampler table above,
 # according to the slot's kind). A tex instruction names two slots
-# (image and sampler) and reads both handles from their qwords.
+# (image and sampler) and reads both handles from their words.
 # The translator caps a program at PARAM_MAX_TEX_SLOTS slots and
 # declines the variant beyond that, so handles occupy at most
-# qwords 4..35 -- exactly the space ahead of the FS constant-buffer
-# bases at qword 36 (see the FS map at PARAM_FS_CONST_BASE_QW).
+# words 4..35 -- exactly the space ahead of the FS constant-buffer
+# bases at word 36 (see the FS map at PARAM_FS_CONST_BASE_W).
 # ---------------------------------------------------------------------------
 
-PARAM_IMG_TABLE_BASE_QW = 0    # u64: image descriptor table base VA
-PARAM_IMG_TABLE_BYTES_QW = 1   # u64: image descriptor table size, bytes
-PARAM_SAMP_TABLE_BASE_QW = 2   # u64: sampler descriptor table base VA
-PARAM_SAMP_TABLE_BYTES_QW = 3  # u64: sampler descriptor table size, bytes
-PARAM_FIRST_HANDLE_QW = 4
-PARAM_MAX_TEX_SLOTS = 32   # handle qwords 4..35 (4 + 32 = 36)
+PARAM_IMG_TABLE_BASE_W = 0    # u32: image descriptor table base VA
+PARAM_IMG_TABLE_BYTES_W = 1   # u32: image descriptor table size, bytes
+PARAM_SAMP_TABLE_BASE_W = 2   # u32: sampler descriptor table base VA
+PARAM_SAMP_TABLE_BYTES_W = 3  # u32: sampler descriptor table size, bytes
+PARAM_FIRST_HANDLE_W = 4
+PARAM_MAX_TEX_SLOTS = 32   # handle words 4..35 (4 + 32 = 36)
 
 
 # ---------------------------------------------------------------------------
 # Param-block buffer area (CS; spec section 9: the param block layout
-# is a software contract, pinned here at Mesa-sim S4, 2026-11-28)
+# is a software contract, pinned here at Mesa-sim S4, 2026-11-28;
+# re-packed to 32-bit words at Landing 1, see the handle-area block
+# above)
 #
-# Qwords [0, 32) hold shader-storage buffer base VAs by binding index;
-# qwords [32, 48) hold constant-buffer base VAs by binding index. The
+# Words [0, 32) hold shader-storage buffer base VAs by binding index;
+# words [32, 48) hold constant-buffer base VAs by binding index. The
 # counts mirror gallium's LP_MAX_TGSI_SHADER_BUFFERS (32) and
-# LP_MAX_TGSI_CONST_BUFFERS (16): the Mesa sim's CS shim publishes the
-# lp_jit_resources bases verbatim (identity VA = host pointer), and
-# the translator's load_ssbo / load_ubo lowerings read the base for
-# their binding from these qwords and add the access offset.
+# LP_MAX_TGSI_CONST_BUFFERS (16): the Mesa sim's CS shim publishes
+# the lp_jit_resources bases as GPU addresses (region-table bases,
+# Landing 1), and the translator's load_ssbo / load_ubo lowerings
+# read the base for their binding from these words and add the
+# access offset.
 #
 # Amendment (user ruling, 2026-12-07): the CS block appends the
-# FS-identical handle area after the buffer area -- qwords 48..51
-# publish the resident descriptor tables and qwords 52..83 carry the
+# FS-identical handle area after the buffer area -- words 48..51
+# publish the resident descriptor tables and words 52..83 carry the
 # tex-slot handles, exactly the FS area's shape (see the handle-area
 # block above) at a stage-specific base. The translator reads handles
-# through the stage-dependent base (FS: PARAM_FIRST_HANDLE_QW; CS:
-# PARAM_CS_FIRST_HANDLE_QW), the CS shim publishes tables/handles via
+# through the stage-dependent base (FS: PARAM_FIRST_HANDLE_W; CS:
+# PARAM_CS_FIRST_HANDLE_W), the CS shim publishes tables/handles via
 # the same builder the FS shim uses, and the block model's CS param
-# block follows at PARAM_CS_QWORDS. Before the amendment the CS
-# block ended at qword 48 and CS tex/image programs had no handle
+# block follows at PARAM_CS_WORDS. Before the amendment the CS
+# block ended at word 48 and CS tex/image programs had no handle
 # area at all (their handle reads would have aliased SSBO bases).
 # ---------------------------------------------------------------------------
 
-PARAM_CS_SSBO_BASE_QW = 0     # + binding (0..31): u64 SSBO base VA
-PARAM_CS_CONST_BASE_QW = 32   # + binding (0..15): u64 const-buffer base VA
-PARAM_CS_IMG_TABLE_BASE_QW = 48    # u64: image descriptor table base VA
-PARAM_CS_IMG_TABLE_BYTES_QW = 49   # u64: image descriptor table size, bytes
-PARAM_CS_SAMP_TABLE_BASE_QW = 50   # u64: sampler descriptor table base VA
-PARAM_CS_SAMP_TABLE_BYTES_QW = 51  # u64: sampler descriptor table size, bytes
-PARAM_CS_FIRST_HANDLE_QW = 52      # + slot (0..31): tex-slot handle qwords
-PARAM_CS_QWORDS = 84
+PARAM_CS_SSBO_BASE_W = 0     # + binding (0..31): u32 SSBO base VA
+PARAM_CS_CONST_BASE_W = 32   # + binding (0..15): u32 const-buffer base VA
+PARAM_CS_IMG_TABLE_BASE_W = 48    # u32: image descriptor table base VA
+PARAM_CS_IMG_TABLE_BYTES_W = 49   # u32: image descriptor table size, bytes
+PARAM_CS_SAMP_TABLE_BASE_W = 50   # u32: sampler descriptor table base VA
+PARAM_CS_SAMP_TABLE_BYTES_W = 51  # u32: sampler descriptor table size, bytes
+PARAM_CS_FIRST_HANDLE_W = 52      # + slot (0..31): tex-slot handle words
+PARAM_CS_WORDS = 84
 
 
-def param_handle_qword(index):
-    """Param qword carrying tex slot `index`'s handle."""
+def param_handle_word(index):
+    """Param word carrying tex slot `index`'s handle."""
     if not 0 <= index < PARAM_MAX_TEX_SLOTS:
         raise ValueError("tex slot index out of range: %r" % (index,))
-    return PARAM_FIRST_HANDLE_QW + index
+    return PARAM_FIRST_HANDLE_W + index
 
 
-def param_cs_handle_qword(index):
-    """CS param qword carrying tex slot `index`'s handle."""
+def param_cs_handle_word(index):
+    """CS param word carrying tex slot `index`'s handle."""
     if not 0 <= index < PARAM_MAX_TEX_SLOTS:
         raise ValueError("tex slot index out of range: %r" % (index,))
-    return PARAM_CS_FIRST_HANDLE_QW + index
+    return PARAM_CS_FIRST_HANDLE_W + index
 
 
 # ---------------------------------------------------------------------------
-# Param-block FS constant-buffer bases (FS; spec section 9). Qwords
+# Param-block FS constant-buffer bases (FS; spec section 9). Words
 # 36..51 carry the base VAs of the 16 constant buffers
 # (LP_MAX_TGSI_CONST_BUFFERS) for FS load_ubo; llvmpipe carries
 # Vulkan push constants as UBO 0. The area starts exactly where the
 # handle area ends (4 + PARAM_MAX_TEX_SLOTS = 36), so the two areas
-# are disjoint by construction, and qwords 52..67 are reserved
-# (published as zero) ahead of the position area at qword 68. The
+# are disjoint by construction, and words 52..67 are the FS SSBO
+# bases (pinned at M5, PARAM_FS_SSBO_BASE_W below). The
 # Mesa sim's FS shim publishes all 16 bases unconditionally.
 # ---------------------------------------------------------------------------
 
-PARAM_FS_CONST_BASE_QW = 36   # + binding (0..15): u64 const-buffer base VA
-PARAM_FS_NR_CONST_BASES = 16  # qwords 36..51; 52..67: FS SSBO bases (M5)
+PARAM_FS_CONST_BASE_W = 36   # + binding (0..15): u32 const-buffer base VA
+PARAM_FS_NR_CONST_BASES = 16  # words 36..51; 52..67: FS SSBO bases (M5)
 
 
 # ---------------------------------------------------------------------------
@@ -1542,12 +1562,12 @@ PARAM_FS_NR_CONST_BASES = 16  # qwords 36..51; 52..67: FS SSBO bases (M5)
 # 2026-11-29; see the erratum E-S5-1 in
 # docs/Shader_ISA_Bringup_Plan.md)
 #
-# The areas above bound the FS param block: qwords 0..3 are the
+# The areas above bound the FS param block: words 0..3 are the
 # descriptor tables, 4..35 are tex-slot handles (at most 32 slots),
 # 36..51 are the constant-buffer bases, and 52..67 are the FS
-# SSBO bases (pinned at M5, PARAM_FS_SSBO_BASE_QW below).
-# Qword 68, at byte offset 68*8 =
-# 544, publishes the position slot's plane coefficients: six
+# SSBO bases (pinned at M5, PARAM_FS_SSBO_BASE_W below).
+# Word 68, at byte offset 68*4 =
+# 272, publishes the position slot's plane coefficients: six
 # consecutive f32 [z_a0, z_dadx, z_dady, w_a0, w_dadx, w_dady] -- the
 # z and w (1/w) planes of gl_FragCoord, in the same coefficient
 # convention as interp (value = fmaf(dadx, (float)pix_x, a0) then
@@ -1556,20 +1576,20 @@ PARAM_FS_NR_CONST_BASES = 16  # qwords 36..51; 52..67: FS SSBO bases (M5)
 # pix CSRs (0x8D0/0x8D1).
 # ---------------------------------------------------------------------------
 
-PARAM_FS_POS_QW = 68  # six f32 at byte offset 544: see the layout above
+PARAM_FS_POS_W = 68  # six f32 at byte offset 272: see the layout above
 
 
 # ---------------------------------------------------------------------------
-# Param-block FS SSBO bases (FS; spec section 9). Qwords 52..67
+# Param-block FS SSBO bases (FS; spec section 9). Words 52..67
 # carry the base VAs of the 16 SSBO bindings for FS load_ssbo /
-# store_ssbo -- the FS counterpart of the CS map's qwords [0,32).
+# store_ssbo -- the FS counterpart of the CS map's words [0,32).
 # The area was reserved (published as zero) through S5; pinned at
 # block-validation milestone M5 (2026-11-29), when the first
 # SSBO-reading FS (rtquery's vertex fetch) reached the pipeline.
 # See erratum E-M5-2 in docs/Shader_ISA_Bringup_Plan.md.
 # ---------------------------------------------------------------------------
 
-PARAM_FS_SSBO_BASE_QW = 52    # + binding (0..15): u64 SSBO base VA
-PARAM_FS_NR_SSBO_BASES = 16   # qwords 52..67
+PARAM_FS_SSBO_BASE_W = 52    # + binding (0..15): u32 SSBO base VA
+PARAM_FS_NR_SSBO_BASES = 16   # words 52..67
 PARAM_FS_POS_COEF_F32S = ["z_a0", "z_dadx", "z_dady",
                           "w_a0", "w_dadx", "w_dady"]

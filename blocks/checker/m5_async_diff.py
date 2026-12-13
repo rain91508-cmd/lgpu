@@ -107,8 +107,8 @@ def addi(rd, rs1, imm):
     return i_type(0x13, 0, rd, rs1, imm)
 
 
-def ld(rd, rs1, imm):
-    return i_type(0x03, 3, rd, rs1, imm)
+def lw(rd, rs1, imm):
+    return i_type(0x03, 2, rd, rs1, imm)
 
 
 def lui(rd, imm20):
@@ -123,10 +123,6 @@ def li(rd, val):
     hi = (val + 0x800) >> 12
     lo = val - (hi << 12)
     return [lui(rd, hi), addi(rd, rd, lo)]
-
-
-def fmv_wx(frd, rs1):
-    return r_type(0x53, 0, 0x78, frd, rs1, 0)
 
 
 def fadd_s(frd, frs1, frs2):
@@ -157,8 +153,9 @@ class Asm:
         return self.emit(li(rd, val))
 
     def fconst(self, frd, val, scratch=31):
-        self.li(scratch, fbits(val))
-        return self.emit(fmv_wx(frd, scratch))
+        # Zfinx: a float constant in an x register is just its
+        # bit pattern loaded as an integer (no fmv exists).
+        return self.li(frd, fbits(val))
 
     def done(self):
         return self.w
@@ -173,8 +170,8 @@ HIT2_RAY = ((-0.3, -0.3, 3.0), 0.01, (0.0, 0.0, -1.0), 100.0)
 
 
 def _trace_prelude(a):
-    a.emit(ld(20, 10, 32))          # TLAS handle = param qword 4
-    a.li(21, 0xFF0001)              # flags Opaque | cull 0xFF << 16
+    a.emit(lw(29, 10, 16))          # TLAS handle = param word 4
+    a.li(30, 0xFF0001)              # flags Opaque | cull 0xFF << 16
     a.fconst(28, 0.0)
 
 
@@ -191,9 +188,9 @@ def prog_two_queries():
     a = Asm()
     _trace_prelude(a)
     _set_ray(a, 16, HIT_RAY)
-    a.emit(isa.enc_trace(16, 20, 21))
+    a.emit(isa.enc_trace(16, 29, 30))
     _set_ray(a, 8, MISS_RAY)
-    a.emit(isa.enc_trace(8, 20, 21))
+    a.emit(isa.enc_trace(8, 29, 30))
     for _ in range(40):
         a.emit(addi(23, 23, 1))
     # color = (hit.t, hit.bary_u, miss.t, miss.hit_word)
@@ -221,11 +218,11 @@ def prog_three_queries():
     a = Asm()
     _trace_prelude(a)
     _set_ray(a, 16, HIT_RAY)
-    a.emit(isa.enc_trace(16, 20, 21))
+    a.emit(isa.enc_trace(16, 29, 30))
     _set_ray(a, 8, MISS_RAY)
-    a.emit(isa.enc_trace(8, 20, 21))
+    a.emit(isa.enc_trace(8, 29, 30))
     _set_ray(a, 16, HIT2_RAY)
-    a.emit(isa.enc_trace(16, 20, 21))
+    a.emit(isa.enc_trace(16, 29, 30))
     # color = (hit2.t, hit2.bary_u, miss.t, hit2.hit_word)
     a.emit(fadd_s(24, 17, 28), fadd_s(25, 18, 28),
            fadd_s(26, 9, 28), fadd_s(27, 16, 28))

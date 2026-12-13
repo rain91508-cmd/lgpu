@@ -4,8 +4,8 @@ against the SH BLOCK's execution of the same instruction streams.
 
 The 29,775-case suite (sfu_cases.h, seed 20261129 — the exact S5
 inputs and op words) is executed by the real lgpu_sh block binary:
-each op becomes a 5-instruction VS-stage bundle (flw, <sfu op>,
-fmv.x.w, sw, endpgm) run as directed VS_DISPATCH2 tunnel
+each op becomes a 5-instruction VS-stage bundle (lw, <sfu op>,
+mv, sw, endpgm) run as directed VS_DISPATCH2 tunnel
 dispatches, 32 cases per warp. Results are compared bit-for-bit against the D-ISA-12
 reference (tools/sfu_ref.py) with sfu_diff.py's exact grouping:
 in-domain, OUT-OF-DOMAIN (sin/cos |x| > pi, still compared), and
@@ -147,9 +147,9 @@ def main():
     # one VS bundle per op
     for oi, (name, word, off, cnt) in enumerate(ops):
         boff = OFF_BUNDLE + oi * 0x10000
-        prog = [i_type(0x07, 2, 8, 11, 0),          # flw f8, 0(a1)
-                word,                                # sfu op f8 <- f8
-                r_type(0x53, 0, 0x70, 14, 8, 0),     # fmv.x.w a4, f8
+        prog = [i_type(0x03, 2, 8, 11, 0),          # lw x8, 0(a1)
+                word,                                # sfu op x8 <- x8
+                i_type(0x13, 0, 14, 8, 0),           # mv a4, x8
                 s_type(0x23, 2, 12, 14, 0),          # sw a4, 0(a2)
                 isa.enc_endpgm()]
         struct.pack_into("<IIIIIIIIII", gpu, boff, BUNDLE_MAGIC, VERSION,
