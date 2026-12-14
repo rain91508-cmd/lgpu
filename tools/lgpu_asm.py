@@ -47,6 +47,16 @@ def FOPERAND(name):
         return XREG[name]
     return FREG[name]
 
+
+def BANK(name):
+    # SPR bank operand (Landing 2): b0..b31.
+    if len(name) < 2 or name[0] != "b" or not name[1:].isdigit():
+        raise ValueError("bad SPR bank operand: %r" % name)
+    v = int(name[1:])
+    if not 0 <= v <= 31:
+        raise ValueError("SPR bank out of range: %r" % name)
+    return v
+
 CSR_BY_NAME = {name: addr for addr, name in lgpu_isa.CSRS.items()}
 
 # ---------------------------------------------------------------------------
@@ -252,10 +262,12 @@ def encode(mn, ops, pc, labels):
         return lgpu_isa.enc_rtwrite(XREG[ops[0]], FOPERAND(ops[1]))
     if mn == "zwrite":
         return lgpu_isa.enc_zwrite(FOPERAND(ops[0]))
-    # tex group (custom-1; encodings from lgpu_isa.enc_tex). The first
-    # operand names the x-register group base (sample-class ops) whose
-    # x[base..base+3] hold the coordinates and receive the result;
-    # rs1/rs2 are the x-registers holding the image/sampler handles.
+    # tex group (custom-1; encodings from lgpu_isa.enc_tex), Landing 2
+    # bank operand model: tex.<op> bD, xI, bS [, flags] -- bD is the
+    # destination SPR bank, xI the x-register holding the image
+    # handle, bS the source SPR bank; the optional flags operand is
+    # the aux second-bank flags (bit0 source, bit1 dest). tex.store
+    # names no destination (bD ignored, use b0) and takes no flags.
     if mn in ("tex.sample", "tex.sample.lod", "tex.sample.bias",
               "tex.fetch", "tex.load", "tex.store"):
         f3 = {"tex.sample": lgpu_isa.TEX_F3_SAMPLE,
@@ -264,23 +276,53 @@ def encode(mn, ops, pc, labels):
               "tex.fetch": lgpu_isa.TEX_F3_FETCH,
               "tex.load": lgpu_isa.TEX_F3_LOAD,
               "tex.store": lgpu_isa.TEX_F3_STORE}[mn]
-        rs2 = XREG[ops[2]] if len(ops) > 2 else 0
-        return lgpu_isa.enc_tex(f3, FOPERAND(ops[0]), XREG[ops[1]], rs2)
+        aux = parse_int(ops[3]) if len(ops) > 3 else 0
+        return lgpu_isa.enc_tex(f3, BANK(ops[0]), XREG[ops[1]],
+                                BANK(ops[2]), aux=aux)
     if mn == "tex.gather":
-        # tex.gather xB, xI, xS, comp   (comp = aux, 0..3)
-        return lgpu_isa.enc_tex(lgpu_isa.TEX_F3_GATHER, FOPERAND(ops[0]),
-                                XREG[ops[1]], XREG[ops[2]],
+        # tex.gather bD, xI, bS, comp   (comp = aux, 0..3)
+        return lgpu_isa.enc_tex(lgpu_isa.TEX_F3_GATHER, BANK(ops[0]),
+                                XREG[ops[1]], BANK(ops[2]),
                                 aux=parse_int(ops[3]))
-    if mn == "tex.size":
-        # tex.size xD, xI, xL   (xL = integer LOD register)
-        return lgpu_isa.enc_tex(lgpu_isa.TEX_F3_SIZE, XREG[ops[0]],
-                                XREG[ops[1]], XREG[ops[2]],
-                                aux=lgpu_isa.TEX_AUX_SIZE)
-    if mn == "tex.levels":
-        # tex.levels xD, xI
-        return lgpu_isa.enc_tex(lgpu_isa.TEX_F3_SIZE, XREG[ops[0]],
-                                XREG[ops[1]], 0,
-                                aux=lgpu_isa.TEX_AUX_LEVELS)
+    if mn in ("stex.sample", "stex.sample.lod", "stex.sample.bias",
+              "stex.fetch", "stex.load"):
+        f3 = {"stex.sample": lgpu_isa.STEX_F3_SAMPLE,
+              "stex.sample.lod": lgpu_isa.STEX_F3_SAMPLE_LOD,
+              "stex.sample.bias": lgpu_isa.STEX_F3_SAMPLE_BIAS,
+              "stex.fetch": lgpu_isa.STEX_F3_FETCH,
+              "stex.load": lgpu_isa.STEX_F3_LOAD}[mn]
+        aux = parse_int(ops[3]) if len(ops) > 3 else 0
+        return lgpu_isa.enc_stex(f3, BANK(ops[0]), XREG[ops[1]],
+                                 BANK(ops[2]), aux=aux)
+    if mn == "stex.gather":
+        return lgpu_isa.enc_stex(lgpu_isa.STEX_F3_GATHER, BANK(ops[0]),
+                                 XREG[ops[1]], BANK(ops[2]),
+                                 aux=parse_int(ops[3]))
+    # spr transfer group: spr.st/spr.ld[.sync] bK, xB, mask
+    # (bank, GPR base register name, 8-bit slot-mask immediate).
+    if mn in ("spr.st", "spr.ld", "spr.st.sync", "spr.ld.sync"):
+        aux = {"spr.st": lgpu_isa.SPRX_AUX_ST,
+               "spr.ld": lgpu_isa.SPRX_AUX_LD,
+               "spr.st.sync": lgpu_isa.SPRX_AUX_ST_SYNC,
+               "spr.ld.sync": lgpu_isa.SPRX_AUX_LD_SYNC}[mn]
+        return lgpu_isa.enc_sprx(aux, BANK(ops[0]), XREG[ops[1]],
+                                 parse_int(ops[2]))
+    # spr push/pop group: spr.push/spr.pop bK, banks (banks = 1 or 2).
+    if mn in ("spr.push", "spr.pop"):
+        f3 = {"spr.push": lgpu_isa.SPRPP_F3_PUSH,
+              "spr.pop": lgpu_isa.SPRPP_F3_POP}[mn]
+        return lgpu_isa.enc_sprpp(f3, BANK(ops[0]), parse_int(ops[1]))
+    # dquery group: dquery.size xD, xI, xL (xL = integer LOD
+    # register); dquery.levels / dquery.samples xD, xI.
+    if mn == "dquery.size":
+        return lgpu_isa.enc_dquery(lgpu_isa.DQUERY_F3_SIZE, XREG[ops[0]],
+                                   XREG[ops[1]], XREG[ops[2]])
+    if mn == "dquery.levels":
+        return lgpu_isa.enc_dquery(lgpu_isa.DQUERY_F3_LEVELS,
+                                   XREG[ops[0]], XREG[ops[1]], 0)
+    if mn == "dquery.samples":
+        return lgpu_isa.enc_dquery(lgpu_isa.DQUERY_F3_SAMPLES,
+                                   XREG[ops[0]], XREG[ops[1]], 0)
     if mn == ".word":
         return parse_int(ops[0]) & 0xFFFFFFFF
     raise ValueError("unknown mnemonic: %r" % mn)

@@ -78,16 +78,19 @@ static int exec_req(const struct lgpu_tex_req *rq,
   const uint32_t part = rq->active;
   if (!part) return LGPU_TEX_OK;
 
-  if (f3 == LGPU_TEX_F3_SIZE) {
+  if (rq->group == LGPU_DQUERY_FUNCT5) {
+    // Descriptor query (Landing 2): funct3 selects size /
+    // levels / samples, mirroring blocks/tex/lgpu_tex.c (the
+    // descriptor model here carries no sample count either).
     for (unsigned l = 0; l < 32; l++) {
       if (!(part & (1u << l))) continue;
       const uint64_t h = rq->img_handle[l];
       if (h % 32 || h + 32 > rq->img_table_bytes) return LGPU_TEX_FAULT;
       const struct lgpu_img_desc *d0 =
           (const struct lgpu_img_desc *)(GPU(rq->img_table_off) + h);
-      if (rq->aux == LGPU_TEX_AUX_LEVELS) {
+      if (f3 == LGPU_DQUERY_F3_LEVELS) {
         rp->size_result[l] = d0->levels;
-      } else if (rq->aux == LGPU_TEX_AUX_SIZE) {
+      } else if (f3 == LGPU_DQUERY_F3_SIZE) {
         uint64_t r = 0;
         if (rq->level[l] < d0->levels) {
           if (h + (uint64_t)rq->level[l] * 32 + 32 > rq->img_table_bytes)

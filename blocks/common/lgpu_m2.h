@@ -336,9 +336,11 @@ _Static_assert(sizeof(struct lgpu_be2_req) == 512, "be2 req stride");
 
 struct lgpu_tex_req {
   uint32_t type;       // 1
-  uint32_t funct3;     // LGPU_TEX_F3_* / LGPU_IATOM_F3_* (per group)
-  uint32_t aux;        // LGPU_TEX_AUX_* for SIZE; gather component;
-                       // LGPU_IATOM_AUX_* form for the iatom group
+  uint32_t funct3;     // LGPU_TEX_F3_* / LGPU_IATOM_F3_* (per group);
+                       // LGPU_DQUERY_F3_* for the query group
+  uint32_t aux;        // gather component; LGPU_IATOM_AUX_* form
+                       // for the iatom group; second-bank flags
+                       // for the tex/stex groups (Landing 2)
   uint32_t group;      // funct7 low-5 group tag: LGPU_TEX_FUNCT5,
                        // LGPU_IATOM_FUNCT5 or LGPU_STEX_FUNCT5 (was
                        // reserved0; claimed by the iatom landing
@@ -346,7 +348,9 @@ struct lgpu_tex_req {
                        // residency landing 2026-12-07 — the record
                        // size and layout do not change, and records
                        // fabricated with the field zeroed still read
-                       // as the tex group everywhere)
+                       // as the tex group everywhere);
+                       // LGPU_DQUERY_FUNCT5 added by Landing 2
+                       // (the descriptor-query group)
   uint64_t request_id;
   uint64_t img_table_off;    // descriptor tables (launch state)
   uint64_t samp_table_off;
@@ -356,9 +360,16 @@ struct lgpu_tex_req {
   uint32_t dead;             // warp dead (helper) mask
   uint64_t img_handle[32];
   uint64_t samp_handle[32];
-  float coords[32][4];       // f[group_base .. group_base+3] per lane
-  float lod[32];             // f[group_base+4] per lane (lod/bias/fetch)
-  uint32_t level[32];        // SIZE: level operand (x[rs2]) per lane
+  float coords[32][4];       // JIT coord rows per lane, marshaled
+                             // by SH from the op's SPR source bank
+                             // at the slot-table positions
+                             // (Landing 2)
+  float lod[32];             // lod/bias/level scalar per lane, from
+                             // the source bank's post-coordinate
+                             // slot (Landing 2)
+  uint32_t level[32];        // dquery: level operand (x[rs2]) per
+                             // lane; iatom compare operand; store
+                             // data word 3 (M3 packing)
   uint32_t reserved[18];
 };  // 1408 bytes
 _Static_assert(sizeof(struct lgpu_tex_req) == 1408, "tex req stride");
@@ -369,7 +380,8 @@ struct lgpu_tex_resp {
   uint32_t status;           // enum lgpu_tex_status
   uint32_t reserved0;
   uint32_t rgba[32][4];      // sample-class result bits (SH NaN-boxes)
-  uint64_t size_result[32];  // SIZE results
+  uint64_t size_result[32];  // dquery results (packed size pair /
+                             // levels / samples count)
   uint32_t residency[32];    // stex group: per-lane residency code
                              // (nonzero = resident), claimed from
                              // reserved by the sparse residency

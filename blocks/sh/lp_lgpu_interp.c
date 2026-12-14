@@ -867,73 +867,53 @@ insn_access(uint32_t insn, uint32_t *rd_mask, uint32_t *wr_mask)
             rm |= 1u << (rd + cc);
             wm |= 1u << (rd + cc);
          }
-      } else if ((f7 & 0x1F) == LGPU_IATOM_FUNCT5) {
-         /* iatom: the image handle is a read; the group reads
-          * coords + value + compare (x[B..B+5]) and the old
-          * value writes x[B]. */
-         rm = 1u << rs1;
-         for (unsigned cc = 0; cc < 6 && rd + cc < 32; cc++)
-            rm |= 1u << (rd + cc);
+      } else if ((f7 & 0x1F) == LGPU_SPRX_FUNCT5) {
+         /* spr transfers (Landing 2): the GPR side of the dense
+          * rank-order group. spr.st reads the group; spr.ld
+          * writes it. The SPR side is scoreboarded separately
+          * (spr_park_needed). */
+         const unsigned mask = rs2 | (f3 << 5);
+         unsigned cnt = 0;
+         for (unsigned s = 0; s < 8; s++)
+            if (mask & (1u << s))
+               cnt++;
+         uint32_t grp = 0;
+         for (unsigned cc = 0; cc < cnt && rd + cc < 32; cc++)
+            grp |= 1u << (rd + cc);
+         if (f7 & 0x20) /* aux bit0: spr.ld */
+            wm = grp;
+         else
+            rm = grp;
+      } else if ((f7 & 0x1F) == LGPU_SPRPP_FUNCT5) {
+         /* spr push/pop (Landing 2): the stack pointer is read
+          * and written; the SPR side is scoreboarded
+          * separately. */
+         rm = 1u << 2;
+         wm = 1u << 2;
+      } else if ((f7 & 0x1F) == LGPU_DQUERY_FUNCT5) {
+         /* dquery (Landing 2): handle and lod registers are
+          * reads; the result register is a write (the pair at
+          * rd/rd+1 for size). */
+         rm = (1u << rs1) | (1u << rs2);
          wm = 1u << rd;
-      } else if ((f7 & 0x1F) == LGPU_STEX_FUNCT5) {
-         /* stex (2026-12-07): tex's register access, plus the
-          * residency write at x[B+4] on every form. */
-         rm = (1u << rs1) | (1u << rs2);
-         const unsigned B = rd;
-         switch (f3) {
-         case LGPU_STEX_F3_LOAD:
-            for (unsigned cc = 0; cc < 4 && B + cc < 32; cc++) {
-               rm |= 1u << (B + cc);
-               wm |= 1u << (B + cc);
-            }
-            break;
-         default:  /* sample-class + gather + fetch */
-            for (unsigned cc = 0; cc < 4 && B + cc < 32; cc++) {
-               rm |= 1u << (B + cc);
-               wm |= 1u << (B + cc);
-            }
-            if ((f3 == LGPU_STEX_F3_SAMPLE_LOD ||
-                 f3 == LGPU_STEX_F3_SAMPLE_BIAS ||
-                 f3 == LGPU_STEX_F3_FETCH) && B + 4 < 32)
-               rm |= 1u << (B + 4);
-            break;
-         }
-         if (B + 4 < 32)
-            wm |= 1u << (B + 4);
-      } else if ((f7 & 0x1F) == LGPU_TEX_FUNCT5) {
-         /* tex: handles (and the SIZE level) are reads; the
-          * group is read in place; sample-class results write
-          * the same group they read. */
-         rm = (1u << rs1) | (1u << rs2);
-         const unsigned B = rd;
-         switch (f3) {
-         case LGPU_TEX_F3_SIZE:
-            /* the pinned pair form: results at rd and rd+1 */
-            wm = 1u << rd;
-            if (rd + 1 < 32)
-               wm |= 1u << (rd + 1);
-            break;
-         case LGPU_TEX_F3_STORE:
-            for (unsigned cc = 0; cc < 8 && B + cc < 32; cc++)
-               rm |= 1u << (B + cc);
-            break;
-         case LGPU_TEX_F3_LOAD:
-            for (unsigned cc = 0; cc < 4 && B + cc < 32; cc++) {
-               rm |= 1u << (B + cc);
-               wm |= 1u << (B + cc);
-            }
-            break;
-         default:  /* sample-class + gather + fetch */
-            for (unsigned cc = 0; cc < 4 && B + cc < 32; cc++) {
-               rm |= 1u << (B + cc);
-               wm |= 1u << (B + cc);
-            }
-            if ((f3 == LGPU_TEX_F3_SAMPLE_LOD ||
-                 f3 == LGPU_TEX_F3_SAMPLE_BIAS ||
-                 f3 == LGPU_TEX_F3_FETCH) && B + 4 < 32)
-               rm |= 1u << (B + 4);
-            break;
-         }
+         if (f3 == LGPU_DQUERY_F3_SIZE && rd + 1 < 32)
+            wm |= 1u << (rd + 1);
+      } else if ((f7 & 0x1F) == LGPU_IATOM_FUNCT5 ||
+                 (f7 & 0x1F) == LGPU_STEX_FUNCT5 ||
+                 (f7 & 0x1F) == LGPU_TEX_FUNCT5) {
+         /* tex/stex/iatom (Landing 2 bank model): the only GPR
+          * reads are the image handle (rs1) and, for the
+          * sample-class forms, the sampler handle in the fixed
+          * staging register x7. Operands and results live in
+          * the SPR banks, scoreboarded separately
+          * (spr_park_needed). */
+         rm = 1u << rs1;
+         const bool is_fetch =
+            f3 == LGPU_TEX_F3_FETCH || f3 == LGPU_TEX_F3_LOAD;
+         if ((f7 & 0x1F) != LGPU_IATOM_FUNCT5 && !is_fetch &&
+             !((f7 & 0x1F) == LGPU_TEX_FUNCT5 &&
+               f3 == LGPU_TEX_F3_STORE))
+            rm |= 1u << 7;
       } else if (f7 == INTERP_FUNCT7) {
          wm = 1u << rd;
       } else if (f7 == GFXIO_FUNCT7 && f3 == RTWRITE_FUNCT3) {
@@ -973,6 +953,55 @@ insn_is_drain_point(uint32_t insn)
    return false;
 }
 
+/* SPR scoreboard hazard (Landing 2): true when insn touches a
+ * bank with an outstanding tex-class op. spr.ld and spr.st both
+ * wait (the block model realizes the design's sync wait and the
+ * racy plain read as wait-for-completion -- one of the two
+ * legal outcomes of the defined race, and the only one an
+ * in-order install can offer); push/pop wait on every bank they
+ * name; a tex-class op waits at launch when its source or
+ * destination bank is busy (design section 1.4). */
+static bool
+spr_park_needed(struct lp_lgpu_warp_state *w, uint32_t insn)
+{
+   if (!w->spr_busy)
+      return false;
+   if ((insn & 0x7F) != OP_CUSTOM1)
+      return false;
+   const unsigned rd = (insn >> 7) & 0x1F;
+   const unsigned f3 = (insn >> 12) & 0x7;
+   const unsigned rs1 = (insn >> 15) & 0x1F;
+   const unsigned rs2 = (insn >> 20) & 0x1F;
+   const unsigned f7 = (insn >> 25) & 0x7F;
+   const unsigned tag = f7 & 0x1F;
+   if (tag == LGPU_SPRX_FUNCT5)
+      return (w->spr_busy >> rs1) & 1;
+   if (tag == LGPU_SPRPP_FUNCT5) {
+      const unsigned nb = (f7 >> 5) + 1;
+      for (unsigned b = 0; b < nb && rs1 + b < 32; b++)
+         if ((w->spr_busy >> (rs1 + b)) & 1)
+            return true;
+      return false;
+   }
+   if (tag == LGPU_TEX_FUNCT5 || tag == LGPU_STEX_FUNCT5 ||
+       tag == LGPU_IATOM_FUNCT5) {
+      /* source bank(s) are read at issue (the shell marshals
+       * them into the request) */
+      if ((w->spr_busy >> rs2) & 1)
+         return true;
+      if ((f7 >> 5) & LGPU_TEX_AUX_SRC2) {
+         if (rs2 + 1 < 32 && ((w->spr_busy >> (rs2 + 1)) & 1))
+            return true;
+      }
+      /* destination bank: a store names none */
+      if (!(tag == LGPU_TEX_FUNCT5 && f3 == LGPU_TEX_F3_STORE) &&
+          ((w->spr_busy >> rd) & 1))
+         return true;
+   }
+   (void)f3;
+   return false;
+}
+
 /* Pre-dispatch hazard check: true (with exec_park_cause set) when
  * the warp must park before executing insn. */
 static bool
@@ -989,6 +1018,10 @@ tex_park_needed(struct lp_lgpu_warp_state *w, uint32_t insn)
          w->exec_park_cause = LP_LGPU_PARK_SCORE;
          return true;
       }
+   }
+   if (spr_park_needed(w, insn)) {
+      w->exec_park_cause = LP_LGPU_PARK_SCORE;
+      return true;
    }
    return false;
 }
@@ -1074,7 +1107,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
        * response(s) the warp waits on. The reconvergence arrival
        * for this pc was already consumed above (the arrival check
        * continues the loop), so parking here cannot double-arrive. */
-      if ((w->pend_x || w->tex_out_stores) &&
+      if ((w->pend_x || w->tex_out_stores || w->spr_busy) &&
           tex_park_needed(w, prog[pc / 4])) {
          SAVE_EXEC();
          return LP_LGPU_RUN_TEXWAIT;
@@ -1990,28 +2023,106 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             }
             break;
          }
+         if ((f7 & 0x1F) == LGPU_SPRX_FUNCT5) {
+            /* spr transfer group (Landing 2): semantics as in
+             * the sim interpreter copy -- rank-order pairing,
+             * popcount > 4 illegal, sync form waits on the bank
+             * (the pre-dispatch scoreboard parks the warp while
+             * the bank is busy, so by dispatch the wait is
+             * satisfied; the bit is cleared defensively). */
+            const unsigned bank = rs1;
+            const unsigned base = rd;
+            const unsigned mask = rs2 | (f3 << 5);
+            const unsigned aux = f7 >> 5;
+            unsigned cnt = 0;
+            for (unsigned s = 0; s < 8; s++)
+               if (mask & (1u << s))
+                  cnt++;
+            if (cnt > 4 || base + cnt > 32)
+               FAULT();
+            if (aux & 2)
+               w->spr_busy &= ~(1u << bank);
+            for (unsigned l = 0; l < 32; l++) {
+               if (!(active & (1u << l)))
+                  continue;
+               unsigned k = 0;
+               for (unsigned s = 0; s < 8; s++) {
+                  if (!(mask & (1u << s)))
+                     continue;
+                  if (aux & 1)
+                     w->x[l][base + k] = w->spr[l][bank * 8 + s];
+                  else
+                     w->spr[l][bank * 8 + s] = w->x[l][base + k];
+                  k++;
+               }
+            }
+            break;
+         }
+         if ((f7 & 0x1F) == LGPU_SPRPP_FUNCT5) {
+            /* spr push/pop group (Landing 2): semantics as in
+             * the sim interpreter copy -- 1-2 consecutive banks
+             * through the lane's stack (x2), 32 bytes per bank
+             * in slot order, pop the exact inverse; lanes
+             * outside the participating set neither move data
+             * nor their pointer. */
+            const unsigned bank = rs1;
+            const unsigned nbanks = (f7 >> 5) + 1;
+            if (f3 > LGPU_SPRPP_F3_POP || (f7 >> 5) > 1 ||
+                rd != 0 || rs2 != 0 || bank + nbanks > 32)
+               FAULT();
+            const uint32_t part = active & ~dead & ~exited;
+            for (unsigned l = 0; l < 32; l++) {
+               if (!(part & (1u << l)))
+                  continue;
+               uint32_t sp = w->x[l][2];
+               if (f3 == LGPU_SPRPP_F3_PUSH) {
+                  sp -= 32 * nbanks;
+                  uint32_t addr = sp;
+                  for (unsigned b = 0; b < nbanks; b++)
+                     for (unsigned s = 0; s < 8; s++, addr += 4)
+                        if (!store_mem(w, addr,
+                                       w->spr[l][(bank + b) * 8 + s], 4))
+                           FAULT();
+                  w->x[l][2] = sp;
+               } else {
+                  uint32_t addr = sp;
+                  for (unsigned b = 0; b < nbanks; b++)
+                     for (unsigned s = 0; s < 8; s++, addr += 4) {
+                        uint32_t v;
+                        if (!load_mem(w, addr, 4, false, &v))
+                           FAULT();
+                        w->spr[l][(bank + b) * 8 + s] = v;
+                     }
+                  w->x[l][2] = sp + 32 * nbanks;
+               }
+            }
+            break;
+         }
          if ((f7 & 0x1F) == LGPU_TEX_FUNCT5 ||
              (f7 & 0x1F) == LGPU_IATOM_FUNCT5 ||
-             (f7 & 0x1F) == LGPU_STEX_FUNCT5) {
+             (f7 & 0x1F) == LGPU_STEX_FUNCT5 ||
+             (f7 & 0x1F) == LGPU_DQUERY_FUNCT5) {
             /* tex group (S3): funct7 = (aux<<5)|0x03; iatom group
              * (2026-12-07, ruling (a')): funct7 = (aux<<5)|0x04;
-             * stex group (2026-12-07): funct7 = (aux<<5)|0x05.
+             * stex group (2026-12-07): funct7 = (aux<<5)|0x05;
+             * dquery group (Landing 2): funct7 = 0x08.
              * All go to the tex callback, which switches on
-             * op.group. tex.store is dispatched like the rest; the
-             * callback performs the texel write / atomic RMW. M3
-             * async model (G7): SYNC means the results are already
-             * installed; ASYNC pends the result registers in the
-             * scoreboard and counts the op outstanding (the shell
-             * clears both when it installs the response); FULL
-             * parks the warp to re-issue once the queue drains;
-             * FAULT faults the warp. */
+             * op.group. M3 async model (G7): SYNC means the
+             * results are already installed; ASYNC pends the
+             * destination in the scoreboard (the SPR bank bit for
+             * tex/stex/iatom, the x pair for dquery) and counts
+             * the op outstanding (the shell clears both when it
+             * installs the response); FULL parks the warp to
+             * re-issue once the queue drains; FAULT faults the
+             * warp. */
             if (!w->tex_op)
                FAULT();
             struct lp_lgpu_tex_op op;
             op.group = f7 & 0x1F;
             op.funct3 = f3;
             op.aux = f7 >> 5;
-            op.group_base = rd;
+            op.dst_bank = rd;
+            op.src_bank = rs2;
             op.rs1 = rs1;
             op.rs2 = rs2;
             op.rd = rd;
@@ -2028,36 +2139,28 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             }
             if (trc == LP_LGPU_TEXCB_ASYNC) {
                if (op.group == LGPU_IATOM_FUNCT5) {
-                  /* iatom: an RMW — store-class for the implicit
+                  /* iatom: an RMW -- store-class for the implicit
                    * drains (the side effect must complete before
-                   * barriers), with the old value pending at x[B]
-                   * like a load's result. The block TEX coverage
-                   * is 32-bit formats only (64-bit image atomics
-                   * fault there, out of coverage), so the old
-                   * value is a single register block-side. */
-                  w->pend_x |= 1u << op.group_base;
+                   * barriers), with the old value pending in the
+                   * destination SPR bank. */
+                  w->spr_busy |= 1u << op.dst_bank;
                   w->tex_out_stores++;
-               } else if (op.group == LGPU_STEX_FUNCT5) {
-                  /* stex: the texel group and the residency slot
-                   * at x[B+4] all pend. */
-                  if (op.group_base + 4 > 31)
-                     FAULT();
-                  for (unsigned cc = 0; cc < 5; cc++)
-                     w->pend_x |= 1u << (op.group_base + cc);
-                  w->tex_out_loads++;
-               } else if (op.funct3 == LGPU_TEX_F3_SIZE) {
-                  /* SIZE results are the x pair at rd/rd+1. */
+               } else if (op.group == LGPU_DQUERY_FUNCT5) {
+                  /* dquery results are the x register rd (the
+                   * pair at rd/rd+1 for size). */
                   if (op.rd > 30)
                      FAULT();
-                  w->pend_x |= 3u << op.rd;
+                  w->pend_x |= 1u << op.rd;
+                  if (op.funct3 == LGPU_DQUERY_F3_SIZE)
+                     w->pend_x |= 1u << (op.rd + 1);
                   w->tex_out_loads++;
-               } else if (op.funct3 == LGPU_TEX_F3_STORE) {
+               } else if (op.group == LGPU_TEX_FUNCT5 &&
+                          op.funct3 == LGPU_TEX_F3_STORE) {
                   w->tex_out_stores++;
                } else {
-                  if (op.group_base + 3 > 31)
-                     FAULT();
-                  for (unsigned cc = 0; cc < 4; cc++)
-                     w->pend_x |= 1u << (op.group_base + cc);
+                  /* tex/stex sample-class, fetch and load: the
+                   * results pend in the destination SPR bank. */
+                  w->spr_busy |= 1u << op.dst_bank;
                   w->tex_out_loads++;
                }
             }

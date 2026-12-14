@@ -479,9 +479,11 @@ enum sh3_slot_state { SH3_FREE = 0, SH3_ACTIVE, SH3_DONE };
 
 struct sh3_texent {
   uint64_t id;
-  uint32_t group;    // funct7 low-5 tag of the op (tex / iatom / stex)
+  uint32_t group;    // funct7 low-5 tag of the op (tex / iatom /
+                     // stex / dquery)
   uint32_t funct3;
-  uint32_t base;   // x-group base (sample-class/load) or rd (SIZE)
+  uint32_t base;   // destination SPR bank (tex/stex/iatom) or
+                   // result register rd (dquery)
   uint32_t part;   // participating lanes at issue
 };
 
@@ -528,10 +530,48 @@ static void sh3_hard_error(const char *what, const struct sh3_slot *s) {
   exit(1);
 }
 
+// Map one lane's SPR source-bank slots to the request record's
+// JIT coord rows + lod field (Landing 2): the slot-table layout
+// is packed by presence (spatial coords, array layer, lod/level
+// scalar, comparator, offsets), while the fabric record carries
+// the gallivm rows the TEX block's calculating sampler consumes
+// -- the same mapping the sim callback performs, driven by the
+// lane's descriptor target (pipe enum values). The comparator
+// and texel offsets are not carried by the record: they were
+// outside the block TEX intake before this landing too (its
+// sampler takes coords + lod only).
+static void sh3_spr_jit_rows(struct lp_lgpu_warp_state *w, unsigned l,
+                             unsigned bank, unsigned target,
+                             int has_lod, uint32_t rows[4],
+                             uint32_t *lod) {
+  unsigned nspatial, layer_row;
+  int is_array;
+  switch (target) {
+    case 1: nspatial = 1; is_array = 0; layer_row = 2; break;  // 1D
+    case 6: nspatial = 1; is_array = 1; layer_row = 2; break;  // 1D_ARRAY
+    case 2: case 5: nspatial = 2; is_array = 0; layer_row = 2; break;  // 2D, RECT
+    case 7: nspatial = 2; is_array = 1; layer_row = 2; break;  // 2D_ARRAY
+    case 3: case 4: nspatial = 3; is_array = 0; layer_row = 3; break;  // 3D, CUBE
+    case 8: nspatial = 3; is_array = 1; layer_row = 3; break;  // CUBE_ARRAY
+    case 0: nspatial = 1; is_array = 0; layer_row = 2; break;  // BUFFER
+    default: nspatial = 2; is_array = 0; layer_row = 2; break;
+  }
+  for (unsigned r = 0; r < 4; r++) {
+    uint32_t v = 0;
+    if (r < nspatial)
+      v = w->spr[l][bank * 8 + r];
+    else if (is_array && r == layer_row)
+      v = w->spr[l][bank * 8 + nspatial];
+    rows[r] = v;
+  }
+  const unsigned ncoord = nspatial + (is_array ? 1 : 0);
+  *lod = has_lod ? w->spr[l][bank * 8 + ncoord] : 0;
+}
+
 // The interpreter's tex callback, M3 async form: marshal the warp's
 // tex op into the pinned lgpu_tex_req, push it to the TEX_REQ
 // tunnel, and return at once (LP_LGPU_TEXCB_ASYNC) — the
-// interpreter marks the destinations pending and the scheduler
+// interpreter marks the destination bank pending and the scheduler
 // installs the response when it arrives. Returns
 // LP_LGPU_TEXCB_FULL (nothing posted) when the warp's outstanding
 // queue is full or the tunnel has no room — the push is the try
@@ -542,7 +582,12 @@ static void sh3_hard_error(const char *what, const struct sh3_slot *s) {
 // is re-issued on resume. Marshaling mirrors the sim
 // callback's semantics (participating lanes = active & ~exited;
 // helper lanes ride along as participating-with-dead-flag, as in
-// S3), plus the M3 LOAD/STORE forms (lgpu_m3.h).
+// S3), plus the M3 LOAD/STORE forms (lgpu_m3.h). Landing 2: the
+// operands are read from the op's SPR source bank at the
+// slot-table positions (docs/LGPU_SPR_Slot_Table.md) and the
+// record's coord rows are derived from them per descriptor
+// target; dquery requests carry only the handle and the lod
+// operand (level field).
 static int sh3_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
                       const struct lp_lgpu_tex_op *op) {
   struct sh3_slot *s = (struct sh3_slot *)opaque;
@@ -552,21 +597,14 @@ static int sh3_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
   const int is_tex = op->group == LGPU_TEX_FUNCT5;
   const int is_iatom = op->group == LGPU_IATOM_FUNCT5;
   const int is_stex = op->group == LGPU_STEX_FUNCT5;
+  const int is_query = op->group == LGPU_DQUERY_FUNCT5;
   const int is_fetch = (is_tex || is_stex) && f3 == LGPU_TEX_F3_FETCH;
-  const int is_size = is_tex && f3 == LGPU_TEX_F3_SIZE;
   const int is_load = (is_tex || is_stex) && f3 == LGPU_TEX_F3_LOAD;
   const int is_store = is_tex && f3 == LGPU_TEX_F3_STORE;
-  const unsigned B = op->group_base;
-  if (!is_tex && !is_iatom && !is_stex) return LP_LGPU_TEXCB_FAULT;
-  if (is_store) {
-    if (B + 7 > 31) return LP_LGPU_TEXCB_FAULT;  // data group x[B..B+7]
-  } else if (is_iatom) {
-    if (B + 5 > 31) return LP_LGPU_TEXCB_FAULT;  // value+compare x[B+4..B+5]
-  } else if (is_stex) {
-    if (B + 4 > 31) return LP_LGPU_TEXCB_FAULT;  // + residency x[B+4]
-  } else if (!is_size && B + 3 > 31) {
+  const unsigned sb = op->src_bank;
+  if (!is_tex && !is_iatom && !is_stex && !is_query)
     return LP_LGPU_TEXCB_FAULT;
-  }
+  if (is_query && op->aux != 0) return LP_LGPU_TEXCB_FAULT;
   if (s->tq_count >= LGPU_TEXQ_DEPTH) return LP_LGPU_TEXCB_FULL;
   const uint32_t part = op->active & ~op->exited;
   struct lgpu_tex_req rq;
@@ -582,31 +620,54 @@ static int sh3_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
   rq.samp_table_bytes = ds->samp_table_bytes;
   rq.active = part;
   rq.dead = op->dead;
+  const int has_lod = f3 == LGPU_TEX_F3_SAMPLE_LOD ||
+                      f3 == LGPU_TEX_F3_SAMPLE_BIAS || is_fetch ||
+                      is_load;
   for (unsigned l = 0; l < 32; l++) {
     rq.img_handle[l] = w->x[l][op->rs1];
-    if (!is_fetch && !is_size && !is_load && !is_store && !is_iatom)
-      rq.samp_handle[l] = w->x[l][op->rs2];
-    if (is_size) rq.level[l] = (uint32_t)w->x[l][op->rs2];
+    if (is_query) {
+      rq.level[l] = (uint32_t)w->x[l][op->rs2];
+      continue;
+    }
+    if (!is_fetch && !is_load && !is_store && !is_iatom)
+      rq.samp_handle[l] = w->x[l][7];  // fixed staging register t2
     if (is_store) {
       // M3 STORE packing (lgpu_m3.h): coords = x, y; data rides
-      // coords[2], coords[3], lod, level.
+      // coords[2], coords[3], lod, level -- from SPR slots
+      // 0, 1 (axis coords) and 4..7 (anchored data).
       uint32_t v;
-      v = w->x[l][B + 0]; memcpy(&rq.coords[l][0], &v, 4);
-      v = w->x[l][B + 1]; memcpy(&rq.coords[l][1], &v, 4);
-      v = w->x[l][B + 4]; memcpy(&rq.coords[l][2], &v, 4);
-      v = w->x[l][B + 5]; memcpy(&rq.coords[l][3], &v, 4);
-      v = w->x[l][B + 6]; memcpy(&rq.lod[l], &v, 4);
-      rq.level[l] = w->x[l][B + 7];
-    } else {
+      v = w->spr[l][sb * 8 + 0]; memcpy(&rq.coords[l][0], &v, 4);
+      v = w->spr[l][sb * 8 + 1]; memcpy(&rq.coords[l][1], &v, 4);
+      v = w->spr[l][sb * 8 + 4]; memcpy(&rq.coords[l][2], &v, 4);
+      v = w->spr[l][sb * 8 + 5]; memcpy(&rq.coords[l][3], &v, 4);
+      v = w->spr[l][sb * 8 + 6]; memcpy(&rq.lod[l], &v, 4);
+      rq.level[l] = w->spr[l][sb * 8 + 7];
+    } else if (is_iatom) {
+      // Axis coords at slots 0..2, value at slot 4 (rides the
+      // record's lod field, as before), compare at slot 5.
       for (unsigned c = 0; c < 4; c++) {
-        uint32_t v = w->x[l][B + c];
-        memcpy(&rq.coords[l][c], &v, 4);  // the f32 bits
+        uint32_t v = w->spr[l][sb * 8 + c];
+        memcpy(&rq.coords[l][c], &v, 4);
       }
-      if (B + 4 <= 31) {
-        uint32_t v = w->x[l][B + 4];
-        memcpy(&rq.lod[l], &v, 4);
+      uint32_t v = w->spr[l][sb * 8 + 4];
+      memcpy(&rq.lod[l], &v, 4);
+      rq.level[l] = w->spr[l][sb * 8 + 5];
+    } else {
+      // Sample-class / fetch / load: JIT rows from the SPR
+      // slots, per the lane's descriptor target.
+      struct lgpu_img_desc drec;
+      const uint64_t img_h = rq.img_handle[l];
+      unsigned target = 2;
+      if (img_h % 32 == 0 && img_h + 32 <= ds->img_table_bytes) {
+        lgpu_bus_read(LGPU_BUS_GPU, ds->img_table_off + img_h,
+                      &drec, sizeof(drec));
+        target = drec.target;
       }
-      if (is_iatom) rq.level[l] = w->x[l][B + 5];
+      uint32_t rows[4], lodv;
+      sh3_spr_jit_rows(w, l, sb, target, has_lod, rows, &lodv);
+      for (unsigned c = 0; c < 4; c++)
+        memcpy(&rq.coords[l][c], &rows[c], 4);
+      memcpy(&rq.lod[l], &lodv, 4);
     }
   }
   if (!lgpu_bus_stream_try_push(LGPU_TUN_TEX_REQ, &rq))
@@ -623,7 +684,7 @@ static int sh3_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
   e->id = rq.request_id;
   e->group = op->group;
   e->funct3 = f3;
-  e->base = is_size ? op->rd : B;
+  e->base = is_query ? op->rd : op->dst_bank;
   e->part = part;
   return LP_LGPU_TEXCB_ASYNC;
 }
@@ -651,63 +712,63 @@ static void sh3_install_response(const struct lgpu_tex_resp *rp) {
   if (rp->status != LGPU_TEX_OK)
     sh3_hard_error("tex fault response", owner);
   if (e.group == LGPU_IATOM_FUNCT5) {
-    // iatom: the old value lands raw at x[B] (one register, not
-    // the 4-wide sample group); the op retires store-class (it
-    // counted in tex_out_stores for the implicit drains). Block
-    // TEX coverage is 32-bit formats only, so the old value is a
-    // single word (rgba[l][0] carries its bits).
+    // iatom (Landing 2): the old value lands raw at destination
+    // bank slot 0 (one word, not the 4-wide sample group); the
+    // op retires store-class (it counted in tex_out_stores for
+    // the implicit drains). Block TEX coverage is 32-bit formats
+    // only, so the old value is a single word (rgba[l][0]
+    // carries its bits). Installing clears the bank's busy bit.
     const uint32_t gone = e.part & (w->exec_killed | w->exec_exited);
     stat_add(15, __builtin_popcount(gone));
     for (unsigned l = 0; l < 32; l++)
       if ((e.part & (1u << l)) && !(gone & (1u << l)))
-        w->x[l][e.base] = rp->rgba[l][0];
-    w->pend_x &= ~(1u << e.base);
+        w->spr[l][e.base * 8 + 0] = rp->rgba[l][0];
+    w->spr_busy &= ~(1u << e.base);
     w->tex_out_stores--;
-  } else if (e.funct3 == LGPU_TEX_F3_STORE) {
+  } else if (e.group == LGPU_TEX_FUNCT5 &&
+             e.funct3 == LGPU_TEX_F3_STORE) {
     w->tex_out_stores--;
-  } else if (e.funct3 == LGPU_TEX_F3_SIZE) {
-    // SIZE: the pinned pair form — the packed result's low word
-    // at x[rd], the high word at x[rd+1]; the interpreter pended
-    // both, so both clear here.
+  } else if (e.group == LGPU_DQUERY_FUNCT5) {
+    // dquery (Landing 2): the packed result's low word at x[rd],
+    // the high word at x[rd+1] (the pair is size's form; levels
+    // and samples write the single count at rd, and the
+    // interpreter pended rd+1 only for size).
     const uint32_t gone = e.part & (w->exec_killed | w->exec_exited);
     stat_add(15, __builtin_popcount(gone));
     for (unsigned l = 0; l < 32; l++)
       if ((e.part & (1u << l)) && !(gone & (1u << l))) {
         w->x[l][e.base] = (uint32_t)rp->size_result[l];
-        w->x[l][e.base + 1] = (uint32_t)(rp->size_result[l] >> 32);
+        if (e.funct3 == LGPU_DQUERY_F3_SIZE)
+          w->x[l][e.base + 1] = (uint32_t)(rp->size_result[l] >> 32);
       }
     w->pend_x &= ~(1u << e.base);
-    w->pend_x &= ~(1u << (e.base + 1));
+    if (e.funct3 == LGPU_DQUERY_F3_SIZE)
+      w->pend_x &= ~(1u << (e.base + 1));
     w->tex_out_loads--;
   } else if (e.group == LGPU_STEX_FUNCT5) {
-    // stex (2026-12-07): the texel group installs as tex, and
-    // the residency code lands at x[B+4]. The block TEX has no
-    // sparse path (see lgpu_m2.h): the response field reads 0
-    // there, so block-side stex installs residency 0.
+    // stex (2026-12-07; Landing 2 banks): the texel results
+    // install at destination bank slots 0..3 and the residency
+    // code at slot 4. The block TEX has no sparse path (see
+    // lgpu_m2.h): the response field reads 0 there, so
+    // block-side stex installs residency 0.
     const uint32_t gone = e.part & (w->exec_killed | w->exec_exited);
     stat_add(15, __builtin_popcount(gone));
     for (unsigned l = 0; l < 32; l++)
       if ((e.part & (1u << l)) && !(gone & (1u << l))) {
-        for (unsigned c = 0; c < 4; c++) {
-          uint32_t bits = rp->rgba[l][c];
-          memcpy(&w->x[l][e.base + c], &bits, 4);
-        }
-        w->x[l][e.base + 4] = rp->residency[l];
+        for (unsigned c = 0; c < 4; c++)
+          w->spr[l][e.base * 8 + c] = rp->rgba[l][c];
+        w->spr[l][e.base * 8 + 4] = rp->residency[l];
       }
-    for (unsigned c = 0; c < 5; c++)
-      w->pend_x &= ~(1u << (e.base + c));
+    w->spr_busy &= ~(1u << e.base);
     w->tex_out_loads--;
   } else {
     const uint32_t gone = e.part & (w->exec_killed | w->exec_exited);
     stat_add(15, __builtin_popcount(gone));
     for (unsigned l = 0; l < 32; l++)
       if ((e.part & (1u << l)) && !(gone & (1u << l)))
-        for (unsigned c = 0; c < 4; c++) {
-          uint32_t bits = rp->rgba[l][c];
-          memcpy(&w->x[l][e.base + c], &bits, 4);
-        }
-    for (unsigned c = 0; c < 4; c++)
-      w->pend_x &= ~(1u << (e.base + c));
+        for (unsigned c = 0; c < 4; c++)
+          w->spr[l][e.base * 8 + c] = rp->rgba[l][c];
+    w->spr_busy &= ~(1u << e.base);
     w->tex_out_loads--;
   }
   owner->wake = 1;

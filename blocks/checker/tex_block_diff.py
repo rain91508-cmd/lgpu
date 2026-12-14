@@ -69,8 +69,11 @@ BLK_TEX = 5
 
 REQ_SIZE = 1408
 RESP_SIZE = 1024
-F3_SAMPLE, F3_SAMPLE_LOD, F3_LOAD, F3_SIZE = 0, 2, 5, 7
-AUX_LEVELS, AUX_SIZE = 0, 2
+F3_SAMPLE, F3_SAMPLE_LOD, F3_LOAD = 0, 2, 5
+# Landing 2: the size/levels query is the dquery group now
+# (group tag 8 in the record's group field; funct3 selects).
+DQ_SIZE, DQ_LEVELS = 0, 1
+GROUP_DQUERY = 8
 
 
 def fbits(x):
@@ -118,9 +121,9 @@ def fab_pop(fabf, gmf, tun, depth, rec_size):
 
 
 def build_req(rid, funct3, aux, active, img_h, samp_h, coords, lod,
-              level=0):
+              level=0, group=0):
     b = bytearray(REQ_SIZE)
-    struct.pack_into("<IIII", b, 0, 1, funct3, aux, 0)
+    struct.pack_into("<IIII", b, 0, 1, funct3, aux, group)
     struct.pack_into("<Q", b, 16, rid)
     struct.pack_into("<QQ", b, 24, OFF_IMGTAB, OFF_SAMPTAB)
     struct.pack_into("<II", b, 40, LEVELS * 32, len(SAMPLERS) * 16)
@@ -216,7 +219,7 @@ def main():
             raise RuntimeError("response timeout")
 
         # cases.bin for the reference driver: the 38 sample cases
-        # plus the two SIZE cases, as lgpu_tex_req records.
+        # plus the two dquery cases, as lgpu_tex_req records.
         case_reqs = []
         rid = 1
         for (name, is_lod, samp_idx, u, v, lod) in CASES:
@@ -225,12 +228,13 @@ def main():
                 rid, f3, 0, 0xFFFFFFFF, 0, samp_idx * 16,
                 (f32(u), f32(v)), f32(lod))))
             rid += 1
-        case_reqs.append(("size.levels", build_req(
-            rid, F3_SIZE, AUX_LEVELS, 0xFFFFFFFF, 0, 0, (0.0, 0.0), 0.0)))
+        case_reqs.append(("dquery.levels", build_req(
+            rid, DQ_LEVELS, 0, 0xFFFFFFFF, 0, 0, (0.0, 0.0), 0.0,
+            group=GROUP_DQUERY)))
         rid += 1
-        case_reqs.append(("size.size L2", build_req(
-            rid, F3_SIZE, AUX_SIZE, 0xFFFFFFFF, 0, 0, (0.0, 0.0), 0.0,
-            level=2)))
+        case_reqs.append(("dquery.size L2", build_req(
+            rid, DQ_SIZE, 0, 0xFFFFFFFF, 0, 0, (0.0, 0.0), 0.0,
+            level=2, group=GROUP_DQUERY)))
         rid += 1
         cases_path = os.path.join(work, "cases.bin")
         with open(cases_path, "wb") as f:

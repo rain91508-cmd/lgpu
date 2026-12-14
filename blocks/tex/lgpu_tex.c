@@ -313,7 +313,12 @@ static int tex_exec(const struct lgpu_tex_req *rq,
   const uint32_t part = rq->active;
   if (!part) return LGPU_TEX_OK;
 
-  if (f3 == LGPU_TEX_F3_SIZE) {
+  if (rq->group == LGPU_DQUERY_FUNCT5) {
+    // Descriptor query (Landing 2): the query that left the tex
+    // group under ruling 7(c); funct3 selects size / levels /
+    // samples. The block descriptor model carries no sample
+    // count, so samples faults here, as every form outside the
+    // block subset does.
     for (unsigned l = 0; l < 32; l++) {
       if (!(part & (1u << l))) continue;
       const uint64_t img_h = rq->img_handle[l];
@@ -323,9 +328,9 @@ static int tex_exec(const struct lgpu_tex_req *rq,
       lgpu_bus_read(LGPU_BUS_GPU, rq->img_table_off + img_h, &descrec,
                     sizeof(descrec));
       const struct lgpu_img_desc *desc = &descrec;
-      if (rq->aux == LGPU_TEX_AUX_LEVELS) {
+      if (f3 == LGPU_DQUERY_F3_LEVELS) {
         rp->size_result[l] = desc->levels;
-      } else if (rq->aux == LGPU_TEX_AUX_SIZE) {
+      } else if (f3 == LGPU_DQUERY_F3_SIZE) {
         const uint64_t level = rq->level[l];
         uint64_t result = 0;
         if (level < desc->levels) {

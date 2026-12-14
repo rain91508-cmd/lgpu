@@ -168,8 +168,9 @@ TEX_SENDS = [
     "tex.gather",      # gather one component from the 2x2 footprint
     "tex.load",        # storage-image load (no sampler, no filtering)
     "tex.store",       # storage-image store
-    "tex.size",        # image dimensions query
-    "tex.levels",      # mip level count query
+    "dquery.size",     # descriptor query: image dimensions (Landing 2)
+    "dquery.levels",   # descriptor query: mip level count
+    "dquery.samples",  # descriptor query: sample count
 ]
 
 # 5.4 Graphics I/O. No VS export instruction in v1 (D-ISA-4): VS outputs
@@ -531,28 +532,39 @@ def enc_shfl_bfly(rd, rs1, rs2, fclass=False):
 # cannot alias interp (0x01), gfxio (0x02), or trace (funct7 0x7F,
 # low5 = 0x1F).
 #
-#   [24:20]  rs2 = x-register holding the 64-bit sampler handle
-#                  (for tex.size: the integer LOD register;
-#                  unused / 0 for tex.levels, tex.fetch, tex.load,
-#                  tex.store)
-#   [19:15]  rs1 = x-register holding the 64-bit image handle
-#   [14:12]  funct3 = op (TEX_F3_* below)
-#   [11:7]   rd  = for sample-class ops, the x-register GROUP BASE:
-#                  coordinates are read from f[base..base+3] and the
-#                  result is written back to f[base..base+3]
-#                  (in-place group). tex.sample.lod / tex.sample.bias
-#                  read the scalar lod/bias from f[base+4].
-#                  tex.store reads its data from f[base+4..base+7]
-#                  (coordinates in f[base..base+3] as for the other
-#                  ops; tex.load likewise takes its texel coordinates
-#                  from f[base..base+3] as bit patterns and writes
-#                  f[base..base+3]). For tex.size / tex.levels /
-#                  tex.samples, rd is the x-register destination
-#                  instead.
+# Landing 2 (SPR redesign, docs/LGPU_SPR_RV32_Design.md section
+# 2.1): the operand model is SPR banks, not the x-register group.
+# The R-format shape is unchanged; the fields are reinterpreted:
 #
-# aux: tex.gather -> component selector 0..3; tex.size/levels ->
-# 0 = size (packed dims), 1 = levels, 2 = samples. All other
-# ops: aux = 0.
+#   [24:20]  rs2 = SOURCE BANK number (0..31); the source spans
+#                  this bank and, when the aux source-second-bank
+#                  flag is set, the next consecutive bank too.
+#   [19:15]  rs1 = x-register holding the image handle (unchanged).
+#                  The sampler handle keeps riding the translator's
+#                  fixed staging register t2 (x7) by convention --
+#                  a staging convention, not an encoding field --
+#                  for the sample-class forms that consume one.
+#   [14:12]  funct3 = op (TEX_F3_* below); funct3 7 is FREE since
+#                  Landing 2 (the size/levels/samples query moved
+#                  to the dquery group, tag 0x08) and is illegal.
+#   [11:7]   rd  = DESTINATION BANK number (0..31); the result
+#                  spans this bank and, when the aux
+#                  dest-second-bank flag is set, the next bank.
+#                  tex.store names no destination: rd is 0 and the
+#                  op creates no outstanding state.
+#
+# Slot layouts inside the banks are the ruled conventions of
+# docs/LGPU_SPR_Slot_Table.md (packed by presence, canonical
+# order), not encoding properties.
+#
+# aux: for the forms whose aux is otherwise free (sample,
+# sample.lod, sample.bias, fetch, load, store), aux bit 0 is the
+# source-second-bank flag and aux bit 1 the dest-second-bank
+# flag. tex.gather keeps aux as the component selector 0..3
+# (slot table section 3): gather's bank counts are fixed at one
+# source bank (implemented subset) and one destination bank by
+# the slot table's bank-usage summary, so its flags are
+# identically 0 and the payload stands.
 TEX_FUNCT5 = 0x03
 
 
@@ -563,17 +575,17 @@ def TEX_FUNCT7(aux):
 
 
 TEX_F3_SAMPLE = 0       # filtered sample, implicit LOD
-TEX_F3_SAMPLE_LOD = 1   # filtered sample, explicit LOD at f[base+4]
-TEX_F3_SAMPLE_BIAS = 2  # filtered sample, LOD bias at f[base+4]
+TEX_F3_SAMPLE_LOD = 1   # filtered sample, explicit LOD (slot table)
+TEX_F3_SAMPLE_BIAS = 2  # filtered sample, LOD bias (slot table)
 TEX_F3_GATHER = 3       # gather one component (aux = component 0..3)
 TEX_F3_FETCH = 4        # integer texel fetch, no filtering/sampler
 TEX_F3_LOAD = 5         # storage-image load
-TEX_F3_STORE = 6        # storage-image store, data at f[base+4..base+7]
-TEX_F3_SIZE = 7         # size/levels query (aux selects)
+TEX_F3_STORE = 6        # storage-image store (data anchored slots 4..7)
+# funct3 7: FREE since Landing 2 (descriptor query -> dquery group).
 
-TEX_AUX_SIZE = 0
-TEX_AUX_LEVELS = 1
-TEX_AUX_SAMPLES = 2
+# aux second-bank flags (forms with a free aux; see header comment).
+TEX_AUX_SRC2 = 1        # source spans a second consecutive bank
+TEX_AUX_DST2 = 2        # destination spans a second consecutive bank
 
 TEX_MNEMONICS = {
     TEX_F3_SAMPLE: "tex.sample",
@@ -583,33 +595,27 @@ TEX_MNEMONICS = {
     TEX_F3_FETCH: "tex.fetch",
     TEX_F3_LOAD: "tex.load",
     TEX_F3_STORE: "tex.store",
-    TEX_F3_SIZE: "tex.size",  # aux selects: LEVELS -> "tex.levels",
-    # SAMPLES -> "tex.samples"
 }
 
 
-def enc_tex(funct3, group_base_or_rd, rs1, rs2, aux=0):
+def enc_tex(funct3, dst_bank, rs1, src_bank, aux=0):
     """Encode one tex-group instruction (see the layout comment above).
 
-    funct3 is a TEX_F3_* op; group_base_or_rd is the x-register group
-    base (sample-class ops) or the x-register destination
-    (tex.size/tex.levels); rs1/rs2 are x-register numbers.
+    funct3 is a TEX_F3_* op; dst_bank is the destination SPR bank
+    (0 for tex.store), rs1 the x-register holding the image
+    handle, src_bank the source SPR bank. aux is the gather
+    component for tex.gather and the TEX_AUX_* second-bank flags
+    for the other forms.
     """
-    if not 0 <= funct3 <= 7:
+    if funct3 not in TEX_MNEMONICS:
         raise ValueError("tex funct3 out of range: %r" % (funct3,))
-    if funct3 == TEX_F3_GATHER:
-        if not 0 <= aux <= 3:
-            raise ValueError("tex.gather component out of range: %r" % (aux,))
-    elif funct3 == TEX_F3_SIZE:
-        if aux not in (TEX_AUX_SIZE, TEX_AUX_LEVELS, TEX_AUX_SAMPLES):
-            raise ValueError("tex.size/levels aux out of range: %r" % (aux,))
-    elif aux != 0:
-        raise ValueError("tex aux must be 0 for funct3 %d" % funct3)
-    for v in (group_base_or_rd, rs1, rs2):
+    if not 0 <= aux <= 3:
+        raise ValueError("tex aux out of range: %r" % (aux,))
+    for v in (dst_bank, rs1, src_bank):
         if not 0 <= v <= 31:
             raise ValueError("tex register field out of range: %r" % (v,))
-    return _r(OP_CUSTOM1, TEX_FUNCT7(aux), funct3, group_base_or_rd,
-              rs1, rs2)
+    return _r(OP_CUSTOM1, TEX_FUNCT7(aux), funct3, dst_bank,
+              rs1, src_bank)
 
 
 def decode(word):
@@ -626,20 +632,16 @@ def decode(word):
         return None
     funct3 = (word >> 12) & 0x7
     aux = (funct7 >> 5) & 0x3
-    mnemonic = TEX_MNEMONICS[funct3]
-    if funct3 == TEX_F3_SIZE and aux == TEX_AUX_LEVELS:
-        mnemonic = "tex.levels"
-    if funct3 == TEX_F3_SIZE and aux == TEX_AUX_SAMPLES:
-        mnemonic = "tex.samples"
     return {
-        "mnemonic": mnemonic,
+        "mnemonic": TEX_MNEMONICS.get(funct3),
         "opcode": OP_CUSTOM1,
         "funct7": funct7,
         "funct3": funct3,
         "aux": aux,
-        "group_base": (word >> 7) & 0x1F,
+        "dst_bank": (word >> 7) & 0x1F,
         "rd": (word >> 7) & 0x1F,
         "rs1": (word >> 15) & 0x1F,
+        "src_bank": (word >> 20) & 0x1F,
         "rs2": (word >> 20) & 0x1F,
     }
 
@@ -657,17 +659,19 @@ def decode(word):
 # funct7 = (aux << 5) | 0x04, aux is 2 bits. Decoder rule:
 # (funct7 & 0x1F) == 0x04 identifies the iatom group.
 #
-#   [24:20]  rs2 = unused / 0 (image atomics take no sampler)
-#   [19:15]  rs1 = x-register holding the 64-bit image handle
+#   [24:20]  rs2 = SOURCE BANK number (Landing 2 bank model, as
+#                  for tex). The iatom source is always exactly
+#                  one bank (slot table section 8), so no
+#                  second-bank flag exists in this group: aux
+#                  keeps its form-selector meaning below.
+#   [19:15]  rs1 = x-register holding the image handle
 #   [14:12]  funct3 = op family (IATOM_F3_* below)
-#   [11:7]   rd  = the x-register GROUP BASE, exactly as for the
-#                  tex group: texel coordinates are read from
-#                  f[base..base+3] as integer bit patterns on the
-#                  descriptor axes (as for tex.store), the value
-#                  operand from f[base+4] and the compare operand
-#                  (compare-exchange forms) from f[base+5]; the
-#                  OLD texel value is written back to f[base]
-#                  (in place, like tex.load's group result).
+#   [11:7]   rd  = DESTINATION BANK number: the OLD texel value
+#                  lands at destination slot 0 (pair at slots
+#                  0..1 for 64-bit forms). Source layout (slot
+#                  table section 8): axis coordinates at slots
+#                  0..2, value at slot 4 (pair 4..5 for 64-bit),
+#                  compare at slot 5 (pair 6..7 for 64-bit).
 #
 # The atomic applies to the FIRST component of the addressed texel
 # (the GLSL / SPIR-V rule for image atomics), at the level the
@@ -737,21 +741,19 @@ IATOM_MNEMONICS = {
 }
 
 
-def enc_iatom(funct3, aux, group_base, rs1, rs2=0):
+def enc_iatom(funct3, aux, dst_bank, rs1, src_bank=0):
     """Encode one iatom-group instruction (see the layout comment
-    above). group_base is the x-register group base; rs1 is the
-    x-register holding the image handle; rs2 is unused and must
-    be 0."""
+    above). dst_bank is the destination SPR bank; rs1 is the
+    x-register holding the image handle; src_bank is the source
+    SPR bank."""
     if (funct3, aux) not in IATOM_MNEMONICS:
         raise ValueError("iatom form out of range: funct3 %r aux %r"
                          % (funct3, aux))
-    if rs2 != 0:
-        raise ValueError("iatom rs2 must be 0: %r" % (rs2,))
-    for v in (group_base, rs1):
+    for v in (dst_bank, rs1, src_bank):
         if not 0 <= v <= 31:
             raise ValueError("iatom register field out of range: %r" % (v,))
-    return _r(OP_CUSTOM1, IATOM_FUNCT7(aux), funct3, group_base,
-              rs1, rs2)
+    return _r(OP_CUSTOM1, IATOM_FUNCT7(aux), funct3, dst_bank,
+              rs1, src_bank)
 
 
 def decode_iatom(word):
@@ -776,9 +778,10 @@ def decode_iatom(word):
         "funct7": funct7,
         "funct3": funct3,
         "aux": aux,
-        "group_base": (word >> 7) & 0x1F,
+        "dst_bank": (word >> 7) & 0x1F,
         "rd": (word >> 7) & 0x1F,
         "rs1": (word >> 15) & 0x1F,
+        "src_bank": (word >> 20) & 0x1F,
         "rs2": (word >> 20) & 0x1F,
     }
 
@@ -795,35 +798,29 @@ def decode_iatom(word):
 # iatom (0x04) and trace (0x7F, low5 = 0x1F) are the pinned
 # allocations there.
 #
-# Operands are tex's, unchanged:
-#   [24:20]  rs2 = x-register holding the 64-bit sampler handle
-#                  (unused / 0 for stex.fetch and stex.load)
-#   [19:15]  rs1 = x-register holding the 64-bit image handle
+# Operands are tex's, under the Landing 2 bank model:
+#   [24:20]  rs2 = SOURCE BANK number, as for tex
+#   [19:15]  rs1 = x-register holding the image handle; the
+#                  sampler handle rides the fixed staging
+#                  register t2 (x7) by convention, as for tex
 #   [14:12]  funct3 = op (STEX_F3_* below), mirroring tex for the
 #                  forms that have sparse variants; there is no
 #                  sparse store or size query, so funct3 6/7 are
 #                  reserved
-#   [11:7]   rd  = the x-register GROUP BASE, as for tex:
-#                  coordinates are read from f[base..base+3] and
-#                  the texel result is written back to
-#                  f[base..base+3] (in-place group);
-#                  stex.sample.lod / stex.sample.bias / stex.fetch
-#                  read the scalar lod/bias/level from f[base+4],
-#                  exactly as their tex forms do; stex.load reads
-#                  its level from f[base+4] as tex.load does.
+#   [11:7]   rd  = DESTINATION BANK number, as for tex. Source
+#                  and destination slot layouts are tex's, slot
+#                  for slot (slot table section 7).
 #
 # aux mirrors tex per funct3: stex.gather -> component selector
-# 0..3; all other ops aux = 0.
+# 0..3; the other forms carry the second-bank flags.
 #
 # The residency result: EVERY stex form writes the per-lane
-# residency code to f[base+4] on completion -- the code the
-# sparse result carries beside the texel (nonzero = resident;
+# residency code to DESTINATION SLOT 4 on completion -- the code
+# the sparse result carries beside the texel (nonzero = resident;
 # codes from several ops combine by AND, the lavapipe NIR
-# convention the lvp lowering pins). The write lands after the
-# op's inputs are consumed, so for the lod/bias/fetch/load forms
-# it overwrites the scalar input the slot carried. Plain tex ops
-# never write f[base+4] as a result; the fifth destination
-# exists only in this group.
+# convention the lvp lowering pins); for stex.gather slot 4
+# carries the per-texel residency bitmask. Plain tex ops never
+# write slot 4; the fifth destination exists only in this group.
 STEX_FUNCT5 = 0x05
 
 
@@ -834,8 +831,8 @@ def STEX_FUNCT7(aux):
 
 
 STEX_F3_SAMPLE = 0       # filtered sparse sample, implicit LOD
-STEX_F3_SAMPLE_LOD = 1   # sparse sample, explicit LOD at f[base+4]
-STEX_F3_SAMPLE_BIAS = 2  # sparse sample, LOD bias at f[base+4]
+STEX_F3_SAMPLE_LOD = 1   # sparse sample, explicit LOD (slot table)
+STEX_F3_SAMPLE_BIAS = 2  # sparse sample, LOD bias (slot table)
 STEX_F3_GATHER = 3       # sparse gather (aux = component 0..3)
 STEX_F3_FETCH = 4        # sparse texel fetch, no filtering/sampler
 STEX_F3_LOAD = 5         # sparse storage-image load
@@ -851,24 +848,21 @@ STEX_MNEMONICS = {
 }
 
 
-def enc_stex(funct3, group_base, rs1, rs2, aux=0):
+def enc_stex(funct3, dst_bank, rs1, src_bank, aux=0):
     """Encode one stex-group instruction (see the layout comment
-    above). group_base is the x-register group base; rs1/rs2 are
-    x-register numbers (rs2 unused / 0 for stex.fetch and
-    stex.load)."""
+    above). dst_bank is the destination SPR bank; rs1 is the
+    x-register holding the image handle; src_bank is the source
+    SPR bank. aux is the gather component for stex.gather and
+    the second-bank flags for the other forms."""
     if funct3 not in STEX_MNEMONICS:
         raise ValueError("stex funct3 out of range: %r" % (funct3,))
-    if funct3 == STEX_F3_GATHER:
-        if not 0 <= aux <= 3:
-            raise ValueError("stex.gather component out of range: %r"
-                             % (aux,))
-    elif aux != 0:
-        raise ValueError("stex aux must be 0 for funct3 %d" % funct3)
-    for v in (group_base, rs1, rs2):
+    if not 0 <= aux <= 3:
+        raise ValueError("stex aux out of range: %r" % (aux,))
+    for v in (dst_bank, rs1, src_bank):
         if not 0 <= v <= 31:
             raise ValueError("stex register field out of range: %r" % (v,))
-    return _r(OP_CUSTOM1, STEX_FUNCT7(aux), funct3, group_base,
-              rs1, rs2)
+    return _r(OP_CUSTOM1, STEX_FUNCT7(aux), funct3, dst_bank,
+              rs1, src_bank)
 
 
 def decode_stex(word):
@@ -892,20 +886,19 @@ def decode_stex(word):
         "funct7": funct7,
         "funct3": funct3,
         "aux": aux,
-        "group_base": (word >> 7) & 0x1F,
+        "dst_bank": (word >> 7) & 0x1F,
         "rd": (word >> 7) & 0x1F,
         "rs1": (word >> 15) & 0x1F,
+        "src_bank": (word >> 20) & 0x1F,
         "rs2": (word >> 20) & 0x1F,
     }
 
 
 # spr transfer group (custom-1): GPR<->SPR bulk transfers for the
 # scratchpad register space (docs/LGPU_SPR_RV32_Design.md section
-# 1.2). Pinned 2026-12-08, ahead of Landing 2 of the SPR redesign:
-# the ENCODING is pinned now; execution is reserved in every
-# executor (the sim interpreters fault the group as an unknown
-# custom-1 funct7; Spike decodes/disassembles it and traps) until
-# Landing 2 gives the transfers semantics.
+# 1.2). Pinned 2026-12-08, ahead of Landing 2 of the SPR redesign;
+# Landing 2 gives the transfers execution semantics in every
+# executor (both sim interpreters and Spike).
 #
 # SPR geometry (design record section 1): 256 registers of 32
 # bits, organized as 32 banks of 8 slots. A transfer names ONE
@@ -1030,7 +1023,7 @@ def decode_sprx(word):
 # spr push/pop group (custom-1): bulk save/restore of SPR banks
 # to/from the per-lane stack in memory (design record section
 # 1.1). Pinned 2026-12-08 with the transfer group above;
-# execution likewise reserved until Landing 2.
+# execution arrives with Landing 2, with the transfer group.
 #
 # funct7 = (aux << 5) | 0x07; decoder rule: (funct7 & 0x1F) ==
 # 0x07 identifies the group (the next free custom-1 low-5 tag
@@ -1107,6 +1100,91 @@ def decode_sprpp(word):
         "aux": aux,
         "bank": (word >> 15) & 0x1F,
         "banks": aux + 1,
+        "rd": (word >> 7) & 0x1F,
+        "rs1": (word >> 15) & 0x1F,
+        "rs2": (word >> 20) & 0x1F,
+    }
+
+
+# dquery group (custom-1): the descriptor-query instruction of
+# design record section 2.4. The size/levels/samples query left
+# the tex group (ruling 7(c), 2026-12-08: a separate instruction
+# with a register result, touching no texels and no SPR banks);
+# its encoding is pinned here as part of Landing 2 preparation,
+# in the same encoding-only style as the SPR groups.
+#
+# funct7 = (aux << 5) | 0x08; decoder rule: (funct7 & 0x1F) ==
+# 0x08 identifies the group. The tag is the next free custom-1
+# low-5 tag after sprpp (0x07); trace's full funct7 0x7F has
+# low5 0x1F and cannot alias it. aux = 0 (reserved).
+#
+#   [24:20]  rs2 = x-register holding the integer lod
+#                  (dquery.size only; ignored otherwise)
+#   [19:15]  rs1 = x-register holding the image handle
+#   [14:12]  funct3 = query (DQUERY_F3_* below; 3..7 reserved)
+#   [11:7]   rd  = result x-register. dquery.size writes the
+#                  packed pair at rd (low word: width |
+#                  height << 16) and rd + 1 (depth |
+#                  levels << 16) -- the packing the retired tex
+#                  SIZE form produced; dquery.levels and
+#                  dquery.samples write the single count at rd.
+DQUERY_FUNCT5 = 0x08
+
+
+def DQUERY_FUNCT7(aux):
+    if not 0 <= aux <= 3:
+        raise ValueError("dquery aux out of range: %r" % (aux,))
+    return (aux << 5) | DQUERY_FUNCT5
+
+
+DQUERY_F3_SIZE = 0
+DQUERY_F3_LEVELS = 1
+DQUERY_F3_SAMPLES = 2
+
+DQUERY_MNEMONICS = {
+    DQUERY_F3_SIZE: "dquery.size",
+    DQUERY_F3_LEVELS: "dquery.levels",
+    DQUERY_F3_SAMPLES: "dquery.samples",
+}
+
+
+def enc_dquery(funct3, rd, rs1, rs2=0):
+    """Encode one dquery-group instruction (see the layout
+    comment above). rd is the result x-register (the pair base
+    for dquery.size); rs1 holds the image handle; rs2 holds the
+    integer lod for dquery.size."""
+    if funct3 not in DQUERY_MNEMONICS:
+        raise ValueError("dquery funct3 out of range: %r" % (funct3,))
+    for v in (rd, rs1, rs2):
+        if not 0 <= v <= 31:
+            raise ValueError("dquery register field out of range: %r" % (v,))
+    return _r(OP_CUSTOM1, DQUERY_FUNCT7(0), funct3, rd, rs1, rs2)
+
+
+def decode_dquery(word):
+    """Decode one 32-bit word. Returns a dict of fields for the
+    dquery group, or None if the word is not one. The mnemonic
+    is None for a reserved funct3 or a nonzero aux.
+
+    Dquery-group identification: opcode == custom-1 and
+    (funct7 & 0x1F) == DQUERY_FUNCT5.
+    """
+    if (word & 0x7F) != OP_CUSTOM1:
+        return None
+    funct7 = (word >> 25) & 0x7F
+    if (funct7 & 0x1F) != DQUERY_FUNCT5:
+        return None
+    funct3 = (word >> 12) & 0x7
+    aux = (funct7 >> 5) & 0x3
+    mnemonic = DQUERY_MNEMONICS.get(funct3)
+    if aux != 0:
+        mnemonic = None
+    return {
+        "mnemonic": mnemonic,
+        "opcode": OP_CUSTOM1,
+        "funct7": funct7,
+        "funct3": funct3,
+        "aux": aux,
         "rd": (word >> 7) & 0x1F,
         "rs1": (word >> 15) & 0x1F,
         "rs2": (word >> 20) & 0x1F,

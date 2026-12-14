@@ -56,18 +56,23 @@ typedef bool (*lp_lgpu_csr_read_fn)(void *opaque, unsigned lane,
 struct lp_lgpu_warp_state;
 
 /* Tex op descriptor handed to the shim's tex callback (S3). The run
- * loop fills the masks from its locals at dispatch; group_base is the
- * x-register group base (sample-class staging and results, and the
- * tex.size/tex.levels destination). group is the
+ * loop fills the masks from its locals at dispatch. group is the
  * funct7 low-5 group tag: LGPU_TEX_FUNCT5 for the tex group,
  * LGPU_IATOM_FUNCT5 for the iatom group (image atomics; pinned
  * 2026-12-07, ruling (a')), LGPU_STEX_FUNCT5 for the stex group
- * (sparse tex/image forms; pinned 2026-12-07). */
+ * (sparse tex/image forms; pinned 2026-12-07), LGPU_DQUERY_FUNCT5
+ * for the descriptor-query group (Landing 2). Landing 2 bank
+ * operand model: for tex/stex/iatom, dst_bank is the rd field
+ * (destination SPR bank) and src_bank the rs2 field (source SPR
+ * bank); for dquery, rd/rs1/rs2 are the result, handle and lod
+ * registers. The sampler handle rides the fixed staging register
+ * x7 (t2) by convention for the sample-class forms. */
 struct lp_lgpu_tex_op {
    unsigned group;
    unsigned funct3;
    unsigned aux;
-   unsigned group_base;
+   unsigned dst_bank;
+   unsigned src_bank;
    unsigned rs1;
    unsigned rs2;
    unsigned rd;
@@ -131,12 +136,32 @@ struct lp_lgpu_mask_frame {
    bool deferred_done;
 };
 
+/* SPR file geometry (Landing 2): 256 registers of 32 bits per
+ * lane, organized as 32 banks of 8 slots (docs/LGPU_SPR_RV32_
+ * Design.md section 1.1). */
+#define LP_LGPU_SPR_BANKS 32
+#define LP_LGPU_SPR_BANK_SLOTS 8
+#define LP_LGPU_SPR_REGS (LP_LGPU_SPR_BANKS * LP_LGPU_SPR_BANK_SLOTS)
+
 struct lp_lgpu_warp_state {
    /* The single integer register file, lane-major (Zfinx family:
     * FP values are bit patterns here — a float in one register, a
     * double in an even-odd register pair, a half in the low 16
     * bits of a register, NaN-boxed). There is no F register file. */
    uint32_t x[LP_LGPU_WARP_WIDTH][32];
+
+   /* The SPR file, lane-major, bank-major within a lane:
+    * spr[l][bank * 8 + slot]. */
+   uint32_t spr[LP_LGPU_WARP_WIDTH][LP_LGPU_SPR_REGS];
+   /* Per-bank outstanding-operation bitmask (design section
+    * 1.4): a set bit names a bank whose tex-class op is in
+    * flight. In this async block model the bit is the SPR
+    * scoreboard: it is set when the shell enqueues the op and
+    * cleared when it installs the response into the bank, and
+    * any instruction that reads or writes a busy bank parks
+    * until the response lands (the design's launch wait and
+    * sync wait, realized by the slice scheduler). */
+   uint32_t spr_busy;
 
    uint32_t initial_mask;          /**< lanes active at warp launch */
    uint32_t initial_dead;          /**< lanes born dead (helpers): they
