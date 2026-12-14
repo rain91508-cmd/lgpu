@@ -339,30 +339,29 @@ field claimed from its reserved words (the M2 header,
 `lgpu_tex_resp`); the block model's TEX has no sparse path and
 produces no codes — the field reads 0 there.
 
-Two further custom-1 groups are **encoding-pinned ahead of
-Landing 2 of the SPR redesign** (2026-12-08;
-docs/LGPU_SPR_RV32_Design.md): the **spr transfer group**
-(funct7 = (aux<<5)|0x06) and the **spr push/pop group**
-(funct7 = (aux<<5)|0x07) — the bulk movers for the scratchpad
-register space (256 registers of 32 bits, 32 banks of 8 slots)
-that the redesign makes the texture unit's operand space. A
-transfer names one bank (`rs1`), a GPR base (the rd field),
-and an 8-bit slot mask split across `rs2` (mask[4:0]) and the
-funct3 position (mask[7:5]): the k-th set mask bit, slots
-counted upward, pairs with GPR[base+k] — the slot side is
-positional, the GPR side dense — popcount(mask) ≤ 4 is
-required (a larger popcount is an illegal encoding), and
-mask = 0 is legal. aux is the form: bit 0 is the direction
-(0 = `spr.st`, GPR → SPR; 1 = `spr.ld`, SPR → GPR) and bit 1
-is the sync form (the move waits until the outstanding
-texture-unit operation writing the named bank has completed;
-in the sync form, mask = 0 is a pure wait on the bank).
-Push/pop save and restore 1 or 2 consecutive banks (aux =
-banks − 1) to and from the per-lane stack: funct3 0 =
-`spr.push`, 1 = `spr.pop`, `rs1` = first bank. **Both groups
-are reserved in every current executor** — they decode and
-disassemble, and trap as illegal instructions; the operand
-model of this section is unchanged until Landing 2.
+Two further custom-1 groups serve the scratchpad register
+space (256 registers of 32 bits, 32 banks of 8 slots) that
+the SPR redesign makes the texture unit's operand space:
+the **spr window switch group** (funct7 = (aux<<5)|0x06) and
+the **spr push/pop group** (funct7 = (aux<<5)|0x07). The
+switch group was the spr transfer group from its 2026-12-08
+pin through Landing 2; **Landing 3 (user ruling 2026-12-14)
+retired the transfers and reused tag 0x06 for the switch**
+(docs/LGPU_SPR_RV32_Design.md §1.2 as amended). All 256 SPR
+words carry absolute names (spr0..spr255); spr0..spr23 alias
+x8..x31 — banks 0–2 are the GPR window's home banks. A
+window of 3 consecutive banks backs x8..x31; the mapped
+triple is per-lane architectural state in CSR `lgpu.sprmap`
+(0x8DA, reset base 0), changed only by `spr.map`: `rs1` =
+target base bank (0..29; 30/31 are illegal), aux bit 0 =
+wait (`spr.map.sync` stalls until the target triple is idle,
+then remaps — a pure wait when the target is the current
+mapping), aux bit 1 = divergent-context marker (translator
+elimination-pass metadata; executors ignore it). Push/pop
+save and restore 1 or 2 consecutive banks (aux = banks − 1)
+to and from the per-lane stack: funct3 0 = `spr.push`, 1 =
+`spr.pop`, `rs1` = first bank; push/pop name banks
+absolutely and are unchanged by Landing 3.
 
 ### 5.4 Graphics I/O
 
@@ -505,7 +504,7 @@ the reservation, bit-level polish is Stage 2 work):
 | custom-1 | f7=(aux<<5)+0x03, f3=0x7 | `tex.size`, `tex.levels`, `tex.samples` (aux distinguishes: 0 = size, 1 = levels, 2 = samples) |
 | custom-1 | f7=(aux<<5)+0x04 | `iatom.*` — image atomic RMW (f3 = op family, aux = form; rs1 = image handle, rs2 = 0, rd = f-group base: coords f[B..B+3], value f[B+4], compare f[B+5], old value out at f[B]) (pinned 2026-12-07, user ruling (a')) |
 | custom-1 | f7=(aux<<5)+0x05 | `stex.*` — sparse tex/image access (f3 mirrors tex: sample, sample.lod, sample.bias, gather, fetch, load; aux mirrors tex per f3; rs1 = image handle, rs2 = sampler handle, rd = f-group base: texel in place at f[B..B+3], residency code out at f[B+4]) (pinned 2026-12-07, user rulings) |
-| custom-1 | f7=(aux<<5)+0x06 | `spr.st` / `spr.ld` (+ `.sync` forms) — GPR↔SPR bulk transfer (aux bit 0 = direction, bit 1 = sync form; rs1 = bank, rd = GPR base, 8-bit slot mask split rs2 = mask[4:0] / f3 = mask[7:5], rank-order pairing, popcount ≤ 4) (encoding pinned 2026-12-08, execution reserved) |
+| custom-1 | f7=(aux<<5)+0x06 | `spr.map` / `spr.map.sync` — SPR window switch (rs1 = target base bank 0..29, 30/31 illegal; aux bit 0 = wait/stall-until-idle, bit 1 = divergent-context marker; window base in CSR lgpu.sprmap 0x8DA) (Landing 3, ruling 2026-12-14; replaces the retired spr.st/spr.ld transfer group of the 2026-12-08 pin) |
 | custom-1 | f7=(aux<<5)+0x07 | `spr.push` / `spr.pop` (f3) — SPR bank save/restore to the per-lane stack (aux = banks − 1: 1 or 2 consecutive banks; rs1 = first bank, rs2/rd = 0) (encoding pinned 2026-12-08, execution reserved) |
 | custom-1 | f7=0x01 | `interp` (mode in imm) |
 | custom-1 | f7=0x02 | `rtwrite`, `zwrite` (f3) |

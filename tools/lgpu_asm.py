@@ -298,15 +298,13 @@ def encode(mn, ops, pc, labels):
         return lgpu_isa.enc_stex(lgpu_isa.STEX_F3_GATHER, BANK(ops[0]),
                                  XREG[ops[1]], BANK(ops[2]),
                                  aux=parse_int(ops[3]))
-    # spr transfer group: spr.st/spr.ld[.sync] bK, xB, mask
-    # (bank, GPR base register name, 8-bit slot-mask immediate).
-    if mn in ("spr.st", "spr.ld", "spr.st.sync", "spr.ld.sync"):
-        aux = {"spr.st": lgpu_isa.SPRX_AUX_ST,
-               "spr.ld": lgpu_isa.SPRX_AUX_LD,
-               "spr.st.sync": lgpu_isa.SPRX_AUX_ST_SYNC,
-               "spr.ld.sync": lgpu_isa.SPRX_AUX_LD_SYNC}[mn]
-        return lgpu_isa.enc_sprx(aux, BANK(ops[0]), XREG[ops[1]],
-                                 parse_int(ops[2]))
+    # spr window switch group (Landing 3): spr.map[.sync] bK --
+    # map the window (x8..x31) onto banks bK..bK+2. The transfer
+    # mnemonics (spr.st/spr.ld[.sync]) are retired with the
+    # transfer group and no longer assemble.
+    if mn in ("spr.map", "spr.map.sync"):
+        return lgpu_isa.enc_sprmap(BANK(ops[0]),
+                                   wait=(mn == "spr.map.sync"))
     # spr push/pop group: spr.push/spr.pop bK, banks (banks = 1 or 2).
     if mn in ("spr.push", "spr.pop"):
         f3 = {"spr.push": lgpu_isa.SPRPP_F3_PUSH,

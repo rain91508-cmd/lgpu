@@ -151,17 +151,29 @@ struct lp_lgpu_warp_state {
    uint32_t x[LP_LGPU_WARP_WIDTH][32];
 
    /* The SPR file, lane-major, bank-major within a lane:
-    * spr[l][bank * 8 + slot]. */
+    * spr[l][bank * 8 + slot]. Landing 3: spr[][] is the
+    * canonical storage and x[l][8..31] is the mapped window
+    * triple's cache (see spr_base below); the flush / load /
+    * sync discipline at the tex, push/pop, switch and install
+    * points lives in lp_lgpu_interp.c and lgpu_sh.c. */
    uint32_t spr[LP_LGPU_WARP_WIDTH][LP_LGPU_SPR_REGS];
    /* Per-bank outstanding-operation bitmask (design section
     * 1.4): a set bit names a bank whose tex-class op is in
     * flight. In this async block model the bit is the SPR
     * scoreboard: it is set when the shell enqueues the op and
-    * cleared when it installs the response into the bank, and
-    * any instruction that reads or writes a busy bank parks
-    * until the response lands (the design's launch wait and
-    * sync wait, realized by the slice scheduler). */
+    * cleared when it installs the response into the bank.
+    * Instructions that address a busy bank through the SPR
+    * operand paths (push/pop, a tex-class launch) or READ a
+    * busy bank through the window park until the response
+    * lands (the design's launch wait and sync wait, realized
+    * by the slice scheduler); a window WRITE to a busy bank
+    * does not park -- the completion install overwrites it
+    * (grill item 2 point 3; see spr_park_needed). */
    uint32_t spr_busy;
+
+   /* Landing 3: per-lane window base bank (CSR lgpu.sprmap,
+    * 0x8DA); reset 0, as the whole state is zero-initialized. */
+   uint8_t spr_base[LP_LGPU_WARP_WIDTH];
 
    uint32_t initial_mask;          /**< lanes active at warp launch */
    uint32_t initial_dead;          /**< lanes born dead (helpers): they

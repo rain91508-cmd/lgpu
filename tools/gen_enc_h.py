@@ -105,17 +105,21 @@ def main():
                "LOAD"):
         lines.append("#define LGPU_STEX_F3_%s %uu" % (_n, getattr(lgpu_isa, "STEX_F3_" + _n)))
     lines.append("")
-    lines.append("/* spr transfer group (custom-1, funct7 = (aux<<5)|LGPU_SPRX_FUNCT5;")
-    lines.append(" * aux = form (bit0 direction: 0 = spr.st GPR->SPR, 1 = spr.ld")
-    lines.append(" * SPR->GPR; bit1 = sync form); the 8-bit slot mask rides in")
-    lines.append(" * rs2 (mask[4:0]) and funct3 (mask[7:5]); rs1 = bank, rd = GPR")
-    lines.append(" * base; popcount(mask) <= 4 required, mask = 0 legal (a pure")
-    lines.append(" * wait in the sync form); pinned 2026-12-08 ahead of Landing 2")
-    lines.append(" * of the SPR redesign (docs/LGPU_SPR_RV32_Design.md); Landing 2")
-    lines.append(" * executes the group in every executor. */")
-    lines.append("#define LGPU_SPRX_FUNCT5 0x%02Xu" % lgpu_isa.SPRX_FUNCT5)
-    for _n in ("ST", "LD", "ST_SYNC", "LD_SYNC"):
-        lines.append("#define LGPU_SPRX_AUX_%s %uu" % (_n, getattr(lgpu_isa, "SPRX_AUX_" + _n)))
+    lines.append("/* spr window switch group (custom-1, funct7 = (aux<<5)|LGPU_SPRS_FUNCT5;")
+    lines.append(" * aux bit0 = wait (1 = spr.map.sync: stall until the target")
+    lines.append(" * triple is idle, then remap; a pure wait when the target is")
+    lines.append(" * the current mapping), aux bit1 = divergent-context marker")
+    lines.append(" * (translator elimination pass only; executors ignore it);")
+    lines.append(" * rs1 = target base bank (0..29 legal, 30/31 trap), funct3 /")
+    lines.append(" * rs2 / rd = 0. Landing 3 (user ruling 2026-12-14): replaces")
+    lines.append(" * and retires the spr transfer group pinned 2026-12-08;")
+    lines.append(" * spr0..spr23 alias x8..x31, the window base is CSR")
+    lines.append(" * LGPU_CSR_SPRMAP (0x8DA). */")
+    lines.append("#define LGPU_SPRS_FUNCT5 0x%02Xu" % lgpu_isa.SPRS_FUNCT5)
+    for _n in ("PLAIN", "WAIT", "DIVERGENT"):
+        lines.append("#define LGPU_SPRS_AUX_%s %uu" % (_n, getattr(lgpu_isa, "SPRS_AUX_" + _n)))
+    lines.append("#define LGPU_SPR_MAP_BASE_MAX %uu" % lgpu_isa.SPR_MAP_BASE_MAX)
+    lines.append("#define LGPU_SPR_WINDOW_BANKS %uu" % lgpu_isa.SPR_WINDOW_BANKS)
     lines.append("#define LGPU_SPR_BANKS %uu" % lgpu_isa.SPR_BANKS)
     lines.append("#define LGPU_SPR_BANK_SLOTS %uu" % lgpu_isa.SPR_BANK_SLOTS)
     lines.append("")
@@ -204,7 +208,8 @@ def main():
         0x8D3: "LGPU_CSR_SAMPLEID", 0x8D4: "LGPU_CSR_FACING",
         0x8D5: "LGPU_CSR_HELPER", 0x8D6: "LGPU_CSR_VERTEXID",
         0x8D7: "LGPU_CSR_INSTANCEID", 0x8D8: "LGPU_CSR_BASEINSTANCE",
-        0x8D9: "LGPU_CSR_VIEWINDEX", 0x8E0: "LGPU_CSR_WARPWIDTH",
+        0x8D9: "LGPU_CSR_VIEWINDEX", 0x8DA: "LGPU_CSR_SPRMAP",
+        0x8E0: "LGPU_CSR_WARPWIDTH",
         0x8E1: "LGPU_CSR_STAGE", 0x8E2: "LGPU_CSR_SLMSIZE",
     }
     for addr in sorted(csr_names):

@@ -101,10 +101,18 @@ CSR_CONFIG = {
     0x8E2: "lgpu.slmsize",    # SLM bytes available to this workgroup
 }
 
+# Mutable architectural state — per-lane. Read-only through Zicsr
+# like every other Xlgpu CSR (any writing CSR form is illegal);
+# the state changes only through its own instruction (Landing 3:
+# the SPR window mapping changes only through spr.map).
+CSR_STATE = {
+    0x8DA: "lgpu.sprmap",     # SPR window base bank (0..29); reset 0
+}
+
 # All Xlgpu CSRs, address -> name.
 CSRS = {}
 for _group in (CSR_IDENTITY_PER_LANE, CSR_IDENTITY_UNIFORM,
-               CSR_GRAPHICS, CSR_CONFIG):
+               CSR_GRAPHICS, CSR_CONFIG, CSR_STATE):
     CSRS.update(_group)
 del _group
 
@@ -894,128 +902,129 @@ def decode_stex(word):
     }
 
 
-# spr transfer group (custom-1): GPR<->SPR bulk transfers for the
-# scratchpad register space (docs/LGPU_SPR_RV32_Design.md section
-# 1.2). Pinned 2026-12-08, ahead of Landing 2 of the SPR redesign;
-# Landing 2 gives the transfers execution semantics in every
-# executor (both sim interpreters and Spike).
+# spr window switch group (custom-1): spr.map / spr.map.sync --
+# the SPR bank-mapping switch of Landing 3 (user ruling
+# 2026-12-14, grill item 1 option A as refined; design record
+# section 1.2 as amended). This group REPLACES the spr transfer
+# group pinned 2026-12-08 and executed in Landing 2: the
+# GPR<->SPR transfer forms (spr.st / spr.ld [.sync]) are
+# RETIRED. Tag 0x06 is reused by the switch; a Landing-2
+# transfer word now decodes as a switch whose base is the old
+# word's bank field. The Python encoder refuses to emit the
+# retired forms (enc_sprx no longer exists).
 #
-# SPR geometry (design record section 1): 256 registers of 32
-# bits, organized as 32 banks of 8 slots. A transfer names ONE
-# bank and moves up to 4 GPRs to/from the bank slots selected by
-# an 8-bit mask, one bit per slot: the k-th set bit of the mask
-# (slots counted upward) pairs with GPR[base + k] -- the slot
-# side is positional, the GPR side is dense. popcount(mask) <= 4
-# is required; a mask with popcount > 4 is an illegal encoding.
-# mask = 0 moves nothing and is legal (in the sync form it is a
-# pure wait on the bank).
+# The mapping design: all 256 SPR words carry absolute names
+# (spr0..spr255); spr0..spr23 alias x8..x31 -- banks 0-2 are
+# the GPR window's home banks by construction. A window of 3
+# consecutive banks backs x8..x31; which banks are mapped is
+# per-lane architectural state in CSR lgpu.sprmap (0x8DA,
+# reset base 0), changed only by this instruction. Ordinary
+# instructions carry no SPR names: code switches before using
+# names outside the current mapping (the switch-before-use
+# contract is the translator's; the executors trap only on
+# the illegal forms below).
 #
 # funct7 = (aux << 5) | 0x06; decoder rule: (funct7 & 0x1F) ==
-# 0x06 identifies the group. The tag is free on custom-1: interp
-# (0x01), gfxio (0x02), tex (0x03), iatom (0x04), stex (0x05) and
-# trace (0x7F, low5 0x1F) are the pinned allocations there.
+# 0x06 identifies the group. The tag's other custom-1
+# allocations: interp (0x01), gfxio (0x02), tex (0x03), iatom
+# (0x04), stex (0x05), spr push/pop (0x07), dquery (0x08) and
+# trace (0x7F, low5 0x1F).
 #
-#   [31:25]  funct7 = (aux << 5) | 0x06; aux is the form:
-#                  bit 0 = direction (0 = spr.st: GPR -> SPR,
-#                                     1 = spr.ld: SPR -> GPR)
-#                  bit 1 = sync (0 = plain form; 1 = sync form --
-#                          the move waits until the outstanding
-#                          texture-unit operation writing the
-#                          named bank has completed, then moves)
-#   [24:20]  rs2 = mask[4:0]
-#   [19:15]  rs1 = bank (0..31)
-#   [14:12]  funct3 = mask[7:5] (immediate payload in the funct3
-#                  position -- the interp / setrecon precedent)
-#   [11:7]   rd  = GPR base (0..31); base + popcount(mask) <= 32
-#                  is required (the dense GPR group may not run
-#                  off the register file)
-SPRX_FUNCT5 = 0x06
+#   [31:25]  funct7 = (aux << 5) | 0x06; aux:
+#                  bit 0 = wait (0 = spr.map, plain form: the
+#                          remap is immediate; 1 = spr.map.sync:
+#                          the switch stalls until every bank
+#                          in the target triple is idle, then
+#                          remaps -- the successor of the sync
+#                          transfer form, and a pure wait when
+#                          the target equals the current mapping;
+#                          grill item 2, ruled 2026-12-14)
+#                  bit 1 = divergent-context marker: set by
+#                          the translator when the switch is
+#                          emitted where execution may not be
+#                          warp-convergent. Executors ignore
+#                          it; the translator's switch-
+#                          elimination pass treats a marked
+#                          switch as poisoning its mapping
+#                          state to unknown.
+#   [24:20]  rs2 = 0 (reserved)
+#   [19:15]  rs1 = target base bank (0..29; the triple is
+#                  base, base+1, base+2, so 30/31 are illegal
+#                  encodings and trap in every executor)
+#   [14:12]  funct3 = 0 (reserved)
+#   [11:7]   rd  = 0 (reserved)
+SPRS_FUNCT5 = 0x06
 
 # SPR geometry (design record section 1).
 SPR_BANKS = 32
 SPR_BANK_SLOTS = 8
 SPR_REGS = SPR_BANKS * SPR_BANK_SLOTS  # 256
 
+# Window geometry (Landing 3): 3 consecutive banks back
+# x8..x31; the largest legal base is 32 - 3 = 29.
+SPR_WINDOW_BANKS = 3
+SPR_MAP_BASE_MAX = SPR_BANKS - SPR_WINDOW_BANKS  # 29
 
-def SPRX_FUNCT7(aux):
+# The mapping CSR (see CSR_STATE): bits [4:0] hold the base.
+LGPU_CSR_SPRMAP = 0x8DA
+
+
+def SPRS_FUNCT7(aux):
     if not 0 <= aux <= 3:
-        raise ValueError("sprx aux out of range: %r" % (aux,))
-    return (aux << 5) | SPRX_FUNCT5
+        raise ValueError("sprs aux out of range: %r" % (aux,))
+    return (aux << 5) | SPRS_FUNCT5
 
 
-SPRX_AUX_ST = 0        # GPR -> SPR, plain form
-SPRX_AUX_LD = 1        # SPR -> GPR, plain form
-SPRX_AUX_ST_SYNC = 2   # GPR -> SPR, sync form
-SPRX_AUX_LD_SYNC = 3   # SPR -> GPR, sync form
+SPRS_AUX_PLAIN = 0       # spr.map
+SPRS_AUX_WAIT = 1        # spr.map.sync (aux bit 0)
+SPRS_AUX_DIVERGENT = 2   # aux bit 1: divergent-context marker
 
-SPRX_MNEMONICS = {
-    SPRX_AUX_ST: "spr.st",
-    SPRX_AUX_LD: "spr.ld",
-    SPRX_AUX_ST_SYNC: "spr.st.sync",
-    SPRX_AUX_LD_SYNC: "spr.ld.sync",
+SPRS_MNEMONICS = {
+    0: "spr.map",
+    1: "spr.map.sync",
 }
 
 
-def _popcount(v):
-    return bin(v).count("1")
+def enc_sprmap(base, wait=False, divergent=False):
+    """Encode one spr window switch (see the layout comment
+    above). base is the target base bank (0..29); wait selects
+    the .sync form; divergent sets the elimination-pass marker
+    (translator-internal; not a source-level form)."""
+    if not 0 <= base <= SPR_MAP_BASE_MAX:
+        raise ValueError("spr.map base out of range: %r" % (base,))
+    aux = (SPRS_AUX_WAIT if wait else 0) | \
+          (SPRS_AUX_DIVERGENT if divergent else 0)
+    return _r(OP_CUSTOM1, SPRS_FUNCT7(aux), 0, 0, base, 0)
 
 
-def enc_sprx(aux, bank, gpr_base, mask):
-    """Encode one spr transfer (see the layout comment above).
-
-    aux is an SPRX_AUX_* form; bank is the SPR bank (0..31);
-    gpr_base is the first GPR of the dense group; mask is the
-    8-bit slot mask (popcount <= 4; mask = 0 is legal)."""
-    if aux not in SPRX_MNEMONICS:
-        raise ValueError("sprx aux out of range: %r" % (aux,))
-    if not 0 <= bank <= 31:
-        raise ValueError("sprx bank out of range: %r" % (bank,))
-    if not 0 <= mask <= 0xFF:
-        raise ValueError("sprx mask out of range: %r" % (mask,))
-    n = _popcount(mask)
-    if n > 4:
-        raise ValueError("sprx mask popcount > 4 (illegal encoding): "
-                         "%#x" % (mask,))
-    if not 0 <= gpr_base <= 31 or gpr_base + n > 32:
-        raise ValueError("sprx GPR group out of range: base %r "
-                         "count %r" % (gpr_base, n))
-    return _r(OP_CUSTOM1, SPRX_FUNCT7(aux), (mask >> 5) & 0x7,
-              gpr_base, bank, mask & 0x1F)
-
-
-def decode_sprx(word):
+def decode_sprmap(word):
     """Decode one 32-bit word. Returns a dict of fields for the
-    spr transfer group, or None if the word is not one. The
-    mnemonic is None for an illegal mask (popcount > 4, or the
-    dense GPR group running off the register file).
+    spr window switch group, or None if the word is not one.
+    The mnemonic is None for an illegal base (> 29).
 
-    Spr-transfer identification: opcode == custom-1 and
-    (funct7 & 0x1F) == SPRX_FUNCT5.
+    Switch identification: opcode == custom-1 and
+    (funct7 & 0x1F) == SPRS_FUNCT5.
     """
     if (word & 0x7F) != OP_CUSTOM1:
         return None
     funct7 = (word >> 25) & 0x7F
-    if (funct7 & 0x1F) != SPRX_FUNCT5:
+    if (funct7 & 0x1F) != SPRS_FUNCT5:
         return None
     aux = (funct7 >> 5) & 0x3
-    mask = (((word >> 12) & 0x7) << 5) | ((word >> 20) & 0x1F)
-    gpr_base = (word >> 7) & 0x1F
-    n = _popcount(mask)
-    legal = n <= 4 and gpr_base + n <= 32
+    base = (word >> 15) & 0x1F
+    legal = base <= SPR_MAP_BASE_MAX
     return {
-        "mnemonic": SPRX_MNEMONICS[aux] if legal else None,
+        "mnemonic": SPRS_MNEMONICS[aux & 1] if legal else None,
         "opcode": OP_CUSTOM1,
         "funct7": funct7,
         "funct3": (word >> 12) & 0x7,
         "aux": aux,
-        "sync": bool(aux & 2),
-        "from_spr": bool(aux & 1),
-        "bank": (word >> 15) & 0x1F,
-        "gpr_base": gpr_base,
-        "mask": mask,
-        "count": n,
-        "rd": gpr_base,
-        "rs1": (word >> 15) & 0x1F,
+        "wait": bool(aux & SPRS_AUX_WAIT),
+        "sync": bool(aux & SPRS_AUX_WAIT),
+        "divergent": bool(aux & SPRS_AUX_DIVERGENT),
+        "base": base,
+        "rd": (word >> 7) & 0x1F,
+        "rs1": base,
         "rs2": (word >> 20) & 0x1F,
     }
 
@@ -1411,11 +1420,11 @@ DECODERS = [
         "decode": decode_iatom,
     },
     {
-        "name": "sprx",
+        "name": "sprmap",
         "opcode": OP_CUSTOM1,
         "funct7_mask": 0x1F,
-        "funct7_value": SPRX_FUNCT5,
-        "decode": decode_sprx,
+        "funct7_value": SPRS_FUNCT5,
+        "decode": decode_sprmap,
     },
     {
         "name": "sprpp",

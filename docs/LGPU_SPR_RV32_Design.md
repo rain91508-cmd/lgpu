@@ -30,14 +30,19 @@ A new architectural register space, the **scratchpad registers (SPR)**:
 
 - **256 registers, each strictly 32 bits wide**, organized as **32 banks of
   8 registers**.
-- Only three kinds of instructions touch SPR:
-  1. GPR↔SPR transfer instructions,
+- What touches SPR:
+  1. ordinary instructions, through the GPR window (§1.2, as amended by
+     Landing 3),
   2. SPR push/pop instructions,
   3. texture-unit instructions (tex, stex, image atomics), as operand
      source and/or destination.
-- **No ALU operations on SPR.** SPR is a staging/scratch space, not a compute
-  register file. Its hardware cost is bounded by its port count (transfer
-  port, push/pop port, texture-unit port), not by operand size.
+- **No ALU operations on SPR storage directly.** SPR is a staging/scratch
+  space, not a compute register file. Its hardware cost is bounded by its
+  port count (window port, push/pop port, texture-unit port), not by
+  operand size. (Landing 3 amendment: an ordinary instruction whose
+  operands are window registers operates on the *window*, whose contents
+  are the mapped banks' — the ALU still has no port to SPR storage
+  itself; see §1.2.)
 - SPR is **shader-managed scratch**: it is *not* preserved by hardware across
   calls. A program that needs SPR contents preserved across a call preserves
   them itself with push/pop. This is what makes a 256-register space
@@ -60,28 +65,75 @@ stack in memory:
 - Lanes masked off by divergence do not participate in a push/pop: their
   stacks and their pointers do not move.
 
-### 1.2 GPR↔SPR transfers
+### 1.2 GPR↔SPR access: the bank-mapping window (Landing 3 amendment)
 
-- A transfer moves **up to 4 GPRs** to/from **4 selected SPRs within one
-  bank**. A transfer never crosses a bank boundary.
-- A **4-bit mask** controls which of the 4 lanes of the transfer actually
-  move; unmasked lanes leave the destination unchanged.
-- Transfers come in **two forms, selected by a sync bit / funct variant**:
-  - **Plain form** — a pure move. Fully generic: usable for any staging or
-    spill purpose, with no synchronization semantics attached.
-  - **Sync form** — waits until the outstanding texture-unit operation
-    writing the named bank has completed, then moves.
-- Synchronization is a property of the transfer *variant*. It is **not** a
-  separate instruction, and it is **not** welded into every transfer: generic
-  scratchpad use pays no synchronization cost and carries no synchronization
-  meaning.
+*This section replaces the transfer design of the 2026-12-08 pin.
+The GPR↔SPR transfer instructions (spr.st / spr.ld, plain and sync
+forms, as executed in Landing 2) are **retired** by the user's
+ruling of 2026-12-14 (grill item 1, option A as refined). Tag
+0x06 is reused by the switch instruction below; the push/pop
+group (§1.1) is unchanged.*
+
+- **Names.** All 256 SPR words carry absolute architectural names,
+  **spr0..spr255**. spr0..spr23 **alias x8..x31** — banks 0–2 are the
+  GPR window's home banks by construction, not a separate register
+  file viewed through one.
+- **The window.** A window of **3 consecutive banks** backs
+  x8..x31: window register x(8+8k+s) is slot s of bank (base+k).
+  Which banks are mapped is **per-lane architectural state** in CSR
+  **`lgpu.sprmap` (0x8DA)**, bits [4:0] holding the base; the reset
+  mapping is base 0. The CSR is read-only through Zicsr like every
+  other Xlgpu CSR (any writing form is illegal); the mapping
+  changes only through the switch instruction.
+- **The switch.** `spr.map` (custom-1, funct7 = (aux<<5)|0x06;
+  rs1 field = target base, 0..29 — 30/31 are illegal and trap)
+  remaps the window to banks base..base+2. aux bit 0 is the wait
+  bit: the **sync form** `spr.map.sync` stalls until every bank in
+  the target triple is idle, then remaps; with the target equal to
+  the current mapping it is a **pure wait**, the successor of the
+  retired mask-0 sync transfer (grill item 2, ruled 2026-12-14).
+  The plain form remaps immediately. aux bit 1 is a
+  divergent-context marker for the translator's elimination pass
+  (below); executors ignore it.
+- **Switch-before-use is a translator contract.** Ordinary
+  instructions carry no SPR names, so an executor has nothing to
+  check: code that uses spr names outside the current mapping must
+  switch first. The executors trap only on the illegal forms
+  (base > 29, and the retired transfer encodings no longer exist
+  as forms — the encoder refuses them).
+- **Compilation strategy (adopted with the design).** The
+  translator always emits a switch before an SPR-name use in its
+  staging sequences, switch and use inside the same
+  clobber-declared asm block, and every staging block restores
+  base 0 before it ends, so code outside staging always runs at
+  the home mapping. A **switch-elimination post-pass** in the
+  translator, running over the final program bytes, replaces a
+  switch with a nop only when the mapping-state dataflow (32
+  bases + unknown; joins meet; entry state base 0) proves the
+  target equals the current mapping **and the switch is the
+  plain form** — a wait-form switch is a synchronization point
+  and is never eliminated (grill item 2). Switches emitted in
+  non-warp-convergent contexts carry the marker bit; the pass
+  treats a marked switch as poisoning the state to unknown. A
+  switch may be eliminated only when the CSR value is provably
+  identical without it, so a shader reading `lgpu.sprmap`
+  observes identical values with the pass on or off.
+- **Racing writes (grill item 2, point 3 — parent-derived,
+  recorded pending any user override).** If a tex operation is
+  launched into an already-mapped bank and the window writes
+  that bank before the operation completes, the **completion
+  write lands last and overwrites the racing write** — the
+  operation owns its destination bank until it completes. A
+  racing read keeps the defined race of §1.3.
 
 ### 1.3 Race semantics (ruled)
 
 - A **plain** read of a bank with an outstanding texture operation returns
   **either the bank's old value or the operation's result** — a defined race
   with exactly two legal outcomes. It never returns a third value.
-- The **sync form is the only ordered read path.** Synchronization is the
+- The **sync form is the only ordered read path** (Landing 3: the
+  `spr.map.sync` wait of §1.2, which stalls until the target banks are
+  idle). Synchronization is the
   program's obligation, the same principle as the standing ruling that
   uninitialized memory is normal in hardware and initialization is the shader
   program's obligation if it needs it.
@@ -97,8 +149,8 @@ stack in memory:
   double-issue case (two operations in flight on one bank) cannot occur.
 - Outstanding state attaches **only to destination banks**: source
   operands are copied out of the source bank at issue (into the texture
-  request record), so a source bank is never pending. A sync transfer on
-  an idle bank is a no-op wait.
+  request record), so a source bank is never pending. A sync switch
+  (`spr.map.sync`, §1.2) naming only idle banks is a no-op wait.
 
 ## 2. Texture-unit operand model
 
@@ -114,6 +166,15 @@ reinterpreted, nothing grows:
 - `rs1` = the handle register (unchanged).
 - `rd` field = the **destination bank** number.
 - `rs2` field = the **source bank** number.
+- The **sampler handle rides in t2 (x7)** at every tex-class
+  instruction. Landing 2 carried this as a translator convention
+  (its judgment call 3, the design having reassigned the rs2
+  field to the source bank without pinning sampler carriage);
+  **grill item 3 (user ruling, 2026-12-14, option A) pins it
+  architecturally**: at any tex, stex, or iatom instruction, the
+  sampler handle is in t2. It is contract now, not convention —
+  recorded here during Landing 3, whose design amendment folds
+  the ruling in; no implementation change was needed.
 - funct7's aux bits = the **"second consecutive bank" flags**, one for the
   source and one for the destination, specified independently.
 - `funct3` = the form (unchanged); the group tag is unchanged.
@@ -121,8 +182,8 @@ reinterpreted, nothing grows:
 Source and destination are each **1 or 2 consecutive banks (8 or 16 slots)**,
 chosen independently per instruction.
 
-The bank is the synchronization domain: the sync transfer form (§1.2) waits
-on the outstanding texture operation that wrote the bank it names (the
+The bank is the synchronization domain: the sync switch form (§1.2) waits
+on the outstanding texture operations that wrote the banks it maps (the
 outstanding-operation rules are in §1.4).
 
 ### 2.2 Slot layouts are conventions, not encodings
@@ -183,7 +244,7 @@ preparation (§7).
 - The **"tex outstanding id" proposal** (each tex instruction carries an
   outstanding id; the bulk transfer carries the same id to sync/wait on) is
   **subsumed**: the destination bank is the synchronization domain and the
-  sync transfer form is the wait mechanism. No separate id field exists.
+  sync switch form is the wait mechanism. No separate id field exists.
 
 ## 3. Base ISA pivot: RV32GC + Zfinx family
 
@@ -295,6 +356,12 @@ operation's semantics. They therefore land separately:
 - **Landing 2 — SPR + texture re-encoding.** The SPR space, transfers
   (plain and sync forms), and push/pop are introduced; tex, stex, and iatom
   move to bank operands per §2.
+- **Landing 3 — bank mapping (added 2026-12-14, after the two-landing
+  plan above closed).** The transfers are retired and replaced by the
+  §1.2 window mapping (spr.map / spr.map.sync, CSR lgpu.sprmap), under
+  the user's 2026-12-14 rulings (grill items 1–3). The tex bank
+  convention renumbers out of the home banks (source 3/4, destination
+  5/6).
 
 **Gates at each landing's close** (unchanged from the CTS program's standing
 discipline):

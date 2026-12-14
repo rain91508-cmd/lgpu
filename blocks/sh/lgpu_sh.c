@@ -689,6 +689,24 @@ static int sh3_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
   return LP_LGPU_TEXCB_ASYNC;
 }
 
+// Landing 3: after an install writes a destination bank in
+// canonical spr, refresh the window cache of the lanes the
+// install wrote, where their current mapping covers the
+// bank. The completion write owns the bank until it lands
+// (grill item 2 point 3): this sync is what makes it
+// overwrite a racing window write in the cache as well as
+// in spr. Lanes the install did not write keep their cache.
+static void sh3_sync_window_bank(struct lp_lgpu_warp_state *w,
+                                 unsigned bank, uint32_t lanes) {
+  for (unsigned l = 0; l < 32; l++) {
+    if (!(lanes & (1u << l))) continue;
+    const unsigned b = w->spr_base[l];
+    if (bank < b || bank > b + 2) continue;
+    for (unsigned sl = 0; sl < 8; sl++)
+      w->x[l][8 + (bank - b) * 8 + sl] = w->spr[l][bank * 8 + sl];
+  }
+}
+
 // Install one TEX response into its owning warp. Responses are
 // consumed only between slices, so the warp's saved exec masks are
 // current: lanes killed or exited since issue are dropped for
@@ -723,6 +741,7 @@ static void sh3_install_response(const struct lgpu_tex_resp *rp) {
     for (unsigned l = 0; l < 32; l++)
       if ((e.part & (1u << l)) && !(gone & (1u << l)))
         w->spr[l][e.base * 8 + 0] = rp->rgba[l][0];
+    sh3_sync_window_bank(w, e.base, e.part & ~gone);
     w->spr_busy &= ~(1u << e.base);
     w->tex_out_stores--;
   } else if (e.group == LGPU_TEX_FUNCT5 &&
@@ -759,6 +778,7 @@ static void sh3_install_response(const struct lgpu_tex_resp *rp) {
           w->spr[l][e.base * 8 + c] = rp->rgba[l][c];
         w->spr[l][e.base * 8 + 4] = rp->residency[l];
       }
+    sh3_sync_window_bank(w, e.base, e.part & ~gone);
     w->spr_busy &= ~(1u << e.base);
     w->tex_out_loads--;
   } else {
@@ -768,6 +788,7 @@ static void sh3_install_response(const struct lgpu_tex_resp *rp) {
       if ((e.part & (1u << l)) && !(gone & (1u << l)))
         for (unsigned c = 0; c < 4; c++)
           w->spr[l][e.base * 8 + c] = rp->rgba[l][c];
+    sh3_sync_window_bank(w, e.base, e.part & ~gone);
     w->spr_busy &= ~(1u << e.base);
     w->tex_out_loads--;
   }

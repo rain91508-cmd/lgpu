@@ -58,8 +58,9 @@ Source, worst case 9 slots (3D array, shadow, min-lod, offset):
 | next… | offset components, one per spatial dimension |
 
 A plain 2D sample stages slots 0–1 (plus slot 2 for the layer in
-array forms) and nothing else — one bank, usually three transfers
-or fewer. Only the everything-at-once case crosses into the
+array forms) and nothing else — one bank, staged through the
+GPR window in a few moves or fewer (Landing 3: staging is
+window moves under spr.map, not transfers). Only the everything-at-once case crosses into the
 second bank.
 
 Destination: §5.

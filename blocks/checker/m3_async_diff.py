@@ -188,30 +188,29 @@ class Asm:
 # ------------------------------------------------------- programs ---
 def prog_two_samples():
     """A: two samples issued back-to-back, independent ALU, then
-    consume both and rtwrite the sum. Landing 2 bank model: the
-    coords stage into SPR source bank 0 with spr.st, the samples
-    target destination banks 2 and 3 (distinct banks, so both
-    ops are outstanding at once -- the per-bank tracking is
-    what makes the pair independent), and the results come back
-    with spr.ld.sync, which is where the consuming park lands."""
+    consume both and rtwrite the sum. Landing 3 bank mapping:
+    spr.map to base 3 makes banks 3/4/5 the window, the coords
+    are written straight into bank 3's slots (x8, x9), the
+    samples target destination banks 5 and 6 (distinct banks,
+    so both ops are outstanding at once -- the per-bank
+    tracking is what makes the pair independent), and a
+    spr.map.sync to base 4 waits for both and puts bank 5 at
+    x16..x19 and bank 6 at x24..x27, which is where the
+    consuming park lands."""
     a = Asm()
-    a.emit(lw(29, 10, 16), lw(7, 10, 20))        # img handle (rs1);
-                                                 # samp handle in
-                                                 # the t2 staging reg
+    a.emit(lw(6, 10, 16), lw(7, 10, 20))         # img handle in t1
+                                                 # (rs1); samp
+                                                 # handle in t2
+    a.emit(isa.enc_sprmap(3))
     a.fconst(8, 10.5 / 64.0).fconst(9, 20.5 / 64.0)
-    a.fconst(10, 0.0).fconst(11, 0.0)
-    a.emit(isa.enc_sprx(0, 0, 8, 0x03))          # u, v -> bank 0 slots 0, 1
-    a.emit(isa.enc_tex(F3_SAMPLE, 2, 29, 0))  # dst bank 2
-    a.fconst(16, 30.5 / 64.0).fconst(17, 40.5 / 64.0)
-    a.fconst(18, 0.0).fconst(19, 0.0)
-    a.emit(isa.enc_sprx(0, 0, 16, 0x03))
-    a.emit(isa.enc_tex(F3_SAMPLE, 3, 29, 0))  # dst bank 3
+    a.emit(isa.enc_tex(F3_SAMPLE, 5, 6, 3))   # dst bank 5
+    a.fconst(8, 30.5 / 64.0).fconst(9, 40.5 / 64.0)
+    a.emit(isa.enc_tex(F3_SAMPLE, 6, 6, 3))   # dst bank 6
     for _ in range(40):                          # independent work
         a.emit(addi(23, 23, 1))
-    a.emit(isa.enc_sprx(3, 2, 8, 0x0F))          # bank 2 -> x8..x11
-    a.emit(isa.enc_sprx(3, 3, 16, 0x0F))         # bank 3 -> x16..x19
-    a.emit(fadd_s(24, 8, 16), fadd_s(25, 9, 17),
-           fadd_s(26, 10, 18), fadd_s(27, 11, 19))
+    a.emit(isa.enc_sprmap(4, wait=True))         # waits banks 4..6
+    a.emit(fadd_s(24, 16, 24), fadd_s(25, 17, 25),
+           fadd_s(26, 18, 26), fadd_s(27, 19, 27))
     a.emit(addi(28, 0, 0), isa.enc_rtwrite(28, 24), isa.enc_endpgm())
     return a.done()
 
@@ -230,18 +229,19 @@ def prog_sibling():
 
 
 def _store_prelude(a, tx, ty, rgba):
-    # Landing 2: axis coords to source bank slots 0/1, the data
-    # anchored at slots 4..7 (slot table section 6); the store
-    # word names no destination bank (rd field 0).
-    a.emit(lw(29, 10, 16))
+    # Landing 3: spr.map to base 3, then the axis coords go to
+    # source bank slots 0/1 (x8, x9) and the data anchored at
+    # slots 4..7 (x12..x15) (slot table section 6); the store
+    # word names no destination bank (rd field 0). The mapping
+    # is restored home before returning.
+    a.emit(lw(6, 10, 16))
+    a.emit(isa.enc_sprmap(3))
     a.li(8, tx)
     a.li(9, ty)
-    a.fconst(10, 0.0).fconst(11, 0.0)
     for i, v in enumerate(rgba):
         a.fconst(12 + i, v)
-    a.emit(isa.enc_sprx(0, 0, 8, 0x03))
-    a.emit(isa.enc_sprx(0, 0, 12, 0xF0))
-    a.emit(isa.enc_tex(F3_STORE, 0, 29, 0))
+    a.emit(isa.enc_tex(F3_STORE, 0, 6, 3))
+    a.emit(isa.enc_sprmap(0))
 
 
 def prog_store_endpgm():
@@ -257,15 +257,16 @@ def prog_store_bar_load():
     a = Asm()
     _store_prelude(a, 9, 3, (0.2, 0.4, 0.6, 0.8))
     a.emit(isa.enc_barwg())
-    a.li(16, 9)
-    a.li(17, 3)
-    a.fconst(18, 0.0).fconst(19, 0.0)
-    # Load: coords to slots 0/1, the level (0, in x18) to slot 2;
-    # results back from destination bank 2 into x16..x19.
-    a.emit(isa.enc_sprx(0, 0, 16, 0x07))
-    a.emit(isa.enc_tex(F3_LOAD, 2, 29, 0))
-    a.emit(isa.enc_sprx(3, 2, 16, 0x0F))
-    a.emit(addi(28, 0, 0), isa.enc_rtwrite(28, 16), isa.enc_endpgm())
+    # Load: spr.map to base 3, coords to slots 0/1 and the
+    # level (0) to slot 2 of bank 3; spr.map.sync waits, and
+    # the results sit in destination bank 5 at x24..x27.
+    a.emit(isa.enc_sprmap(3))
+    a.li(8, 9)
+    a.li(9, 3)
+    a.fconst(10, 0.0)
+    a.emit(isa.enc_tex(F3_LOAD, 5, 6, 3))
+    a.emit(isa.enc_sprmap(3, wait=True))
+    a.emit(addi(28, 0, 0), isa.enc_rtwrite(28, 24), isa.enc_endpgm())
     return a.done()
 
 
@@ -291,17 +292,16 @@ def prog_size9():
 
 def prog_killed_load():
     a = Asm()
-    a.emit(lw(29, 10, 16), lw(7, 10, 20))
+    a.emit(lw(6, 10, 16), lw(7, 10, 20))
+    a.emit(isa.enc_sprmap(3))
     a.fconst(8, 12.5 / 64.0).fconst(9, 12.5 / 64.0)
-    a.fconst(10, 0.0).fconst(11, 0.0)
-    a.emit(isa.enc_sprx(0, 0, 8, 0x03))
-    a.emit(isa.enc_tex(F3_SAMPLE, 2, 29, 0))
+    a.emit(isa.enc_tex(F3_SAMPLE, 5, 6, 3))
     a.emit(isa.enc_kill())
     for _ in range(8):
         a.emit(addi(23, 23, 1))
-    a.emit(isa.enc_sprx(3, 2, 8, 0x0F))
-    a.emit(fadd_s(24, 8, 10), fadd_s(25, 9, 11),
-           fadd_s(26, 10, 10), fadd_s(27, 11, 11))
+    a.emit(isa.enc_sprmap(3, wait=True))
+    a.emit(fadd_s(24, 24, 26), fadd_s(25, 25, 27),
+           fadd_s(26, 26, 26), fadd_s(27, 27, 27))
     a.emit(addi(28, 0, 0), isa.enc_rtwrite(28, 24), isa.enc_endpgm())
     return a.done()
 

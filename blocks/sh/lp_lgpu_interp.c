@@ -867,23 +867,15 @@ insn_access(uint32_t insn, uint32_t *rd_mask, uint32_t *wr_mask)
             rm |= 1u << (rd + cc);
             wm |= 1u << (rd + cc);
          }
-      } else if ((f7 & 0x1F) == LGPU_SPRX_FUNCT5) {
-         /* spr transfers (Landing 2): the GPR side of the dense
-          * rank-order group. spr.st reads the group; spr.ld
-          * writes it. The SPR side is scoreboarded separately
+      } else if ((f7 & 0x1F) == LGPU_SPRS_FUNCT5) {
+         /* spr window switch (Landing 3): the switch rewrites
+          * the whole window, so its GPR write set is x8..x31
+          * and the scoreboard parks it behind any pending
+          * window-register result (dquery / trace) it would
+          * overwrite; it reads no GPR. Its SPR-side hazard
+          * (the wait form) is scoreboarded separately
           * (spr_park_needed). */
-         const unsigned mask = rs2 | (f3 << 5);
-         unsigned cnt = 0;
-         for (unsigned s = 0; s < 8; s++)
-            if (mask & (1u << s))
-               cnt++;
-         uint32_t grp = 0;
-         for (unsigned cc = 0; cc < cnt && rd + cc < 32; cc++)
-            grp |= 1u << (rd + cc);
-         if (f7 & 0x20) /* aux bit0: spr.ld */
-            wm = grp;
-         else
-            rm = grp;
+         wm = 0xFFFFFF00u;
       } else if ((f7 & 0x1F) == LGPU_SPRPP_FUNCT5) {
          /* spr push/pop (Landing 2): the stack pointer is read
           * and written; the SPR side is scoreboarded
@@ -953,19 +945,100 @@ insn_is_drain_point(uint32_t insn)
    return false;
 }
 
-/* SPR scoreboard hazard (Landing 2): true when insn touches a
- * bank with an outstanding tex-class op. spr.ld and spr.st both
- * wait (the block model realizes the design's sync wait and the
- * racy plain read as wait-for-completion -- one of the two
- * legal outcomes of the defined race, and the only one an
- * in-order install can offer); push/pop wait on every bank they
- * name; a tex-class op waits at launch when its source or
- * destination bank is busy (design section 1.4). */
+/* Landing 3 window discipline (swap-on-switch): spr[][] is
+ * the canonical SPR storage and x[l][8..31] is the mapped
+ * triple's cache. Flush a lane's window into spr before every
+ * centralized spr read path (the tex callback's marshaling,
+ * spr.push), reload or sync after every spr write path (the
+ * response install in the shell, spr.pop), and flush + load
+ * across a switch. Ordinary instructions only ever touch x,
+ * so between flush points the cache is the value of the
+ * mapped banks and spr is the value of every other bank.
+ * Flushing or loading a lane that is not executing is
+ * value-preserving, which makes the warp-wide form safe. */
+static void
+spr_flush_lane(struct lp_lgpu_warp_state *w, unsigned l)
+{
+   const unsigned b = w->spr_base[l];
+   for (unsigned i = 0; i < 24; i++)
+      w->spr[l][b * 8 + i] = w->x[l][8 + i];
+}
+
+static void
+spr_load_lane(struct lp_lgpu_warp_state *w, unsigned l)
+{
+   const unsigned b = w->spr_base[l];
+   for (unsigned i = 0; i < 24; i++)
+      w->x[l][8 + i] = w->spr[l][b * 8 + i];
+}
+
+static void
+spr_flush_warp(struct lp_lgpu_warp_state *w)
+{
+   for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++)
+      spr_flush_lane(w, l);
+}
+
+static void
+spr_sync_bank(struct lp_lgpu_warp_state *w, unsigned bank)
+{
+   if (bank >= LP_LGPU_SPR_BANKS)
+      return;
+   for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++) {
+      const unsigned b = w->spr_base[l];
+      if (bank < b || bank > b + 2)
+         continue;
+      for (unsigned s = 0; s < 8; s++)
+         w->x[l][8 + (bank - b) * 8 + s] = w->spr[l][bank * 8 + s];
+   }
+}
+
+/* SPR scoreboard hazard: true when insn touches a bank with
+ * an outstanding tex-class op. Landing 2 form: push/pop wait
+ * on every bank they name; a tex-class op waits at launch when
+ * its source or destination bank is busy (design section
+ * 1.4); a transfer's read of a busy bank waited (the block
+ * model realizes the design's sync wait and the racy plain
+ * read as wait-for-completion -- one of the two legal
+ * outcomes of the defined race, and the only one an in-order
+ * install can offer). Landing 3 form: the switch's wait form
+ * waits on its target triple, and an ordinary instruction
+ * READING a busy bank through the window waits; a window
+ * WRITE to a busy bank does not (the marked point in the
+ * window arm below). */
 static bool
 spr_park_needed(struct lp_lgpu_warp_state *w, uint32_t insn)
 {
    if (!w->spr_busy)
       return false;
+   /* Landing 3 window arm: an instruction whose GPR read set
+    * touches window registers x8..x31 reads the banks mapped
+    * in each lane; if any of those banks has an outstanding
+    * tex op, the warp parks (wait-for-completion, as above).
+    * A WRITE to a busy bank through the window does NOT park:
+    *
+    * *** MARKED POINT -- grill item 2, point 3 (parent-derived
+    * from the ruling, recorded pending any user override):
+    * the outstanding op owns its destination bank until it
+    * completes; the completion install lands last and
+    * overwrites the racing write, in spr and -- through the
+    * install's window sync in lgpu_sh.c -- in the window
+    * cache. To flip the ruling, park on the write set here
+    * as well (extend win_rd to the write mask). *** */
+   {
+      uint32_t rm, wm;
+      insn_access(insn, &rm, &wm);
+      const uint32_t win_rd = rm & 0xFFFFFF00u;  /* x8..x31 reads */
+      if (win_rd) {
+         for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++) {
+            const unsigned b = w->spr_base[l];
+            for (unsigned r = 8; r < 32; r++)
+               if (((win_rd >> r) & 1) &&
+                   ((w->spr_busy >> (b + (r - 8) / 8)) & 1))
+                  return true;
+         }
+      }
+   }
    if ((insn & 0x7F) != OP_CUSTOM1)
       return false;
    const unsigned rd = (insn >> 7) & 0x1F;
@@ -974,8 +1047,22 @@ spr_park_needed(struct lp_lgpu_warp_state *w, uint32_t insn)
    const unsigned rs2 = (insn >> 20) & 0x1F;
    const unsigned f7 = (insn >> 25) & 0x7F;
    const unsigned tag = f7 & 0x1F;
-   if (tag == LGPU_SPRX_FUNCT5)
-      return (w->spr_busy >> rs1) & 1;
+   if (tag == LGPU_SPRS_FUNCT5) {
+      /* Landing 3 switch: only the wait form parks -- it
+       * stalls until every bank in the target triple is idle
+       * (grill item 2; a wait switch to the current base is a
+       * pure wait and parks the same way). The plain form
+       * never parks: its flush of a busy bank is safe because
+       * for a busy bank the cache can differ from spr only by
+       * a racing window write, which the completion install
+       * overwrites in both (marked point above). */
+      if (!(f7 & 0x20))  /* aux bit0: wait form */
+         return false;
+      for (unsigned b = 0; b < 3; b++)
+         if (rs1 + b < 32 && ((w->spr_busy >> (rs1 + b)) & 1))
+            return true;
+      return false;
+   }
    if (tag == LGPU_SPRPP_FUNCT5) {
       const unsigned nb = (f7 >> 5) + 1;
       for (unsigned b = 0; b < nb && rs1 + b < 32; b++)
@@ -1828,8 +1915,16 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             if (!(active & (1u << l)))
                continue;
             uint64_t v;
-            if (!w->csr_read(w->csr_opaque, l, csr, &v))
-               FAULT();
+            if (csr == LGPU_CSR_SPRMAP) {
+               /* Landing 3: the mapping CSR is warp state, not
+                * launch state -- the csr_read callback cannot
+                * see it, so it is served here. (Writing forms
+                * faulted above, as for every Xlgpu CSR.) */
+               v = w->spr_base[l];
+            } else {
+               if (!w->csr_read(w->csr_opaque, l, csr, &v))
+                  FAULT();
+            }
             w->x[l][rd] = v;
          }
          break;
@@ -2023,38 +2118,25 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             }
             break;
          }
-         if ((f7 & 0x1F) == LGPU_SPRX_FUNCT5) {
-            /* spr transfer group (Landing 2): semantics as in
-             * the sim interpreter copy -- rank-order pairing,
-             * popcount > 4 illegal, sync form waits on the bank
-             * (the pre-dispatch scoreboard parks the warp while
-             * the bank is busy, so by dispatch the wait is
-             * satisfied; the bit is cleared defensively). */
-            const unsigned bank = rs1;
-            const unsigned base = rd;
-            const unsigned mask = rs2 | (f3 << 5);
-            const unsigned aux = f7 >> 5;
-            unsigned cnt = 0;
-            for (unsigned s = 0; s < 8; s++)
-               if (mask & (1u << s))
-                  cnt++;
-            if (cnt > 4 || base + cnt > 32)
+         if ((f7 & 0x1F) == LGPU_SPRS_FUNCT5) {
+            /* spr window switch group (Landing 3): semantics
+             * as in the sim interpreter copy -- per active
+             * lane, flush the old window, set the base, load
+             * the new window. The wait form's stall is
+             * realized by the pre-dispatch scoreboard
+             * (spr_park_needed parks the warp while any
+             * target bank is busy), so by dispatch the wait
+             * is satisfied; a wait switch to the current base
+             * is a pure wait (grill item 2). */
+            const unsigned base = rs1;
+            if (base > LGPU_SPR_MAP_BASE_MAX)
                FAULT();
-            if (aux & 2)
-               w->spr_busy &= ~(1u << bank);
             for (unsigned l = 0; l < 32; l++) {
                if (!(active & (1u << l)))
                   continue;
-               unsigned k = 0;
-               for (unsigned s = 0; s < 8; s++) {
-                  if (!(mask & (1u << s)))
-                     continue;
-                  if (aux & 1)
-                     w->x[l][base + k] = w->spr[l][bank * 8 + s];
-                  else
-                     w->spr[l][bank * 8 + s] = w->x[l][base + k];
-                  k++;
-               }
+               spr_flush_lane(w, l);
+               w->spr_base[l] = (uint8_t)base;
+               spr_load_lane(w, l);
             }
             break;
          }
@@ -2070,6 +2152,11 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             if (f3 > LGPU_SPRPP_F3_POP || (f7 >> 5) > 1 ||
                 rd != 0 || rs2 != 0 || bank + nbanks > 32)
                FAULT();
+            /* Landing 3: push reads canonical spr and pop
+             * overwrites it; reconcile the window caches on
+             * both sides (flush warp-wide, reload the
+             * participating lanes). */
+            spr_flush_warp(w);
             const uint32_t part = active & ~dead & ~exited;
             for (unsigned l = 0; l < 32; l++) {
                if (!(part & (1u << l)))
@@ -2095,6 +2182,11 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                      }
                   w->x[l][2] = sp + 32 * nbanks;
                }
+            }
+            for (unsigned l = 0; l < 32; l++) {
+               if (!(part & (1u << l)))
+                  continue;
+               spr_load_lane(w, l);
             }
             break;
          }
@@ -2129,6 +2221,11 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             op.active = active;
             op.dead = dead;
             op.exited = exited;
+            /* Landing 3: the callback marshals source banks
+             * out of canonical spr (lgpu_sh.c), so flush the
+             * window caches first. (On FULL nothing was
+             * posted and the re-issue flushes again.) */
+            spr_flush_warp(w);
             const int trc = w->tex_op(w->tex_opaque, w, &op);
             if (trc == LP_LGPU_TEXCB_FAULT)
                FAULT();
@@ -2164,7 +2261,16 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                   w->tex_out_loads++;
                }
             }
-            /* SYNC: the callback installed the results itself. */
+            /* SYNC: the callback installed the results itself;
+             * Landing 3: refresh the window cache for the
+             * destination bank(s) it wrote (dquery writes x
+             * registers, not banks, and is excluded -- its
+             * dst_bank field carries the result register). */
+            if (trc == LP_LGPU_TEXCB_SYNC &&
+                op.group != LGPU_DQUERY_FUNCT5) {
+               spr_sync_bank(w, op.dst_bank);
+               spr_sync_bank(w, op.dst_bank + 1);
+            }
             break;
          }
          if (f7 == LGPU_TRACE_FUNCT7) {
