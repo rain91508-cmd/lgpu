@@ -312,3 +312,36 @@ pass sets were re-run on it (below).
    the helper's own documented behavior rather than
    changing any model semantic. Flagged here and in the
    landing report for review.
+
+## Addendum (2026-12-14): f16_of_f32 two-copies port
+
+Judgment call 8's interpreter fix landed in the fork copy
+only (mesa-lgpu 4d24b0c). Under the two-copies rule it is
+now ported to the lgpu block-model copy,
+blocks/sh/lp_lgpu_interp.c:
+
+- Pre-port verification: the lgpu copy's f16_of_f32 helper
+  (comment + body) was byte-identical to the fork's pre-fix
+  snapshot (coopmat/snap/lp_lgpu_interp.c.orig) -- the same
+  defect, with no seam differences inside the helper. The
+  lgpu file was snapshotted before editing
+  (coopmat/snap/lp_lgpu_interp_lgpu.c.orig).
+- Port: the identical branch split -- genuine inf/NaN is
+  gated on the f32 exponent field == 0xFF; finite overflow
+  returns sign | 0x7C00. Post-port, the helper is
+  byte-identical to the fork's fixed version, and the
+  full-file diff against the snapshot is exactly the
+  3-line change (one guard line replaced, two lines added).
+- Directed probe (coopmat/port/f16_probe.py: the
+  m3_sfu_diff.py VS_DISPATCH2 pattern driving the real
+  lgpu_sh binary with an fcvt.h.s bundle): 11/11 cases
+  correct. Finite overflow inputs (70000, -70000, 123456)
+  now yield +-inf (0x7C00/0xFC00) where the pre-fix helper
+  produced NaN patterns (0x7E45/0xFE45/0x7F89); genuine
+  inf/NaN behavior is unchanged (qNaN -> 0x7E09, +-inf ->
+  +-inf); controls exact (65504 -> 0x7BFF, 1.5 -> 0x3E00,
+  +-0 -> +-0).
+- Block chain: run_m5.sh from cold (stale m4-runs/m5-runs
+  moved aside) -- ALL M0-M5 GATE RUNS PASSED, exit 0,
+  including the M5 rtquery pixel-exact gate (md5
+  dd9cc4b6..., 0/480,000 mismatched pixels).
