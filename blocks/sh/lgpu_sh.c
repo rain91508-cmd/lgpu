@@ -533,13 +533,17 @@ static void sh3_hard_error(const char *what, const struct sh3_slot *s) {
 // Map one lane's SPR source-bank slots to the request record's
 // JIT coord rows + lod field (Landing 2): the slot-table layout
 // is packed by presence (spatial coords, array layer, lod/level
-// scalar, comparator, offsets), while the fabric record carries
-// the gallivm rows the TEX block's calculating sampler consumes
-// -- the same mapping the sim callback performs, driven by the
-// lane's descriptor target (pipe enum values). The comparator
-// and texel offsets are not carried by the record: they were
-// outside the block TEX intake before this landing too (its
-// sampler takes coords + lod only).
+// scalar, comparator, min-lod, offsets), while the fabric record
+// carries the gallivm rows the TEX block's calculating sampler
+// consumes -- the same mapping the sim callback performs, driven
+// by the lane's descriptor target (pipe enum values). The
+// comparator, the min-lod operand and the texel offsets are not
+// carried by the record: they were outside the block TEX intake
+// before this landing too (its sampler takes coords + lod only).
+// The positions this mapping reads -- the coords and the lod
+// scalar -- precede the min-lod slot in the canonical order, so
+// a staged min-lod (the sampled forms' aux MINLOD flag, ruling
+// 2026-12-14) leaves this derivation undisturbed.
 static void sh3_spr_jit_rows(struct lp_lgpu_warp_state *w, unsigned l,
                              unsigned bank, unsigned target,
                              int has_lod, uint32_t rows[4],

@@ -266,7 +266,8 @@ def encode(mn, ops, pc, labels):
     # bank operand model: tex.<op> bD, xI, bS [, flags] -- bD is the
     # destination SPR bank, xI the x-register holding the image
     # handle, bS the source SPR bank; the optional flags operand is
-    # the aux second-bank flags (bit0 source, bit1 dest). tex.store
+    # the aux flags (bit0 source-second-bank; bit1 min-lod-staged
+    # for the sampled forms). tex.store
     # names no destination (bD ignored, use b0) and takes no flags.
     if mn in ("tex.sample", "tex.sample.lod", "tex.sample.bias",
               "tex.fetch", "tex.load", "tex.store"):

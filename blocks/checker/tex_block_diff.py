@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """tex_block_diff.py -- M2 checker: the S3 directed tex case set
-(38 cases) re-run with sampling executed by the TEX BLOCK through
+re-run with sampling executed by the TEX BLOCK through
 the pinned M2 interface, compared bit-exactly against the sim
 phase's sampling service invoked in-process by an independent
 reference driver (tex_refd.c: descriptor translation re-derived
@@ -218,11 +218,24 @@ def main():
                 time.sleep(0.002)
             raise RuntimeError("response timeout")
 
-        # cases.bin for the reference driver: the 38 sample cases
+        # cases.bin for the reference driver: the sample cases
         # plus the two dquery cases, as lgpu_tex_req records.
+        # Cases carrying a min-lod operand (7th field, 2026-12-14)
+        # are skipped: the pinned fabric tex record carries no
+        # min-lod (block-side carriage deferred with the section-6
+        # record, the comparator/offsets class); their coverage is
+        # the Spike directed suite's. The skip is printed per case.
+        sample_cases = []
+        for case in CASES:
+            case = tuple(case) + (None,) * (7 - len(case))
+            if case[6] is not None:
+                print(f"SKIP (min-lod operand, no block carriage): "
+                      f"{case[0]}")
+            else:
+                sample_cases.append(case[:6])
         case_reqs = []
         rid = 1
-        for (name, is_lod, samp_idx, u, v, lod) in CASES:
+        for (name, is_lod, samp_idx, u, v, lod) in sample_cases:
             f3 = F3_SAMPLE_LOD if is_lod else F3_SAMPLE
             case_reqs.append((name, build_req(
                 rid, f3, 0, 0xFFFFFFFF, 0, samp_idx * 16,
@@ -270,8 +283,8 @@ def main():
                       f"{[hex(x) for x in got]} vs "
                       f"{[hex(x) for x in expv]}")
             # informational: float-oracle agreement (sample cases)
-            if i < len(CASES):
-                _, is_lod, samp_idx, u, v, lod = CASES[i]
+            if i < len(sample_cases):
+                _, is_lod, samp_idx, u, v, lod = sample_cases[i]
                 got = [struct.unpack_from("<I", resp, 16 + 4 * c)[0]
                        for c in range(4)]
                 if got == expected(SAMPLERS[samp_idx], f32(u), f32(v),
@@ -280,7 +293,7 @@ def main():
         print(f"cases: {len(case_reqs) - fails}/{len(case_reqs)} "
               f"bit-exact vs sim service")
         print(f"float-oracle agreement (informational): "
-              f"{oracle_agree}/{len(CASES)}")
+              f"{oracle_agree}/{len(sample_cases)}")
 
         # negatives: each must FAULT (status 1)
         negs = [

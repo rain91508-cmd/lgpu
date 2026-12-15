@@ -175,12 +175,20 @@ reinterpreted, nothing grows:
   sampler handle is in t2. It is contract now, not convention —
   recorded here during Landing 3, whose design amendment folds
   the ruling in; no implementation change was needed.
-- funct7's aux bits = the **"second consecutive bank" flags**, one for the
-  source and one for the destination, specified independently.
+- funct7's aux bits: bit 0 is the source **"second consecutive bank"**
+  flag. Bit 1 was the destination's second-bank flag until the
+  2026-12-14 ruling repurposed it: a tex result is at most 5 slots
+  inside the one destination bank, so a destination never spans two
+  banks; for the sampled forms (sample / sample.lod / sample.bias
+  and their stex mirrors) bit 1 is now the **min-lod-staged** flag --
+  the shader's min-lod operand sits in the source layout after the
+  comparator, before the offsets (slot table). For fetch/load/store
+  the bit keeps its (unreachable) destination-second-bank meaning
+  and is never set.
 - `funct3` = the form (unchanged); the group tag is unchanged.
 
-Source and destination are each **1 or 2 consecutive banks (8 or 16 slots)**,
-chosen independently per instruction.
+The source is **1 or 2 consecutive banks (8 or 16 slots)**;
+the destination is always the one bank (results are at most 5 slots).
 
 The bank is the synchronization domain: the sync switch form (§1.2) waits
 on the outstanding texture operations that wrote the banks it maps (the

@@ -556,8 +556,11 @@ def enc_shfl_bfly(rd, rs1, rs2, fclass=False):
 #                  Landing 2 (the size/levels/samples query moved
 #                  to the dquery group, tag 0x08) and is illegal.
 #   [11:7]   rd  = DESTINATION BANK number (0..31); the result
-#                  spans this bank and, when the aux
-#                  dest-second-bank flag is set, the next bank.
+#                  spans this bank only: a tex result is at
+#                  most 5 slots (4 texel + the stex residency
+#                  code) and never crosses into the next bank,
+#                  so no destination-second-bank flag exists
+#                  (aux bit 1 is scoped per form; see below).
 #                  tex.store names no destination: rd is 0 and the
 #                  op creates no outstanding state.
 #
@@ -567,8 +570,18 @@ def enc_shfl_bfly(rd, rs1, rs2, fclass=False):
 #
 # aux: for the forms whose aux is otherwise free (sample,
 # sample.lod, sample.bias, fetch, load, store), aux bit 0 is the
-# source-second-bank flag and aux bit 1 the dest-second-bank
-# flag. tex.gather keeps aux as the component selector 0..3
+# source-second-bank flag. Aux bit 1 is scoped per form class
+# (user ruling, 2026-12-14): for the sampled forms (sample,
+# sample.lod, sample.bias, and their stex mirrors) it is the
+# min-lod-staged flag -- the shader's min-lod operand is staged
+# in the source layout at the slot-table position after the
+# comparator, before the texel offsets. The bit's original
+# meaning, destination-second-bank, is unreachable for tex:
+# every form's result is at most 5 slots inside the one
+# destination bank, so a destination never spans a second
+# bank; for fetch/load/store the bit keeps that (vacuous)
+# meaning and is never set. tex.gather keeps aux as the
+# component selector 0..3
 # (slot table section 3): gather's bank counts are fixed at one
 # source bank (implemented subset) and one destination bank by
 # the slot table's bank-usage summary, so its flags are
@@ -591,9 +604,15 @@ TEX_F3_LOAD = 5         # storage-image load
 TEX_F3_STORE = 6        # storage-image store (data anchored slots 4..7)
 # funct3 7: FREE since Landing 2 (descriptor query -> dquery group).
 
-# aux second-bank flags (forms with a free aux; see header comment).
+# aux flags (forms with a free aux; see header comment).
 TEX_AUX_SRC2 = 1        # source spans a second consecutive bank
-TEX_AUX_DST2 = 2        # destination spans a second consecutive bank
+# Aux bit 1, scoped per form class (user ruling, 2026-12-14):
+# for the sampled forms it is the min-lod-staged flag. It was
+# pinned as TEX_AUX_DST2, "destination spans a second
+# consecutive bank", until this ruling: that case cannot occur
+# for tex (every result is <= 5 slots inside the one
+# destination bank) and the bit had no consumer anywhere.
+TEX_AUX_MINLOD = 2      # sampled forms: min-lod operand staged
 
 TEX_MNEMONICS = {
     TEX_F3_SAMPLE: "tex.sample",
@@ -612,8 +631,8 @@ def enc_tex(funct3, dst_bank, rs1, src_bank, aux=0):
     funct3 is a TEX_F3_* op; dst_bank is the destination SPR bank
     (0 for tex.store), rs1 the x-register holding the image
     handle, src_bank the source SPR bank. aux is the gather
-    component for tex.gather and the TEX_AUX_* second-bank flags
-    for the other forms.
+    component for tex.gather and the TEX_AUX_* flags (SRC2,
+    plus MINLOD for the sampled forms) for the other forms.
     """
     if funct3 not in TEX_MNEMONICS:
         raise ValueError("tex funct3 out of range: %r" % (funct3,))

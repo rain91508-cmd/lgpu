@@ -73,14 +73,14 @@ def main():
     lines.append("")
     lines.append("/* tex group (custom-1, funct7 = (aux<<5)|LGPU_TEX_FUNCT5; funct3 = op;")
     lines.append(" * Landing 2 bank model: rd = destination SPR bank, rs2 = source SPR")
-    lines.append(" * bank, rs1 = image-handle register; aux = second-bank flags")
+    lines.append(" * bank, rs1 = image-handle register; aux = SRC2 / MINLOD flags")
     lines.append(" * (gather: component selector). funct3 7 freed (dquery group). */")
     lines.append("#define LGPU_TEX_FUNCT5 0x%02Xu" % lgpu_isa.TEX_FUNCT5)
     for _n in ("SAMPLE", "SAMPLE_LOD", "SAMPLE_BIAS", "GATHER", "FETCH",
                "LOAD", "STORE"):
         lines.append("#define LGPU_TEX_F3_%s %uu" % (_n, getattr(lgpu_isa, "TEX_F3_" + _n)))
     lines.append("#define LGPU_TEX_AUX_SRC2 %uu" % lgpu_isa.TEX_AUX_SRC2)
-    lines.append("#define LGPU_TEX_AUX_DST2 %uu" % lgpu_isa.TEX_AUX_DST2)
+    lines.append("#define LGPU_TEX_AUX_MINLOD %uu" % lgpu_isa.TEX_AUX_MINLOD)
     lines.append("")
     lines.append("/* iatom group (custom-1, funct7 = (aux<<5)|LGPU_IATOM_FUNCT5;")
     lines.append(" * funct3 = op family, aux = form within the family;")
