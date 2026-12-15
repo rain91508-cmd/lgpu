@@ -85,6 +85,37 @@ _Static_assert(sizeof(struct lgpu_img_desc) == 32, "img desc size");
 // count) -- the carriage exists so the published table keeps the
 // same shape as the sim's.
 
+// Per-entry sparse side table (gates item 3, ruled 2026-12-14):
+// one lgpu_sparse_side record per image entry, located in GPU
+// space immediately after the sample-stride side table (byte
+// offset img_table_off + img_table_bytes + n_entries * 4). It
+// carries what a sparse entry's tile addressing needs and the
+// 32-byte descriptor has no field for: the tile dimensions in
+// texels, the page index of the entry's base within its
+// resource allocation, and the GPU offset / word count of the
+// entry's residency bitmap (one bit per page of the resource
+// allocation; a texel is resident iff the bit for its full
+// resource offset is set). An all-zero record marks a dense
+// entry. The table builders (lgpu_mem2.c / lgpu_mem4.c)
+// publish it beside the descriptor table, mirroring the sim's
+// img_entry_sparse_* side arrays. No block consumer reads it:
+// block TEX's storage arms gate on tiling == 0 and fault any
+// non-linear entry, no block producer can create a sparse
+// entry (no tiling code is assigned), and the descriptor
+// bytes stay frozen -- the carriage exists so the published
+// table keeps the same shape as the sim's.
+struct lgpu_sparse_side {
+  uint32_t tile_w;        // tile width in texels (0 = dense entry)
+  uint32_t tile_h;        // tile height in texels
+  uint32_t tile_d;        // tile depth in texels
+  uint32_t base_page;     // page index of the entry base in its resource
+  uint32_t bitmap_off;    // GPU offset of the residency bitmap (0 = none)
+  uint32_t bitmap_words;  // residency bitmap length in uint32_t words
+  uint32_t is_3d;         // resource is 3D: z tiles; else z is the layer
+  uint32_t reserved;
+};
+_Static_assert(sizeof(struct lgpu_sparse_side) == 32, "sparse side size");
+
 // Sampler descriptor, 16 bytes. Filter/wrap bytes are pipe enum
 // values (the E-S3-1 pin: wrap CLAMP=1, CLAMP_TO_EDGE=2; mipfilter
 // NONE=2). compare_func: 0 = compare off, else pipe compare func + 1.

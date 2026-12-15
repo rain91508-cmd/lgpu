@@ -267,6 +267,19 @@ static void stage_graphics(const struct lgpu_scene2 *sc) {
   for (uint32_t l = 0; l < n_img; l++) imgstride[l] = 0;
   soff += n_img * sizeof(uint32_t);
 
+  // Per-entry sparse side table (gates item 3, ruled
+  // 2026-12-14): one lgpu_sparse_side record per image entry,
+  // staged immediately after the sample-stride side table and
+  // placed in GPU space immediately after it (position
+  // convention in lgpu_m2.h). Block scenes have no sparse
+  // images, so every record is zero -- the dense-entry mark.
+  struct lgpu_sparse_side *imgsparse =
+      (struct lgpu_sparse_side *)(stage + soff);
+  const uint64_t imgsparse_host_off = LGPU_HOST_OFF_STAGE2B + soff;
+  for (uint32_t l = 0; l < n_img; l++)
+    memset(&imgsparse[l], 0, sizeof(imgsparse[l]));
+  soff += n_img * sizeof(struct lgpu_sparse_side);
+
   struct lgpu_samp_desc *samptab = (struct lgpu_samp_desc *)(stage + soff);
   const uint64_t samptab_host_off = LGPU_HOST_OFF_STAGE2B + soff;
   for (uint32_t i = 0; i < sc->n_samplers; i++) samptab[i] = sc->samplers[i];
@@ -319,6 +332,11 @@ static void stage_graphics(const struct lgpu_scene2 *sc) {
     place(imgstride_host_off,
           LGPU_GPU_OFF_IMGTAB + n_img * sizeof(struct lgpu_img_desc),
           n_img * sizeof(uint32_t), "image sample-stride side table");
+    place(imgsparse_host_off,
+          LGPU_GPU_OFF_IMGTAB + n_img * sizeof(struct lgpu_img_desc) +
+              n_img * sizeof(uint32_t),
+          n_img * sizeof(struct lgpu_sparse_side),
+          "image sparse side table");
     place(samptab_host_off, LGPU_GPU_OFF_SAMPTAB,
           sc->n_samplers * sizeof(struct lgpu_samp_desc), "sampler table");
   }
