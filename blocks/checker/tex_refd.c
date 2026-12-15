@@ -261,10 +261,11 @@ static int exec_req(const struct lgpu_tex_req *rq,
         lod[i] = rq->lod[l];
       }
       /* lp_lgpu_sample_fn takes offsets/ms_index since the fork's
-       * tex_offset unit (successor gates 1); both are read only
-       * under their sample keys, which this daemon never sets. */
+       * tex_offset unit (successor gates 1) and min_lod since the
+       * min-lod gate landing; all three are read only under their
+       * sample keys, which this daemon never sets. */
       groups[g].fn(&groups[g].res, &coords[0][0], lod, NULL, NULL,
-                   &out[0][0]);
+                   NULL, &out[0][0]);
       for (unsigned i = 0; i < 8; i++) {
         if (!(bl & (1u << i))) continue;
         const unsigned l = blk * 8 + i;

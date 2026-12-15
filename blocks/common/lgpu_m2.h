@@ -71,6 +71,20 @@ struct lgpu_img_desc {
 };
 _Static_assert(sizeof(struct lgpu_img_desc) == 32, "img desc size");
 
+// Per-entry sample-stride side table (gates item 2, ruled
+// 2026-12-14): one uint32_t per image entry, located in GPU space
+// immediately after the image descriptor table (byte offset
+// img_table_off + img_table_bytes). It carries the multisample
+// per-sample byte stride the 32-byte descriptor has no field
+// for; 0 marks a single-sample entry. The table builders
+// (lgpu_mem2.c / lgpu_mem4.c) publish it beside the descriptor
+// table, mirroring the sim's img_entry_sample_stride[] side
+// array. No block consumer reads it yet: no block form addresses
+// a multisample image (tex load/store/iatom are outside the
+// block subset, and this descriptor model carries no sample
+// count) -- the carriage exists so the published table keeps the
+// same shape as the sim's.
+
 // Sampler descriptor, 16 bytes. Filter/wrap bytes are pipe enum
 // values (the E-S3-1 pin: wrap CLAMP=1, CLAMP_TO_EDGE=2; mipfilter
 // NONE=2). compare_func: 0 = compare off, else pipe compare func + 1.
