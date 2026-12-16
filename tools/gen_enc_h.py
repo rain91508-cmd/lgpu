@@ -70,6 +70,7 @@ def main():
     lines.append("#define LGPU_GFXIO_FUNCT7 0x%02Xu" % lgpu_isa.GFXIO_FUNCT7)
     lines.append("#define LGPU_RTWRITE_FUNCT3 %uu" % lgpu_isa.RTWRITE_FUNCT3)
     lines.append("#define LGPU_ZWRITE_FUNCT3 %uu" % lgpu_isa.ZWRITE_FUNCT3)
+    lines.append("#define LGPU_FBFETCH_FUNCT3 %uu" % lgpu_isa.FBFETCH_FUNCT3)
     lines.append("")
     lines.append("/* tex group (custom-1, funct7 = (aux<<5)|LGPU_TEX_FUNCT5; funct3 = op;")
     lines.append(" * Landing 2 bank model: rd = destination SPR bank, rs2 = source SPR")

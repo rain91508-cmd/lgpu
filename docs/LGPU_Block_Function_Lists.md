@@ -415,6 +415,20 @@ block shell. One block serves all three stage roles.
     send in a CS warp faults — no TEX in the CS path; the M4
     watch item did not trigger at M5: no LBVH kernel issues a
     tex-class send from a compute context).
+13. Framebuffer-fetch sends (gates item 5, ruled 2026-12-14 —
+    design record; the block pipeline has no subpass execution
+    surface today, see BE (9)): on an `fbfetch` send (gfxio
+    funct3=2), marshal the request — the attachment selector and
+    sample index from the instruction's registers; the fragment
+    position is NOT shader data and is taken from the warp's
+    launch state — post it to BE, and pend the four-word texel
+    group in the scoreboard like other send-class results (item
+    4). The texture unit never sees the framebuffer: no tex send
+    is ever formed for an input attachment. The block
+    interpreter decodes the send (and the scoreboard accounts
+    its register group); with no BE fetch service wired into a
+    block FS launch it faults as an out-of-subset send, exactly
+    as a tex send does in a CS warp (item 12).
 
 ### TEX — samplers (GPU native process, ×cores; `blocks/tex/`)
 
@@ -490,6 +504,31 @@ block shell. One block serves all three stage roles.
    (M2 — D2 interleaves prims, so only the firmware knows a
    tile's last fragment); color **and depth** writeback (M2);
    mark the tile DONE in tileinfo.
+
+**FBFETCH**
+
+9. Framebuffer fetch (gates item 5, ruled 2026-12-14 — design
+   record, ***derived, unexercised*** in the block model): on an
+   SH fetch request (attachment selector + sample index;
+   SH (13)), read the resident tile's attachment texel at the
+   requesting fragment's tile-relative position and return the
+   texel converted per the attachment's format. The Tile SRAM
+   offset is computed here, in BE, from the fragment position
+   and the attachment's residency metadata (texel size,
+   per-sample plane stride, layer offset) — the SRAM stays
+   non-addressable (HW §3.5: only this slice's backends touch
+   it), and residency needs no check: the fragment executes in
+   this slice because its tile is resident here. Cross-subpass
+   reads see the earlier subpass's writes because the tile
+   holds them; a same-draw fetch sees writes committed by
+   earlier fragments at that pixel through the tile's own
+   per-pixel ordering. No block execution surface exists today:
+   the block FS executes captured demo programs and no
+   render-pass / subpass machinery is built block-side, so the
+   function is listed from the ruling and the ISA pin, and the
+   functional sim's fbfetch service (serviced from the draw's
+   render-target state against the memory-resident surface) is
+   the executed form.
 
 ### RT — ray traversal unit (GPU native process, ×cores; `blocks/rt/`)
 

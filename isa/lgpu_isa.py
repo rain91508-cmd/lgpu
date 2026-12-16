@@ -273,14 +273,30 @@ MASKCTL_FUNCT7 = 0x03
 KILL_FUNCT3 = 0
 ENDPGM_FUNCT3 = 1
 
-# rtwrite / zwrite (custom-1, send class): funct7 = 0x02, funct3 selects:
-# 0 = rtwrite, 1 = zwrite. For rtwrite, rs1 names the x-register holding
-# the render-target index and the rd-position field [11:7] names the
-# first of four consecutive x-registers (r, g, b, a). For zwrite the
-# rd-position field names the single x-register holding depth; rs1 = 0.
+# rtwrite / zwrite / fbfetch (custom-1, send class): funct7 = 0x02,
+# funct3 selects: 0 = rtwrite, 1 = zwrite, 2 = fbfetch. For rtwrite,
+# rs1 names the x-register holding the render-target index and the
+# rd-position field [11:7] names the first of four consecutive
+# x-registers (r, g, b, a). For zwrite the rd-position field names the
+# single x-register holding depth; rs1 = 0. fbfetch (gates item 5,
+# ruled 2026-12-14: the dedicated framebuffer-fetch path -- the
+# texture unit never sees the framebuffer) reads the fragment's own
+# texel of a subpass input attachment: rs1 names the x-register
+# holding the attachment selector (the fetch-entry handle the launch
+# published for the shader's subpass slot), rs2 names the x-register
+# holding the sample index (multisample attachments; 0 otherwise),
+# and the rd-position field names the first of four consecutive
+# x-registers receiving the texel. The shader supplies no
+# coordinates: the executor takes the fragment position from its own
+# launch state. In the block model the request goes to the render
+# backend, which reads the slice's Tile SRAM at the fragment's
+# tile-relative position; in the functional sim the same request is
+# serviced from the draw's render-target state against the
+# memory-resident surface.
 GFXIO_FUNCT7 = 0x02
 RTWRITE_FUNCT3 = 0
 ZWRITE_FUNCT3 = 1
+FBFETCH_FUNCT3 = 2
 
 
 def enc_setrecon(offset):
@@ -342,6 +358,13 @@ def enc_zwrite(fbase):
         raise ValueError("zwrite operand out of range")
     return ((GFXIO_FUNCT7 << 25) | (ZWRITE_FUNCT3 << 12)
             | (fbase << 7) | OP_CUSTOM1)
+
+
+def enc_fbfetch(rs1, rs2, fbase):
+    if not 0 <= rs1 <= 31 or not 0 <= rs2 <= 31 or not 0 <= fbase <= 31:
+        raise ValueError("fbfetch operands out of range")
+    return ((GFXIO_FUNCT7 << 25) | (rs2 << 20) | (rs1 << 15)
+            | (FBFETCH_FUNCT3 << 12) | (fbase << 7) | OP_CUSTOM1)
 
 
 # interp (custom-1, send class): funct7 = 0x01 (spec section 8 reserves
