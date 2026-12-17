@@ -489,6 +489,9 @@ struct sh3_texent {
   uint32_t base;   // destination SPR bank (tex/stex/iatom) or
                    // result register rd (dquery)
   uint32_t part;   // participating lanes at issue
+  uint32_t iatom64;  // iatom only: lanes whose descriptor format
+                     // is a 64-bit form (gates item 8); their old
+                     // value installs as the pair at bank slots 0..1
 };
 
 struct sh3_slot {
@@ -631,6 +634,7 @@ static int sh3_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
   const int has_lod = f3 == LGPU_TEX_F3_SAMPLE_LOD ||
                       f3 == LGPU_TEX_F3_SAMPLE_BIAS || is_fetch ||
                       is_load;
+  uint32_t iatom64_mask = 0;
   for (unsigned l = 0; l < 32; l++) {
     rq.img_handle[l] = w->x[l][op->rs1];
     if (is_query) {
@@ -652,7 +656,10 @@ static int sh3_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
       rq.level[l] = w->spr[l][sb * 8 + 7];
     } else if (is_iatom) {
       // Axis coords at slots 0..2, value at slot 4 (rides the
-      // record's lod field, as before), compare at slot 5.
+      // record's lod field, as before), compare at slot 5. For a
+      // 64-bit-format image (gates item 8) slots 4/5 are the
+      // value pair itself (lod = low, level = high; lgpu_m3.h);
+      // note the lane's format for the install width.
       for (unsigned c = 0; c < 4; c++) {
         uint32_t v = w->spr[l][sb * 8 + c];
         memcpy(&rq.coords[l][c], &v, 4);
@@ -660,6 +667,14 @@ static int sh3_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
       uint32_t v = w->spr[l][sb * 8 + 4];
       memcpy(&rq.lod[l], &v, 4);
       rq.level[l] = w->spr[l][sb * 8 + 5];
+      const uint64_t img_h = rq.img_handle[l];
+      if (img_h % 32 == 0 && img_h + 32 <= ds->img_table_bytes) {
+        struct lgpu_img_desc drec;
+        lgpu_bus_read(LGPU_BUS_GPU, ds->img_table_off + img_h,
+                      &drec, sizeof(drec));
+        if (drec.format == 15 || drec.format == 16)
+          iatom64_mask |= 1u << l;
+      }
     } else {
       // Sample-class / fetch / load: JIT rows from the SPR
       // slots, per the lane's descriptor target.
@@ -694,6 +709,7 @@ static int sh3_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
   e->funct3 = f3;
   e->base = is_query ? op->rd : op->dst_bank;
   e->part = part;
+  e->iatom64 = iatom64_mask;
   return LP_LGPU_TEXCB_ASYNC;
 }
 
@@ -741,14 +757,18 @@ static void sh3_install_response(const struct lgpu_tex_resp *rp) {
     // iatom (Landing 2): the old value lands raw at destination
     // bank slot 0 (one word, not the 4-wide sample group); the
     // op retires store-class (it counted in tex_out_stores for
-    // the implicit drains). Block TEX coverage is 32-bit formats
-    // only, so the old value is a single word (rgba[l][0]
-    // carries its bits). Installing clears the bank's busy bit.
+    // the implicit drains). For a 64-bit-format lane (gates
+    // item 8) the old value is the pair rgba[l][0..1] and also
+    // lands at bank slot 1. Installing clears the bank's busy
+    // bit.
     const uint32_t gone = e.part & (w->exec_killed | w->exec_exited);
     stat_add(15, __builtin_popcount(gone));
     for (unsigned l = 0; l < 32; l++)
-      if ((e.part & (1u << l)) && !(gone & (1u << l)))
+      if ((e.part & (1u << l)) && !(gone & (1u << l))) {
         w->spr[l][e.base * 8 + 0] = rp->rgba[l][0];
+        if (e.iatom64 & (1u << l))
+          w->spr[l][e.base * 8 + 1] = rp->rgba[l][1];
+      }
     sh3_sync_window_bank(w, e.base, e.part & ~gone);
     w->spr_busy &= ~(1u << e.base);
     w->tex_out_stores--;

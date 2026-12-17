@@ -165,8 +165,16 @@ static struct tex_entry *tex_synthesize(const struct lgpu_tex_req *rq,
 // the section 5.5 discipline: atomics live where the data is
 // coherent), on the texel's first component. Coverage follows
 // the block's texel-path scope: descriptor format 8 (R32_FLOAT —
-// the only 32-bit scalar format the descriptor table carries),
-// target 2D, level 0 (the handle names the level entry). The
+// the only 32-bit scalar format the descriptor table carries)
+// at RMW width 4, and — gates item 8 — formats 15/16 (R64_UINT /
+// R64_SINT, the 64-bit scalar formats) at width 8, the width in
+// both cases being the format's texel size from the ISA table
+// (lgpu_desc_fmt_texel_bytes, lgpu_m2.h). For the 64-bit form
+// the value pair rides the record's lod (low) and level (high)
+// fields — the compare operand has no accepted form in block
+// coverage, so the pair displaces nothing — and the old value
+// returns as the pair rgba[l][0..1] (lgpu_m3.h). Target 2D,
+// level 0 (the handle names the level entry). The
 // integer AMO forms map onto the bus op set (isub rides ADD with
 // the negated operand); the float forms, the wrap forms and
 // compare-exchange have no bus primitive and fault, as do other
@@ -226,8 +234,10 @@ static int tex_exec_iatom(const struct lgpu_tex_req *rq,
     lgpu_bus_read(LGPU_BUS_GPU, rq->img_table_off + img_h, &drec,
                   sizeof(drec));
     const struct lgpu_img_desc *d = &drec;
-    if (d->format != 8 || d->target != 2 || d->tiling != 0)
+    if (!((d->format == 8 || d->format == 15 || d->format == 16) &&
+          d->target == 2 && d->tiling == 0))
       return LGPU_TEX_FAULT;
+    const unsigned tw = lgpu_desc_fmt_texel_bytes(d->format);
     int32_t x, y;
     memcpy(&x, &rq->coords[l][0], 4);
     memcpy(&y, &rq->coords[l][1], 4);
@@ -235,12 +245,19 @@ static int tex_exec_iatom(const struct lgpu_tex_req *rq,
         (uint32_t)y >= d->height)
       continue;  // out of range: RMW dropped, old value reads 0
     const uint64_t px_off = d->base_va + (uint64_t)y * d->row_stride +
-                            (uint64_t)x * 4;
-    uint32_t operand;
+                            (uint64_t)x * tw;
+    uint64_t operand = 0;
     memcpy(&operand, &rq->lod[l], 4);
-    if (negate) operand = 0u - operand;
-    rp->rgba[l][0] = (uint32_t)lgpu_bus_atomic(LGPU_BUS_GPU, px_off,
-                                               bus_op, 4, operand);
+    if (tw == 8) {
+      uint32_t hi;
+      memcpy(&hi, &rq->level[l], 4);
+      operand |= (uint64_t)hi << 32;
+    }
+    if (negate) operand = 0 - operand;
+    const uint64_t old = lgpu_bus_atomic(LGPU_BUS_GPU, px_off,
+                                         bus_op, tw, operand);
+    rp->rgba[l][0] = (uint32_t)old;
+    if (tw == 8) rp->rgba[l][1] = (uint32_t)(old >> 32);
   }
   return LGPU_TEX_OK;
 }
@@ -251,8 +268,19 @@ static int tex_exec(const struct lgpu_tex_req *rq,
   const unsigned f3 = rq->funct3;
   if (f3 == LGPU_TEX_F3_LOAD || f3 == LGPU_TEX_F3_STORE) {
     // M3 direct texel path (lgpu_m3.h): storage-image load/store
-    // against the level-0 descriptor, format 1 (R8G8B8A8_UNORM),
-    // 2D linear. Coords are integer bit patterns in coords[0..1];
+    // against the level-0 descriptor, 2D linear. Format 1
+    // (R8G8B8A8_UNORM) converts per channel, as before; gates
+    // item 8 adds the raw-move formats 9/13/14/15/16 (R32G32
+    // FLOAT/UINT/SINT, R64 UINT/SINT), for which the sim's pack/
+    // unpack is a verbatim word move, so the texel's words move
+    // raw: load returns them at rgba[l][0..1] with rgba[l][2..3]
+    // zero, store takes them from data words 0/1. The texel size
+    // comes from the ISA table (lgpu_desc_fmt_texel_bytes) for
+    // every accepted format. The R16G16B16A16 family (7, 17-20)
+    // is in DESC_FMT but NOT accepted here: the sim's semantics
+    // for it is per-channel conversion, not a texel move, so it
+    // faults like any other unaccepted format. Coords are
+    // integer bit patterns in coords[0..1];
     // out-of-range lanes drop silently. STORE data unpacks per
     // the M3 marshaling convention; lanes dead at issue do not
     // write (their side effects stopped when they died), while
@@ -270,8 +298,13 @@ static int tex_exec(const struct lgpu_tex_req *rq,
       lgpu_bus_read(LGPU_BUS_GPU, rq->img_table_off + img_h, &drec,
                     sizeof(drec));
       const struct lgpu_img_desc *d = &drec;
-      if (d->format != 1 || d->target != 2 || d->tiling != 0)
+      const int raw = d->format == 9 || d->format == 13 ||
+                      d->format == 14 || d->format == 15 ||
+                      d->format == 16;
+      if (!((d->format == 1 || raw) && d->target == 2 &&
+            d->tiling == 0))
         return LGPU_TEX_FAULT;
+      const unsigned tw = lgpu_desc_fmt_texel_bytes(d->format);
       int32_t x, y;
       memcpy(&x, &rq->coords[l][0], 4);
       memcpy(&y, &rq->coords[l][1], 4);
@@ -279,8 +312,17 @@ static int tex_exec(const struct lgpu_tex_req *rq,
           (uint32_t)y >= d->height)
         continue;
       const uint64_t px_off = d->base_va + (uint64_t)y * d->row_stride +
-                              (uint64_t)x * 4;
+                              (uint64_t)x * tw;
       if (f3 == LGPU_TEX_F3_LOAD) {
+        if (raw) {
+          uint8_t px[8];
+          lgpu_bus_read(LGPU_BUS_GPU, px_off, px, tw);
+          memcpy(&rp->rgba[l][0], px, 4);
+          memcpy(&rp->rgba[l][1], px + 4, 4);
+          rp->rgba[l][2] = 0;
+          rp->rgba[l][3] = 0;
+          continue;
+        }
         uint8_t px[4];
         lgpu_bus_read(LGPU_BUS_GPU, px_off, px, sizeof(px));
         for (unsigned c = 0; c < 4; c++) {
@@ -291,6 +333,13 @@ static int tex_exec(const struct lgpu_tex_req *rq,
           memcpy(&rp->rgba[l][c], &vb, 4);
         }
       } else {
+        if (raw) {
+          uint8_t px[8];
+          memcpy(px, &rq->coords[l][2], 4);
+          memcpy(px + 4, &rq->coords[l][3], 4);
+          lgpu_bus_write(LGPU_BUS_GPU, px_off, px, tw);
+          continue;
+        }
         float data[4];
         data[0] = rq->coords[l][2];
         data[1] = rq->coords[l][3];

@@ -64,12 +64,35 @@ struct lgpu_img_desc {
   uint32_t width;
   uint32_t height;
   uint32_t depth;
-  uint8_t format;    // isa DESC_FMT_* (1 = R8G8B8A8_UNORM)
+  uint8_t format;    // isa DESC_FMT_* (1 = R8G8B8A8_UNORM;
+                     // texel sizes in lgpu_desc_fmt_texel_bytes)
   uint8_t target;    // pipe target (2 = PIPE_TEXTURE_2D)
   uint8_t tiling;    // 0 = linear
   uint8_t levels;    // total levels of the image (in every entry)
 };
 _Static_assert(sizeof(struct lgpu_img_desc) == 32, "img desc size");
+
+// Texel size in bytes per DESC_FMT code (gates item 8, ruling
+// 12A): the block-side mirror of isa/lgpu_isa.py
+// DESC_FMT_TEXEL_BYTES, the single source -- the values here are
+// that table transcribed, and the two must move together. Block
+// TEX's load/store/iatom arms take their texel size from this
+// table, never a hardcoded width. Index 0 (DESC_FMT_NONE) is 0.
+static inline unsigned lgpu_desc_fmt_texel_bytes(uint8_t fmt) {
+  static const uint8_t tab[21] = {
+      0,                 // 0 NONE
+      4, 4, 4, 4,        // 1-4 R8G8B8A8/B8G8R8A8 UNORM/SRGB
+      1, 2,              // 5 R8_UNORM, 6 R8G8_UNORM
+      8,                 // 7 R16G16B16A16_FLOAT
+      4, 8, 16,          // 8 R32_FLOAT, 9 R32G32_FLOAT,
+                         // 10 R32G32B32A32_FLOAT
+      4, 4,              // 11 R8G8B8A8_SNORM, 12 D32_SFLOAT
+      8, 8, 8, 8,        // 13 R32G32_UINT, 14 R32G32_SINT,
+                         // 15 R64_UINT, 16 R64_SINT
+      8, 8, 8, 8,        // 17-20 R16G16B16A16 UINT/SINT/UNORM/SNORM
+  };
+  return fmt < 21 ? tab[fmt] : 0;
+}
 
 // Per-entry sample-stride side table (gates item 2, ruled
 // 2026-12-14): one uint32_t per image entry, located in GPU space

@@ -1548,6 +1548,54 @@ DESC_FMT_R32G32_FLOAT = 9
 DESC_FMT_R32G32B32A32_FLOAT = 10
 DESC_FMT_R8G8B8A8_SNORM = 11
 DESC_FMT_D32_SFLOAT = 12
+# The 64-bit formats the sim actually implements for storage/atomic
+# use (gates item 8, ruling 12A, 2026-12-14): enumerated from the
+# sim's own format handling -- llvmpipe's storage-image list
+# (lp_storage_image_format_supported, lp_screen.c), gated by
+# lp_storage_render_image_format_supported on the shader-image
+# binding and surfaced as VK STORAGE_IMAGE_BIT by lvp_formats.c.
+# NOT the whole Vulkan 64-bit family: R64_SFLOAT is absent from
+# that list, and the R16G16B16A16 USCALED/SSCALED forms are absent
+# and separately rejected as scaled formats for image bindings.
+DESC_FMT_R32G32_UINT = 13
+DESC_FMT_R32G32_SINT = 14
+DESC_FMT_R64_UINT = 15
+DESC_FMT_R64_SINT = 16
+DESC_FMT_R16G16B16A16_UINT = 17
+DESC_FMT_R16G16B16A16_SINT = 18
+DESC_FMT_R16G16B16A16_UNORM = 19
+DESC_FMT_R16G16B16A16_SNORM = 20
+
+# Texel size in bytes for every DESC_FMT code -- the single source
+# (gates item 8, ruling 12A): the block TEX load/store/iatom arms
+# take their texel size from this column, never a hardcoded width.
+# A code's size is the format's full texel footprint (channels
+# packed, no padding), matching util_format_get_blocksize() of the
+# corresponding pipe format.
+DESC_FMT_TEXEL_BYTES = {
+    DESC_FMT_NONE: 0,
+    DESC_FMT_R8G8B8A8_UNORM: 4,
+    DESC_FMT_R8G8B8A8_SRGB: 4,
+    DESC_FMT_B8G8R8A8_UNORM: 4,
+    DESC_FMT_B8G8R8A8_SRGB: 4,
+    DESC_FMT_R8_UNORM: 1,
+    DESC_FMT_R8G8_UNORM: 2,
+    DESC_FMT_R16G16B16A16_FLOAT: 8,
+    DESC_FMT_R32_FLOAT: 4,
+    DESC_FMT_R32G32_FLOAT: 8,
+    DESC_FMT_R32G32B32A32_FLOAT: 16,
+    DESC_FMT_R8G8B8A8_SNORM: 4,
+    DESC_FMT_D32_SFLOAT: 4,
+    DESC_FMT_R32G32_UINT: 8,
+    DESC_FMT_R32G32_SINT: 8,
+    DESC_FMT_R64_UINT: 8,
+    DESC_FMT_R64_SINT: 8,
+    DESC_FMT_R16G16B16A16_UINT: 8,
+    DESC_FMT_R16G16B16A16_SINT: 8,
+    DESC_FMT_R16G16B16A16_UNORM: 8,
+    DESC_FMT_R16G16B16A16_SNORM: 8,
+}
+assert sorted(DESC_FMT_TEXEL_BYTES) == list(range(21))
 
 # Texture targets: the gallium pipe_texture_target values verbatim
 # (src/gallium/include/pipe/p_defines.h, verified 2026-11-28). This

@@ -123,9 +123,17 @@ _Static_assert(sizeof(struct lgpu_draw_state3_ext) == 32,
 // executes LOAD/STORE directly against the level-0 descriptor for
 // format 1 (R8G8B8A8_UNORM) images: LOAD returns byte/255.0f per
 // channel (the fetch conversion), STORE writes
-// round(clamp(v,0,1)*255) per channel. Out-of-range lanes are
-// dropped (no fault, no write). Other formats fault, as do
-// misaligned / out-of-table handles (D-ISA-13, as for all ops).
+// round(clamp(v,0,1)*255) per channel. Gates item 8 adds the
+// raw-move formats 9/13/14/15/16 (R32G32 FLOAT/UINT/SINT, R64
+// UINT/SINT): the texel's 8 bytes move raw -- LOAD returns the
+// two texel words at rgba[l][0..1] (rgba[l][2..3] zero), STORE
+// takes data words 0/1 -- with the texel size taken from the ISA
+// table (lgpu_desc_fmt_texel_bytes, lgpu_m2.h) for every accepted
+// format. The R16G16B16A16 family (DESC_FMT 7, 17-20) is not
+// accepted: its semantics is per-channel conversion, not a texel
+// move. Out-of-range lanes are dropped (no fault, no write).
+// Other formats fault, as do misaligned / out-of-table handles
+// (D-ISA-13, as for all ops).
 
 //   IATOM (the iatom group, pinned 2026-12-07): the request's
 //   group field carries LGPU_IATOM_FUNCT5 (tex-group requests
@@ -143,6 +151,15 @@ _Static_assert(sizeof(struct lgpu_draw_state3_ext) == 32,
 //   compare-exchange have no bus primitive and fault, as do
 //   other formats/targets — out of coverage, like LOAD/STORE on
 //   a non-format-1 image.
+//   Gates item 8 (2026-12-16): the 64-bit scalar formats 15/16
+//   (R64_UINT / R64_SINT) join the arm at RMW width 8 (the
+//   format's texel size from the ISA table). For the 64-bit
+//   form, lod and level carry the value pair itself (f[B+4] low,
+//   f[B+5] high) — compare-exchange has no accepted form in
+//   block coverage, so the pair displaces nothing — and the
+//   response's rgba[l][0..1] carry the old texel's low/high
+//   words; SH installs both at destination bank slots 0..1 for
+//   lanes whose descriptor names a 64-bit format.
 //
 // ------------------------------------------------------------ M3 statistics
 // SH block (stats block LGPU_BLK_SH), beyond the M1/M2 slots

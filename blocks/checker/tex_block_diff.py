@@ -181,6 +181,29 @@ def main():
                          s["mip_filter"], 0, 0,
                          s["lod_bias"], s["min_lod_x16"],
                          s["max_lod_x16"], 0, 0)
+    # gates item 8: a second descriptor table + texel region for
+    # the DESC_FMT 64-bit storage cases. 4x2 texels of 8 bytes,
+    # row_stride 32, one entry per format; the pattern gives every
+    # texel distinct low/high halves and makes adjacent texels
+    # differ in both halves, so a 4-byte texel assumption (in
+    # addressing or in the move) cannot pass silently.
+    OFF_STODATA = 0x3100000
+    OFF_STOTAB = 0x3180000
+    STO_FMTS = [9, 13, 14, 15, 16, 17, 7, 8]
+
+    def sto_lo(t):
+        return 0xA5000000 | (t << 12) | 0x03C
+
+    def sto_hi(t):
+        return 0x5A000000 | ((7 - t) << 12) | 0xC30
+
+    for e, fmt in enumerate(STO_FMTS):
+        base = OFF_STODATA + e * 64
+        for t in range(8):
+            struct.pack_into("<II", gpu, base + t * 8,
+                             sto_lo(t), sto_hi(t))
+        struct.pack_into("<QIIIII4B", gpu, OFF_STOTAB + 32 * e,
+                         base, 32, 64, 4, 2, 1, fmt, 2, 0, 1)
     # tunnel bindings (committed before the block launches)
     write_bindings(gpu, reg, {TUN_TEX_REQ: (BLK_SH, BLK_TEX, 16),
                               TUN_TEX_RESP: (BLK_TEX, BLK_SH, 16)})
@@ -399,6 +422,152 @@ def main():
               f"{'OK' if load_ok else 'FAIL vs ' + str([hex(x) for x in exp_load])}")
         if not load_ok:
             fails += 1
+        # ---- gates item 8: DESC_FMT 64-bit storage coverage ----
+        # Expectations are computed here from the pattern this
+        # driver published (the reference driver faults LOAD/STORE
+        # by design -- the direct texel path is not its scope).
+        F3_STORE = 6
+        GROUP_IATOM = 4
+        IA_ADD, IA_SUB, IA_MIN, IA_XCHG = 0, 1, 2, 7
+
+        def build_sreq(rid_, funct3, aux, group, entry, c, lodv,
+                       levelv, active=0xFFFFFFFF):
+            b = bytearray(REQ_SIZE)
+            struct.pack_into("<IIII", b, 0, 1, funct3, aux, group)
+            struct.pack_into("<Q", b, 16, rid_)
+            struct.pack_into("<QQ", b, 24, OFF_STOTAB, OFF_SAMPTAB)
+            struct.pack_into("<II", b, 40, len(STO_FMTS) * 32,
+                             len(SAMPLERS) * 16)
+            struct.pack_into("<II", b, 48, active, 0)
+            for l in range(32):
+                struct.pack_into("<Q", b, 56 + 8 * l, entry * 32)
+                struct.pack_into("<IIII", b, 568 + 16 * l,
+                                 c[0] & 0xFFFFFFFF, c[1] & 0xFFFFFFFF,
+                                 c[2], c[3])
+                struct.pack_into("<I", b, 1080 + 4 * l, lodv)
+                struct.pack_into("<I", b, 1208 + 4 * l, levelv)
+            return bytes(b)
+
+        def rstat(resp):
+            return struct.unpack_from("<I", resp, 8)[0]
+
+        def rrgba(resp, l=0):
+            return [struct.unpack_from("<I", resp,
+                                       16 + 16 * l + 4 * cc)[0]
+                    for cc in range(4)]
+
+        def sto_texel(e, t):
+            gm.seek(OFF_STODATA + e * 64 + t * 8)
+            return struct.unpack("<II", gm.read(8))
+
+        def sto_image(e):
+            gm.seek(OFF_STODATA + e * 64)
+            return gm.read(64)
+
+        srid = [9000]
+
+        def sreq(*a):
+            srid[0] += 1
+            return post(build_sreq(srid[0], *a))
+
+        def check(name, ok, extra=""):
+            print(f"item8 {name}: {'OK' if ok else 'FAIL ' + extra}")
+            if not ok:
+                fails_inc[0] += 1
+
+        fails_inc = [0]
+        # load/store on the raw-move formats {9, 13, 14, 15, 16}
+        for e in range(5):
+            fmt = STO_FMTS[e]
+            r = sreq(F3_LOAD, 0, 0, e, (3, 1, 0, 0), 0, 0)
+            check(f"fmt{fmt} load (3,1)",
+                  rstat(r) == 0 and
+                  rrgba(r) == [sto_lo(7), sto_hi(7), 0, 0],
+                  str([hex(x) for x in rrgba(r)]))
+            r = sreq(F3_LOAD, 0, 0, e, (0, 0, 0, 0), 0, 0)
+            check(f"fmt{fmt} load (0,0)",
+                  rstat(r) == 0 and
+                  rrgba(r) == [sto_lo(0), sto_hi(0), 0, 0])
+            before = sto_image(e)
+            r = sreq(F3_STORE, 0, 0, e,
+                     (1, 0, 0xDEADBEEF, 0x12345678),
+                     0xFFFFFFFF, 0xEEEEEEEE)
+            check(f"fmt{fmt} store (1,0)",
+                  rstat(r) == 0 and
+                  sto_texel(e, 1) == (0xDEADBEEF, 0x12345678) and
+                  sto_texel(e, 0) == (sto_lo(0), sto_hi(0)) and
+                  sto_texel(e, 2) == (sto_lo(2), sto_hi(2)))
+            r = sreq(F3_LOAD, 0, 0, e, (1, 0, 0, 0), 0, 0)
+            check(f"fmt{fmt} load-back (1,0)",
+                  rstat(r) == 0 and
+                  rrgba(r) == [0xDEADBEEF, 0x12345678, 0, 0])
+            img_now = sto_image(e)
+            r = sreq(F3_STORE, 0, 0, e,
+                     (4, 0, 0x11111111, 0x22222222), 0, 0)
+            check(f"fmt{fmt} store OOB dropped",
+                  rstat(r) == 0 and sto_image(e) == img_now)
+            r = sreq(F3_LOAD, 0, 0, e, (4, 0, 0, 0), 0, 0)
+            check(f"fmt{fmt} load OOB zero",
+                  rstat(r) == 0 and rrgba(r) == [0, 0, 0, 0])
+            _ = before
+        # iatom: 64-bit forms (entries 3/4), 32-bit control
+        # (entry 7). The RMW is per-lane in the record model, so
+        # the iatom cases run with a single active lane -- a full
+        # mask would apply the RMW 32 times at the same texel.
+        r = sreq(F3_STORE, 0, 0, 3, (2, 0, 0xFFFFFFFF, 0x00000002),
+                 0, 0)
+        r = sreq(IA_ADD, 0, GROUP_IATOM, 3, (2, 0, 0, 0), 2, 0, 1)
+        check("iatom64 add carry", rstat(r) == 0 and
+              rrgba(r)[:2] == [0xFFFFFFFF, 0x00000002] and
+              sto_texel(3, 2) == (0x00000001, 0x00000003),
+              str([hex(x) for x in rrgba(r)]))
+        r = sreq(IA_XCHG, 0, GROUP_IATOM, 3, (2, 0, 0, 0),
+                 0xAAAAAAAA, 0xBBBBBBBB, 1)
+        check("iatom64 xchg", rstat(r) == 0 and
+              rrgba(r)[:2] == [0x00000001, 0x00000003] and
+              sto_texel(3, 2) == (0xAAAAAAAA, 0xBBBBBBBB))
+        r = sreq(F3_STORE, 0, 0, 4, (0, 1, 0xFFFFFFFB, 0xFFFFFFFF),
+                 0, 0)
+        r = sreq(IA_MIN, 0, GROUP_IATOM, 4, (0, 1, 0, 0), 3, 0, 1)
+        check("iatom64 smin keep", rstat(r) == 0 and
+              rrgba(r)[:2] == [0xFFFFFFFB, 0xFFFFFFFF] and
+              sto_texel(4, 4) == (0xFFFFFFFB, 0xFFFFFFFF))
+        r = sreq(IA_MIN, 0, GROUP_IATOM, 4, (0, 1, 0, 0),
+                 0xFFFFFFF7, 0xFFFFFFFF, 1)
+        check("iatom64 smin take", rstat(r) == 0 and
+              rrgba(r)[:2] == [0xFFFFFFFB, 0xFFFFFFFF] and
+              sto_texel(4, 4) == (0xFFFFFFF7, 0xFFFFFFFF))
+        r = sreq(F3_STORE, 0, 0, 3, (1, 1, 5, 0), 0, 0)
+        r = sreq(IA_SUB, 0, GROUP_IATOM, 3, (1, 1, 0, 0), 7, 0, 1)
+        check("iatom64 sub borrow", rstat(r) == 0 and
+              rrgba(r)[:2] == [5, 0] and
+              sto_texel(3, 5) == (0xFFFFFFFE, 0xFFFFFFFF))
+        r = sreq(IA_ADD, 0, GROUP_IATOM, 7, (0, 0, 0, 0),
+                 0x11111111, 0x99999999, 1)
+        check("iatom32 control", rstat(r) == 0 and
+              rrgba(r)[0] == sto_lo(0) and
+              sto_texel(7, 0) == ((sto_lo(0) + 0x11111111) &
+                                  0xFFFFFFFF, sto_hi(0)))
+        img3 = sto_image(3)
+        r = sreq(IA_ADD, 0, GROUP_IATOM, 3, (4, 0, 0, 0), 1, 0, 1)
+        check("iatom64 OOB dropped", rstat(r) == 0 and
+              rrgba(r)[:2] == [0, 0] and sto_image(3) == img3)
+        # negatives: each must FAULT (status 1)
+        for name, rq in [
+            ("load fmt17", (F3_LOAD, 0, 0, 5, (0, 0, 0, 0), 0, 0)),
+            ("store fmt7", (F3_STORE, 0, 0, 6, (0, 0, 1, 2), 3, 4)),
+            ("load fmt8", (F3_LOAD, 0, 0, 7, (0, 0, 0, 0), 0, 0)),
+            ("iatom fmt9", (IA_ADD, 0, GROUP_IATOM, 0,
+                            (0, 0, 0, 0), 1, 0)),
+            ("iatom fmt13", (IA_ADD, 0, GROUP_IATOM, 1,
+                             (0, 0, 0, 0), 1, 0)),
+            ("iatom fmt17", (IA_ADD, 0, GROUP_IATOM, 5,
+                             (0, 0, 0, 0), 1, 0)),
+        ]:
+            r = sreq(*rq)
+            check(f"negative {name}", rstat(r) == 1,
+                  f"status={rstat(r)}")
+        fails += fails_inc[0]
         print("CHECKER:", "PASS" if fails == 0 else f"FAIL ({fails})")
         return 1 if fails else 0
     finally:
