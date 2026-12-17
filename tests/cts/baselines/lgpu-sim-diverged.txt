@@ -1,8 +1,9 @@
 # LGPU-owned sim-vs-reference divergences. Recorded from the
-# CI recount of 2026-12-14
-# (https://github.com/rain91508-cmd/lgpu/actions/runs/49235720221,
-# lgpu f2e5cc5, mesa_ref 4d24b0c892270c94724c506b40b5651f4a654370):
-# 261 cases. 260 are the defect-13 remainder (252
+# CI recount of 2026-12-17
+# (https://github.com/rain91508-cmd/lgpu/actions/runs/50102568627
+# + shard-18 recovery run 50120266438;
+# lgpu 55464d6, mesa_ref adfaefa8cff4a21cc7bb9069d156ed749d5b8eca):
+# 264 cases. 260 are the defect-13 remainder (252
 # glsl.atomic_operations *_reference, 7 pipeline.*.misc, 1
 # glsl.helper_invocations.load_from_address; all Pass,Crash):
 # cases whose shaders decline and whose native-fallback
@@ -10,14 +11,19 @@
 # under the GPU-address handout (defect-8 mechanism; user
 # rulings 2026-12-12/13). The local verdicts of record exclude
 # them as declined/not-run; CI applies no exclusion, so they
-# record here. The remaining case,
-# image.non_uniform_offset_sample.texture_proj_offset.single_mip_frag
-# (Pass,Fail), is a defect-11-class instability flip -- it
-# passes translated on the same fork build in all three local
-# verdict runs. See runs/ci-recount-2026-12-14.md for the full
-# ledger. Any OTHER sim verdict that differs from the
-# reference arm is unrecorded and fails the shard under
-# gate=all.
+# record here. The remaining 4 cases,
+# glsl.builtin_var.fragcoord_msaa.{4,8}_bit and
+# fragcoord_msaa_input.{4,8}_bit (Pass,Fail), are
+# diverged-by-record under gates item 6 judgment call (a):
+# under MS, gl_FragCoord keeps its center form while native
+# evaluates per-sample; closing it needs a new pinned
+# CSR/param word (an ISA-surface change, outside a gates
+# item). The Dec-14 ledger's instability case
+# (image.non_uniform_offset_sample.texture_proj_offset.single_mip_frag)
+# passed in this run and left the set. See
+# runs/ci-recount-2026-12-17.md for the full ledger. Any
+# OTHER sim verdict that differs from the reference arm is
+# unrecorded and fails the shard under gate=all.
 # Format: case,RefVerdict,SimVerdict.
 dEQP-VK.glsl.atomic_operations.add_float32_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_float32_geometry_reference,Pass,Crash
@@ -271,8 +277,11 @@ dEQP-VK.glsl.atomic_operations.xor_unsigned_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_unsigned_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_unsigned_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_unsigned_vertex_reference,Pass,Crash
+dEQP-VK.glsl.builtin_var.fragcoord_msaa.4_bit,Pass,Fail
+dEQP-VK.glsl.builtin_var.fragcoord_msaa.8_bit,Pass,Fail
+dEQP-VK.glsl.builtin_var.fragcoord_msaa_input.4_bit,Pass,Fail
+dEQP-VK.glsl.builtin_var.fragcoord_msaa_input.8_bit,Pass,Fail
 dEQP-VK.glsl.helper_invocations.load_from_address,Pass,Crash
-dEQP-VK.image.non_uniform_offset_sample.texture_proj_offset.single_mip_frag,Pass,Fail
 dEQP-VK.pipeline.fast_linked_library.misc.color_write_mask_none,Pass,Crash
 dEQP-VK.pipeline.monolithic.misc.color_write_mask_none,Pass,Crash
 dEQP-VK.pipeline.pipeline_library.misc.color_write_mask_none,Pass,Crash
