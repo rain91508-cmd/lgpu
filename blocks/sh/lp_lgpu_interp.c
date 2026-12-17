@@ -151,12 +151,21 @@ mem_check(struct lp_lgpu_warp_state *w, uint32_t addr, unsigned size,
 
 static bool
 load_mem(struct lp_lgpu_warp_state *w, uint32_t addr, unsigned size,
-         bool sign_extend, uint32_t *out)
+         bool sign_extend, bool lane_dead, uint32_t *out)
 {
    uint8_t *p;
    uint32_t v = 0;
    if (in_local(w, addr, size, &p)) {
       memcpy(&v, p, size);
+   } else if (lane_dead && !lp_lgpu_bus_range_ok(addr, size)) {
+      /* Ruling A (user, 2026-12-16; gates item 6): an inactive
+       * lane's load to an address in no mapped space returns 0 --
+       * the block form of the fork copy's region-miss forgiveness
+       * (the bus range query is this model's region check). A
+       * live lane takes the bus load below, whose out-of-range
+       * hard fault is this model's fault form, unchanged; a dead
+       * lane's load to a mapped address reads real memory. */
+      v = 0;
    } else {
       const uint64_t bv = lp_lgpu_bus_load(addr, size);
       memcpy(&v, &bv, size);
@@ -1349,7 +1358,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             if (!(active & (1u << l)))
                continue;
             uint32_t v;
-            if (!load_mem(w, w->x[l][rs1] + (uint32_t)imm, size, sign, &v))
+            if (!load_mem(w, w->x[l][rs1] + (uint32_t)imm, size, sign,
+                          (dead >> l) & 1, &v))
                FAULT();
             w->x[l][rd] = v;
          }
@@ -1383,7 +1393,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                if (!(active & (1u << l)))
                   continue;
                uint32_t v;
-               if (!load_mem(w, w->x[l][rs1] + (uint32_t)imm, 2, false, &v))
+               if (!load_mem(w, w->x[l][rs1] + (uint32_t)imm, 2, false,
+                             (dead >> l) & 1, &v))
                   FAULT();
                w->x[l][rd] = 0xFFFF0000u | v;
             }
@@ -1392,7 +1403,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                if (!(active & (1u << l)))
                   continue;
                uint32_t v;
-               if (!load_mem(w, w->x[l][rs1] + (uint32_t)imm, 4, false, &v))
+               if (!load_mem(w, w->x[l][rs1] + (uint32_t)imm, 4, false,
+                             (dead >> l) & 1, &v))
                   FAULT();
                w->x[l][rd] = v;
             }
@@ -1403,8 +1415,10 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                if (!(active & (1u << l)))
                   continue;
                uint32_t lo, hi;
-               if (!load_mem(w, w->x[l][rs1] + (uint32_t)imm, 4, false, &lo) ||
-                   !load_mem(w, w->x[l][rs1] + (uint32_t)imm + 4, 4, false, &hi))
+               if (!load_mem(w, w->x[l][rs1] + (uint32_t)imm, 4, false,
+                             (dead >> l) & 1, &lo) ||
+                   !load_mem(w, w->x[l][rs1] + (uint32_t)imm + 4, 4, false,
+                             (dead >> l) & 1, &hi))
                   FAULT();
                w->x[l][rd] = lo;
                w->x[l][rd + 1] = hi;
@@ -1579,13 +1593,17 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                FAULT();
             uint64_t old;
             if (killed & (1u << l)) {
+               /* Emulated read side of a killed lane's AMO.
+                * Atomics are outside ruling A: lane_dead=false
+                * (the bus validates the range when the load
+                * issues, exactly as today). */
                uint32_t lo;
-               if (!load_mem(w, addr, 4, false, &lo))
+               if (!load_mem(w, addr, 4, false, false, &lo))
                   FAULT();
                old = lo;
                if (size == 8) {
                   uint32_t hi;
-                  if (!load_mem(w, addr + 4, 4, false, &hi))
+                  if (!load_mem(w, addr + 4, 4, false, false, &hi))
                      FAULT();
                   old |= (uint64_t)hi << 32;
                }
@@ -2101,16 +2119,27 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                if (mode & LGPU_INTERP_MODE_FLAT) {
                   v = w->interp_a0[attr];
                } else {
-                  const float px = (float)w->interp_pix_x[l];
-                  const float py = (float)w->interp_pix_y[l];
+                  float px = (float)w->interp_pix_x[l];
+                  float py = (float)w->interp_pix_y[l];
                   /* Exactly the native sequence (lp_bld_interp.c
                    * interp_attrib_linear + perspective divide):
                    * fmaf in dadx-then-dady order, then a * (1/w)
                    * with w from the same form and an exact divide.
-                   * CENTROID / AT_SAMPLE bits: at the gated
-                   * single-sample configuration the native path
-                   * evaluates at the pixel center too, so they do
-                   * not change the evaluation point here. */
+                   * CENTROID / AT_SAMPLE bits move the evaluation
+                   * point by the launch's per-mode delta (the
+                   * native path adds the mode offset to the pixel
+                   * offset before the same fma); the deltas are
+                   * zero unless the FS shim set them for an MS
+                   * variant, so single-sample evaluation is
+                   * unchanged. The perspective w below uses the
+                   * same moved point, as the native path does. */
+                  if (mode & LGPU_INTERP_MODE_AT_SAMPLE) {
+                     px += w->interp_samp_dx;
+                     py += w->interp_samp_dy;
+                  } else if (mode & LGPU_INTERP_MODE_CENTROID) {
+                     px += w->interp_cent_dx[l];
+                     py += w->interp_cent_dy[l];
+                  }
                   v = fmaf(w->interp_dadx[attr], px, w->interp_a0[attr]);
                   v = fmaf(w->interp_dady[attr], py, v);
                   if (!(mode & LGPU_INTERP_MODE_NOPERSPECTIVE)) {
@@ -2181,7 +2210,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                   for (unsigned b = 0; b < nbanks; b++)
                      for (unsigned s = 0; s < 8; s++, addr += 4) {
                         uint32_t v;
-                        if (!load_mem(w, addr, 4, false, &v))
+                        if (!load_mem(w, addr, 4, false, false, &v))
                            FAULT();
                         w->spr[l][(bank + b) * 8 + s] = v;
                      }

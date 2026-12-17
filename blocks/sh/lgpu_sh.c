@@ -150,6 +150,10 @@ uint64_t lp_lgpu_bus_load(uint32_t addr, unsigned size) {
   return v;
 }
 
+bool lp_lgpu_bus_range_ok(uint32_t addr, unsigned size) {
+  return lgpu_bus_range_ok(LGPU_BUS_GPU, addr, size);
+}
+
 void lp_lgpu_bus_store(uint32_t addr, uint64_t value, unsigned size) {
   lgpu_bus_write(LGPU_BUS_GPU, addr, &value, size);
 }
