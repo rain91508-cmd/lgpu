@@ -116,6 +116,20 @@ struct lgpu_sparse_side {
 };
 _Static_assert(sizeof(struct lgpu_sparse_side) == 32, "sparse side size");
 
+// Per-entry samples side table (gates item 7, ruled 2026-12-14):
+// one uint32_t per image entry, located in GPU space immediately
+// after the sparse side table (byte offset img_table_off +
+// img_table_bytes + n_entries * 4 + n_entries *
+// sizeof(struct lgpu_sparse_side)). It carries the entry's sample
+// count -- the value dquery.samples returns -- which the 32-byte
+// descriptor has no field for. The table builders (lgpu_mem2.c /
+// lgpu_mem4.c) publish it beside the descriptor table, mirroring
+// the sim's img_entry_samples[] side array, and block TEX's
+// dquery arm reads it for the samples form. Unlike the
+// sample-stride table the stored value is the count itself (1 =
+// single-sample); block scenes are single-sample by construction,
+// so their builders publish 1 for every entry.
+
 // Sampler descriptor, 16 bytes. Filter/wrap bytes are pipe enum
 // values (the E-S3-1 pin: wrap CLAMP=1, CLAMP_TO_EDGE=2; mipfilter
 // NONE=2). compare_func: 0 = compare off, else pipe compare func + 1.

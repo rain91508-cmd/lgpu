@@ -203,6 +203,18 @@ int main(int argc, char **argv) {
     memset(&imgsparse[l], 0, sizeof(imgsparse[l]));
   soff += n_img * sizeof(struct lgpu_sparse_side);
 
+  // Per-entry samples side table (gates item 7, ruled
+  // 2026-12-14): one uint32_t per image entry, staged immediately
+  // after the sparse side table and placed in GPU space
+  // immediately after it (position convention in lgpu_m2.h).
+  // This scene's texture is single-sample, so every entry carries
+  // its true count, 1 -- the same scene fact the sample-stride
+  // table's 0 above rests on.
+  uint32_t *imgsamples = (uint32_t *)(stage + soff);
+  const uint64_t imgsamples_host_off = LGPU_HOST_OFF_STAGE2B + soff;
+  for (uint32_t l = 0; l < n_img; l++) imgsamples[l] = 1;
+  soff += n_img * sizeof(uint32_t);
+
   struct lgpu_samp_desc *samptab = (struct lgpu_samp_desc *)(stage + soff);
   const uint64_t samptab_host_off = LGPU_HOST_OFF_STAGE2B + soff;
   for (uint32_t i = 0; i < sc->n_samplers; i++) samptab[i] = sc->samplers[i];
@@ -261,6 +273,11 @@ int main(int argc, char **argv) {
               n_img * sizeof(uint32_t),
           n_img * sizeof(struct lgpu_sparse_side),
           "image sparse side table");
+    place(imgsamples_host_off,
+          LGPU_GPU_OFF_IMGTAB + n_img * sizeof(struct lgpu_img_desc) +
+              n_img * sizeof(uint32_t) +
+              n_img * sizeof(struct lgpu_sparse_side),
+          n_img * sizeof(uint32_t), "image samples side table");
     place(samptab_host_off, LGPU_GPU_OFF_SAMPTAB,
           sc->n_samplers * sizeof(struct lgpu_samp_desc), "sampler table");
   }

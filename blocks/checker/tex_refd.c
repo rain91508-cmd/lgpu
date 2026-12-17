@@ -70,6 +70,22 @@ static enum pipe_format pipe_fmt(uint8_t f) {
   }
 }
 
+// Gates item 7: the per-entry samples side table published
+// beside the descriptor table (position convention in
+// lgpu_m2.h). The checker's expectations for anything
+// sample-count-shaped come from the same published values the
+// block reads, never a hardcoded count.
+static uint32_t entry_samples(const struct lgpu_tex_req *rq,
+                              uint64_t entry) {
+  const uint64_t n_entries = rq->img_table_bytes / 32;
+  const uint32_t *tab =
+      (const uint32_t *)(GPU(rq->img_table_off + rq->img_table_bytes +
+                             n_entries * 4 +
+                             n_entries *
+                                 sizeof(struct lgpu_sparse_side)));
+  return tab[entry];
+}
+
 static int exec_req(const struct lgpu_tex_req *rq,
                     struct lgpu_tex_resp *rp) {
   const unsigned f3 = rq->funct3;
@@ -80,8 +96,9 @@ static int exec_req(const struct lgpu_tex_req *rq,
 
   if (rq->group == LGPU_DQUERY_FUNCT5) {
     // Descriptor query (Landing 2): funct3 selects size /
-    // levels / samples, mirroring blocks/tex/lgpu_tex.c (the
-    // descriptor model here carries no sample count either).
+    // levels / samples, mirroring blocks/tex/lgpu_tex.c; the
+    // samples form reads the per-entry side table (gates
+    // item 7).
     for (unsigned l = 0; l < 32; l++) {
       if (!(part & (1u << l))) continue;
       const uint64_t h = rq->img_handle[l];
@@ -90,6 +107,8 @@ static int exec_req(const struct lgpu_tex_req *rq,
           (const struct lgpu_img_desc *)(GPU(rq->img_table_off) + h);
       if (f3 == LGPU_DQUERY_F3_LEVELS) {
         rp->size_result[l] = d0->levels;
+      } else if (f3 == LGPU_DQUERY_F3_SAMPLES) {
+        rp->size_result[l] = entry_samples(rq, h / 32);
       } else if (f3 == LGPU_DQUERY_F3_SIZE) {
         uint64_t r = 0;
         if (rq->level[l] < d0->levels) {
@@ -176,7 +195,8 @@ static int exec_req(const struct lgpu_tex_req *rq,
       res.format = pf;
       res.width0 = d0->width; res.height0 = d0->height;
       res.depth0 = d0->depth; res.array_size = 1;
-      res.last_level = d0->levels - 1; res.nr_samples = 1;
+      res.last_level = d0->levels - 1;
+      res.nr_samples = entry_samples(rq, ih / 32);
       struct pipe_sampler_view view;
       memset(&view, 0, sizeof(view));
       view.format = pf;

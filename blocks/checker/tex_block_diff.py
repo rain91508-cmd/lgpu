@@ -73,6 +73,7 @@ F3_SAMPLE, F3_SAMPLE_LOD, F3_LOAD = 0, 2, 5
 # Landing 2: the size/levels query is the dquery group now
 # (group tag 8 in the record's group field; funct3 selects).
 DQ_SIZE, DQ_LEVELS = 0, 1
+DQ_SAMPLES = 2  # gates item 7: the samples form (side table)
 GROUP_DQUERY = 8
 
 
@@ -160,6 +161,18 @@ def main():
         struct.pack_into("<QIIIII4B", gpu, OFF_IMGTAB + 32 * l,
                          level_off[l], d * 4, d * d * 4, d, d, 1,
                          1, 2, 0, LEVELS)
+    # gates item 7: the per-entry samples side table (lgpu_m2.h
+    # position convention: after the descriptor table, the
+    # sample-stride table and the sparse side table; those two
+    # regions stay zero here -- single-sample addressing / dense,
+    # as the builders publish for block scenes). The samples
+    # values are deliberately mixed so an entry mix-up in either
+    # consumer cannot pass silently.
+    ENTRY_SAMPLES = [1, 2, 4, 8] + [1] * (LEVELS - 4)
+    off_samples = OFF_IMGTAB + LEVELS * (32 + 4 + 32)
+    for l in range(LEVELS):
+        struct.pack_into("<I", gpu, off_samples + 4 * l,
+                         ENTRY_SAMPLES[l])
     # sampler descriptor table: the S3 sampler set, pinned form
     for i, s in enumerate(SAMPLERS):
         struct.pack_into("<BBBBBBBBfBBBB", gpu, OFF_SAMPTAB + 16 * i,
@@ -249,6 +262,22 @@ def main():
             rid, DQ_SIZE, 0, 0xFFFFFFFF, 0, 0, (0.0, 0.0), 0.0,
             level=2, group=GROUP_DQUERY)))
         rid += 1
+        # gates item 7: dquery.samples per entry (the published
+        # counts are 1/2/4/8 for entries 0..3) plus a mixed-lane
+        # case whose lanes address different entries, so a wrong
+        # entry index in either consumer shows.
+        for e in range(4):
+            case_reqs.append((f"dquery.samples E{e}", build_req(
+                rid, DQ_SAMPLES, 0, 0xFFFFFFFF, e * 32, 0,
+                (0.0, 0.0), 0.0, group=GROUP_DQUERY)))
+            rid += 1
+        mixed = bytearray(build_req(
+            rid, DQ_SAMPLES, 0, 0xFFFFFFFF, 0, 0, (0.0, 0.0), 0.0,
+            group=GROUP_DQUERY))
+        for l in range(32):
+            struct.pack_into("<Q", mixed, 56 + 8 * l, (l % 4) * 32)
+        case_reqs.append(("dquery.samples mixed", bytes(mixed)))
+        rid += 1
         cases_path = os.path.join(work, "cases.bin")
         with open(cases_path, "wb") as f:
             for _, req in case_reqs:
@@ -268,8 +297,11 @@ def main():
 
         fails = 0
         oracle_agree = 0
+        samples_resp = {}
         for i, (name, req) in enumerate(case_reqs):
             resp = post(req)
+            if name.startswith("dquery.samples"):
+                samples_resp[name] = resp
             exp_resp = exp_blob[i * RESP_SIZE:(i + 1) * RESP_SIZE]
             if resp != exp_resp:
                 fails += 1
@@ -290,6 +322,34 @@ def main():
                 if got == expected(SAMPLERS[samp_idx], f32(u), f32(v),
                                    f32(lod), is_lod):
                     oracle_agree += 1
+        # gates item 7: driver-side expectations for the samples
+        # cases -- checked against the values this driver
+        # published per entry, so a position-convention misread
+        # shared by block and reference cannot pass silently.
+        # lgpu_tex_resp.size_result sits at byte 528 (after the
+        # 16-byte header and rgba[32][4]).
+        SZR = 528
+        for e in range(4):
+            resp = samples_resp[f"dquery.samples E{e}"]
+            st = struct.unpack_from("<I", resp, 8)[0]
+            vals = [struct.unpack_from("<Q", resp, SZR + 8 * l)[0]
+                    for l in range(32)]
+            ok = st == 0 and all(v == ENTRY_SAMPLES[e] for v in vals)
+            print(f"dquery.samples E{e}: status={st} expect "
+                  f"{ENTRY_SAMPLES[e]} "
+                  f"{'OK' if ok else 'FAIL ' + str(vals[:4])}")
+            if not ok:
+                fails += 1
+        resp = samples_resp["dquery.samples mixed"]
+        st = struct.unpack_from("<I", resp, 8)[0]
+        vals = [struct.unpack_from("<Q", resp, SZR + 8 * l)[0]
+                for l in range(32)]
+        ok = st == 0 and all(vals[l] == ENTRY_SAMPLES[l % 4]
+                             for l in range(32))
+        print(f"dquery.samples mixed: status={st} "
+              f"{'OK' if ok else 'FAIL ' + str(vals[:8])}")
+        if not ok:
+            fails += 1
         print(f"cases: {len(case_reqs) - fails}/{len(case_reqs)} "
               f"bit-exact vs sim service")
         print(f"float-oracle agreement (informational): "
