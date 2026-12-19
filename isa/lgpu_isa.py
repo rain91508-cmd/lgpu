@@ -1701,7 +1701,19 @@ PARAM_CS_IMG_TABLE_BYTES_W = 49   # u32: image descriptor table size, bytes
 PARAM_CS_SAMP_TABLE_BASE_W = 50   # u32: sampler descriptor table base VA
 PARAM_CS_SAMP_TABLE_BYTES_W = 51  # u32: sampler descriptor table size, bytes
 PARAM_CS_FIRST_HANDLE_W = 52      # + slot (0..31): tex-slot handle words
-PARAM_CS_WORDS = 84
+
+# Robust-access size areas (appended 2026-12-18, diverged61 fix):
+# the bound a native backend checks an unflagged (robust) buffer
+# access against is the descriptor's num_elements.  The descriptor
+# address form reads it from the descriptor record; these areas
+# publish the same value for the index address form, in the
+# record's units (const buffers: 32-bit units; SSBOs: bytes).
+# Unbound slots publish 0, so every robust access to them reads 0 /
+# is dropped, exactly as natively.  See
+# tests/cts/runs/diverged61-2026-12-18.md.
+PARAM_CS_CONST_SIZE_W = 84   # + binding (0..15): u32 const num_elements
+PARAM_CS_SSBO_SIZE_W = 100   # + binding (0..31): u32 SSBO num_elements
+PARAM_CS_WORDS = 132
 
 
 def param_handle_word(index):
@@ -1768,5 +1780,15 @@ PARAM_FS_POS_W = 68  # six f32 at byte offset 272: see the layout above
 
 PARAM_FS_SSBO_BASE_W = 52    # + binding (0..15): u32 SSBO base VA
 PARAM_FS_NR_SSBO_BASES = 16   # words 52..67
+
+# Robust-access size areas (appended 2026-12-18, diverged61 fix;
+# the FS counterpart of the CS areas above): words 74..89 publish
+# the const buffers' num_elements (32-bit units) beside their
+# bases and words 90..105 the SSBOs' num_elements (bytes).  The FS
+# block previously ended at word 73 (the position area's six f32
+# occupy 68..73).  Unbound slots publish 0.
+PARAM_FS_CONST_SIZE_W = 74   # + binding (0..15): u32 const num_elements
+PARAM_FS_SSBO_SIZE_W = 90    # + binding (0..15): u32 SSBO num_elements
+PARAM_FS_WORDS = 106
 PARAM_FS_POS_COEF_F32S = ["z_a0", "z_dadx", "z_dady",
                           "w_a0", "w_dadx", "w_dady"]
