@@ -92,6 +92,7 @@ CSR_GRAPHICS = {
     0x8D7: "lgpu.instanceid",  # VS: instance ID
     0x8D8: "lgpu.baseinstance",  # VS: first instance of the draw
     0x8D9: "lgpu.viewindex",     # VS/FS: multiview view index
+    0x8DB: "lgpu.samplemaskin",  # FS: sample mask in (per-pixel coverage bitmask)
 }
 
 # Configuration — uniform, read-only.
@@ -109,10 +110,21 @@ CSR_STATE = {
     0x8DA: "lgpu.sprmap",     # SPR window base bank (0..29); reset 0
 }
 
+# Dynamic counters — uniform at any instant, read-only.  The
+# value changes over time, so two reads need not agree.  The
+# shader clock is the host monotonic clock in nanoseconds (the
+# quantity the native JIT's get_time_hook returns), read as two
+# 32-bit halves; a reader that needs a 64-bit value reads lo
+# first, then hi (xlate-smalls).
+CSR_DYNAMIC = {
+    0x8DC: "lgpu.clock.lo",  # shader clock, low word
+    0x8DD: "lgpu.clock.hi",  # shader clock, high word
+}
+
 # All Xlgpu CSRs, address -> name.
 CSRS = {}
 for _group in (CSR_IDENTITY_PER_LANE, CSR_IDENTITY_UNIFORM,
-               CSR_GRAPHICS, CSR_CONFIG, CSR_STATE):
+               CSR_GRAPHICS, CSR_CONFIG, CSR_STATE, CSR_DYNAMIC):
     CSRS.update(_group)
 del _group
 
