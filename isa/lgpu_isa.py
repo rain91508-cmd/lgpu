@@ -1743,6 +1743,51 @@ def param_cs_handle_word(index):
 
 
 # ---------------------------------------------------------------------------
+# Param-block buffer + handle areas (VS; spec section 9 amendment,
+# 2026-12-20, xlate B-VSMEM + B-VSTEX)
+#
+# Before this amendment the VS launch carried no param-block layout
+# at all: a0 pointed at a 16-word zero placeholder and the translator
+# declined every VS param-block reader (the compute-intrinsic and
+# tex stage gates), so no word was consumed by anything and there is
+# no legacy layout to preserve.  The amendment pins a full VS block
+# whose buffer and handle areas mirror the CS areas word-for-word --
+# SSBO bases [0,32), const bases [32,48), the handle area at
+# [48,84), and the robust-access size areas at [84,132) -- under
+# VS-specific constants, so the stages can diverge later without
+# renumbering either.  The VS shim publishes the launch's
+# lp_jit_resources exactly as the CS shim publishes its own
+# (descriptor-set shadows and translated copies; an unresolvable
+# binding refuses the launch, never a fabricated descriptor), the
+# translator admits the buffer/image memory surface at the VS stage
+# against these words, and the block model's VS launches hand the
+# interpreter a zeroed window of this size (block launch state
+# carries no VS bindings yet, so the bases read 0 = unbound, as the
+# block CS handle area is zeroed).  The rest of the VS launch ABI --
+# a1 = attribute record, a2 = output record, a3 = output stride, the
+# stage CSRs -- is unchanged.
+# ---------------------------------------------------------------------------
+
+PARAM_VS_SSBO_BASE_W = 0     # + binding (0..31): u32 SSBO base VA
+PARAM_VS_CONST_BASE_W = 32   # + binding (0..15): u32 const-buffer base VA
+PARAM_VS_IMG_TABLE_BASE_W = 48    # u32: image descriptor table base VA
+PARAM_VS_IMG_TABLE_BYTES_W = 49   # u32: image descriptor table size, bytes
+PARAM_VS_SAMP_TABLE_BASE_W = 50   # u32: sampler descriptor table base VA
+PARAM_VS_SAMP_TABLE_BYTES_W = 51  # u32: sampler descriptor table size, bytes
+PARAM_VS_FIRST_HANDLE_W = 52      # + slot (0..31): tex-slot handle words
+PARAM_VS_CONST_SIZE_W = 84   # + binding (0..15): u32 const num_elements
+PARAM_VS_SSBO_SIZE_W = 100   # + binding (0..31): u32 SSBO num_elements
+PARAM_VS_WORDS = 132
+
+
+def param_vs_handle_word(index):
+    """VS param word carrying tex slot `index`'s handle."""
+    if not 0 <= index < PARAM_MAX_TEX_SLOTS:
+        raise ValueError("tex slot index out of range: %r" % (index,))
+    return PARAM_VS_FIRST_HANDLE_W + index
+
+
+# ---------------------------------------------------------------------------
 # Param-block FS constant-buffer bases (FS; spec section 9). Words
 # 36..51 carry the base VAs of the 16 constant buffers
 # (LP_MAX_TGSI_CONST_BUFFERS) for FS load_ubo; llvmpipe carries

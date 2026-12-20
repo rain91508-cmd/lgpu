@@ -318,7 +318,11 @@ static int run_vs(const struct lgpu_sh_req *q,
   const uint32_t *prog = (const uint32_t *)lgpu_bus_window(
       LGPU_BUS_GPU, q->bundle_off + b->vs_off,
       (uint64_t)b->vs_words * 4);
-  static const float zero_params[16] = {0};
+  // Section 9 VS param block (2026-12-20 amendment, xlate
+  // B-VSMEM + B-VSTEX): the full VS block window, zeroed -- block
+  // launch state carries no VS bindings yet, so the bases read
+  // 0 = unbound, as the block CS handle area is zeroed.
+  static const uint32_t zero_params[LGPU_PARAM_VS_WORDS] = {0};
   struct lp_lgpu_warp_state w;
   memset(&w, 0, sizeof(w));
   memset(&csr, 0, sizeof(csr));
@@ -1000,7 +1004,12 @@ static void sh3_launch(struct sh3_slot *s, const struct lgpu_sh2_req *q) {
   w->stack_stride = STACK_PER_LANE;
   if (q->stage == LGPU_SH_VS) {
     s->ds = NULL;
-    static const float zero_params[16] = {0};
+    // Section 9 VS param block (2026-12-20 amendment, xlate
+    // B-VSMEM + B-VSTEX): the full VS block window, zeroed --
+    // block launch state carries no VS bindings yet, so the
+    // bases read 0 = unbound, as the block CS handle area is
+    // zeroed.
+    static const uint32_t zero_params[LGPU_PARAM_VS_WORDS] = {0};
     // Multiple draws share the VS output region at M2: unwritten
     // components must read as the format's zero, not the previous
     // draw's values.
@@ -1021,7 +1030,10 @@ static void sh3_launch(struct sh3_slot *s, const struct lgpu_sh2_req *q) {
     w->initial_mask = q->count == 32 ? 0xFFFFFFFFu : ((1u << q->count) - 1);
     w->csr_read = sh_csr_read;
     w->csr_opaque = &s->csr;
-    // tex_op stays NULL: a VS tex send faults (as at M2).
+    // tex_op stays NULL: the block TEX service is not wired for
+    // VS launches, so a VS tex send faults (as at M2) -- the sim
+    // serves VS tex since the 2026-12-20 amendment; wiring the
+    // block service for VS is separate work.
   } else {
     lgpu_bus_read(LGPU_BUS_GPU, q->draw_state_off, &s->ds_store,
                   sizeof(s->ds_store));
