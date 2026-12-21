@@ -11,14 +11,13 @@
 # under the GPU-address handout (defect-8 mechanism; user
 # rulings 2026-12-12/13). The local verdicts of record exclude
 # them as declined/not-run; CI applies no exclusion, so they
-# record here. The remaining 4 cases,
-# glsl.builtin_var.fragcoord_msaa.{4,8}_bit and
-# fragcoord_msaa_input.{4,8}_bit (Pass,Fail), are
-# diverged-by-record under gates item 6 judgment call (a):
-# under MS, gl_FragCoord keeps its center form while native
-# evaluates per-sample; closing it needs a new pinned
-# CSR/param word (an ISA-surface change, outside a gates
-# item). The Dec-14 ledger's instability case
+# record here. The 4 fragcoord_msaa cases that also stood
+# here under gates item 6 judgment call (a) were retired
+# 2026-12-21 by the xlate-mseval landing (record
+# runs/xlate-mseval-2026-12-21.md): the per-sample
+# gl_FragCoord carriage landed in xlate-smalls, no
+# CSR/param word was needed, and the cases pass executed
+# on both arms locally. The Dec-14 ledger's instability case
 # (image.non_uniform_offset_sample.texture_proj_offset.single_mip_frag)
 # passed in this run and left the set. See
 # runs/ci-recount-2026-12-17.md for the full ledger. Any
@@ -277,10 +276,6 @@ dEQP-VK.glsl.atomic_operations.xor_unsigned_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_unsigned_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_unsigned_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_unsigned_vertex_reference,Pass,Crash
-dEQP-VK.glsl.builtin_var.fragcoord_msaa.4_bit,Pass,Fail
-dEQP-VK.glsl.builtin_var.fragcoord_msaa.8_bit,Pass,Fail
-dEQP-VK.glsl.builtin_var.fragcoord_msaa_input.4_bit,Pass,Fail
-dEQP-VK.glsl.builtin_var.fragcoord_msaa_input.8_bit,Pass,Fail
 dEQP-VK.glsl.helper_invocations.load_from_address,Pass,Crash
 dEQP-VK.pipeline.fast_linked_library.misc.color_write_mask_none,Pass,Crash
 dEQP-VK.pipeline.monolithic.misc.color_write_mask_none,Pass,Crash
