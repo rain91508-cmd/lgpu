@@ -285,8 +285,9 @@ MASKCTL_FUNCT7 = 0x03
 KILL_FUNCT3 = 0
 ENDPGM_FUNCT3 = 1
 
-# rtwrite / zwrite / fbfetch (custom-1, send class): funct7 = 0x02,
-# funct3 selects: 0 = rtwrite, 1 = zwrite, 2 = fbfetch. For rtwrite,
+# rtwrite / zwrite / fbfetch / stwrite / smaskwrite (custom-1, send
+# class): funct7 = 0x02, funct3 selects: 0 = rtwrite, 1 = zwrite,
+# 2 = fbfetch, 3 = stwrite, 4 = smaskwrite. For rtwrite,
 # rs1 names the x-register holding the render-target index and the
 # rd-position field [11:7] names the first of four consecutive
 # x-registers (r, g, b, a). For zwrite the rd-position field names the
@@ -298,17 +299,40 @@ ENDPGM_FUNCT3 = 1
 # published for the shader's subpass slot), rs2 names the x-register
 # holding the sample index (multisample attachments; 0 otherwise),
 # and the rd-position field names the first of four consecutive
-# x-registers receiving the texel. The shader supplies no
+# texel. The shader supplies no
 # coordinates: the executor takes the fragment position from its own
 # launch state. In the block model the request goes to the render
 # backend, which reads the slice's Tile SRAM at the fragment's
 # tile-relative position; in the functional sim the same request is
 # serviced from the draw's render-target state against the
 # memory-resident surface.
+# stwrite (xlate B-OUT tail, 2026-12-20): the shader-written stencil
+# reference (gl_FragStencilRef / VK_EXT_shader_stencil_export). The
+# layout is zwrite's: the rd-position field names the single
+# x-register holding the stencil value (its low 8 bits are the
+# reference; the executor records value & 0xFF, the S8 max mask the
+# native path ANDs with); rs1 = 0. The interpreter records the value
+# per lane and the FS shim's late stencil test consumes it as the
+# reference for BOTH faces in place of the launch's state refs,
+# exactly as the native backend substitutes the shader value for
+# both stencil_refs (lp_state_fs.c).
+# smaskwrite (xlate B-OUT tail, 2026-12-20): one word of the
+# shader-written sample mask (gl_SampleMask[]). rs1 names the
+# x-register holding the sample-mask word index and the rd-position
+# field names the single x-register holding the mask word (rtwrite's
+# field usage: index in rs1, value at rd). The interpreter records
+# the word per lane; the FS shim ANDs each recorded word into the
+# fragment's commit coverage for its samples, the output-side
+# mirror of the sample-mask-in launch state. A word index at or
+# beyond the model's word count ((LP_MAX_SAMPLES + 31) / 32 = 1
+# word at the pinned 8 samples) faults, as an out-of-range rtwrite
+# target does.
 GFXIO_FUNCT7 = 0x02
 RTWRITE_FUNCT3 = 0
 ZWRITE_FUNCT3 = 1
 FBFETCH_FUNCT3 = 2
+STWRITE_FUNCT3 = 3
+SMASKWRITE_FUNCT3 = 4
 
 
 def enc_setrecon(offset):
@@ -379,6 +403,20 @@ def enc_fbfetch(rs1, rs2, fbase):
             | (FBFETCH_FUNCT3 << 12) | (fbase << 7) | OP_CUSTOM1)
 
 
+def enc_stwrite(fbase):
+    if not 0 <= fbase <= 31:
+        raise ValueError("stwrite operand out of range")
+    return ((GFXIO_FUNCT7 << 25) | (STWRITE_FUNCT3 << 12)
+            | (fbase << 7) | OP_CUSTOM1)
+
+
+def enc_smaskwrite(rs1, fbase):
+    if not 0 <= rs1 <= 31 or not 0 <= fbase <= 31:
+        raise ValueError("smaskwrite operands out of range")
+    return ((GFXIO_FUNCT7 << 25) | (rs1 << 15) | (SMASKWRITE_FUNCT3 << 12)
+            | (fbase << 7) | OP_CUSTOM1)
+
+
 # interp (custom-1, send class): funct7 = 0x01 (spec section 8 reserves
 # custom-1 funct7=0x01 for interp, "mode in imm"). Pinned at Mesa-sim
 # milestone S2 (2026-11-28). XS-style layout, all non-opcode fields are
@@ -407,13 +445,31 @@ INTERP_MODE_NOPERSPECTIVE = 0x01  # linear (no perspective divide)
 INTERP_MODE_FLAT = 0x02           # provoking-vertex value (a0) broadcast
 INTERP_MODE_CENTROID = 0x04       # evaluate at the centroid
 INTERP_MODE_AT_SAMPLE = 0x08      # evaluate at the named sample
-# mode bit 4 (0x10) is reserved, must be 0.
+# Mode bit 4 (xlate B-INTERPIDX, 2026-12-20): the evaluation point
+# is carried in staging registers, not taken from launch state --
+# the documented-convention carriage for the two interpolation
+# intrinsics whose operand the interp word has no field for
+# (interp_deref_at_sample / interp_deref_at_offset), in the style
+# of fbfetch's t2 sample index above. With AT_SAMPLE also set, the
+# sample index rides t2 (x7) -- the same register fbfetch's rs2
+# field names -- and the executor evaluates at that sample's
+# position in the launch-published sample-position table. With
+# neither AT_SAMPLE nor CENTROID set, the offset pair rides
+# t4/t5 (x29/x30) as f32 bit patterns (the shfl.idx operand
+# staging, under the interp t6 result): the executor evaluates at
+# the base point plus the launch's center displacement (0.5 at
+# coverage > 1, else 0 -- the native builder's gated
+# pix_center_offset add) plus the staged offset, in that order.
+# EXPLICIT with CENTROID is an undefined combination and faults.
+# Without EXPLICIT, AT_SAMPLE keeps its pinned launch-delta
+# meaning (the launch's current sample).
+INTERP_MODE_EXPLICIT = 0x10       # point carried in staging regs
 
 
 def enc_interp(attr, mode, fdst):
     if not 0 <= attr <= 255:
         raise ValueError("interp attr out of range: %r" % (attr,))
-    if not 0 <= mode <= 0x0F:
+    if not 0 <= mode <= 0x1F:
         raise ValueError("interp mode out of range: %r" % (mode,))
     if not 0 <= fdst <= 31:
         raise ValueError("interp fdst out of range: %r" % (fdst,))
