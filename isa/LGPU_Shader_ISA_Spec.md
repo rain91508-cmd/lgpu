@@ -182,6 +182,7 @@ Addresses below are v0.1 assignments.
 | 0x8D7 | `lgpu.instanceid` | VS | Instance ID |
 | 0x8D8 | `lgpu.baseinstance` | VS | First instance of the draw (its start-instance parameter) |
 | 0x8D9 | `lgpu.viewindex` | VS/FS | Multiview view index of the draw |
+| 0x8DE | `lgpu.drawid` | VS | Draw ID within the multi-draw (gl_DrawID; 0 for a single draw) |
 
 **Configuration — uniform, read-only:**
 | CSR | Name | Value |

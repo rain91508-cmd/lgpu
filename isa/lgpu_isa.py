@@ -93,6 +93,7 @@ CSR_GRAPHICS = {
     0x8D8: "lgpu.baseinstance",  # VS: first instance of the draw
     0x8D9: "lgpu.viewindex",     # VS/FS: multiview view index
     0x8DB: "lgpu.samplemaskin",  # FS: sample mask in (per-pixel coverage bitmask)
+    0x8DE: "lgpu.drawid",        # VS: draw ID within the multi-draw (gl_DrawID)
 }
 
 # Configuration — uniform, read-only.

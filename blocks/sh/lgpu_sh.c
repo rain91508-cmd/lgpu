@@ -270,6 +270,7 @@ static bool sh_csr_read(void *opaque, unsigned lane, uint32_t c, uint64_t *v) {
     case LGPU_CSR_INSTANCEID: *v = 0; return true;
     case LGPU_CSR_BASEINSTANCE: *v = 0; return true;
     case LGPU_CSR_VIEWINDEX: *v = 0; return true;
+    case LGPU_CSR_DRAWID:    *v = 0; return true;  // single-draw launch
     case LGPU_CSR_WARPWIDTH: *v = 32; return true;
     case LGPU_CSR_STAGE:     *v = s->stage; return true;
     case LGPU_CSR_SLMSIZE:   *v = 0; return true;
