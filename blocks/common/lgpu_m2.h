@@ -463,7 +463,9 @@ struct lgpu_tex_resp {
   uint32_t reserved0;
   uint32_t rgba[32][4];      // sample-class result bits (SH NaN-boxes)
   uint64_t size_result[32];  // dquery results (packed size pair /
-                             // levels / samples count)
+                             // levels / samples count; lodq:
+                             // clamped lod bits | computed lod
+                             // bits << 32, B-LODQ)
   uint32_t residency[32];    // stex group: per-lane residency code
                              // (nonzero = resident), claimed from
                              // reserved by the sparse residency

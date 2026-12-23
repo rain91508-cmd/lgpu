@@ -70,7 +70,9 @@ struct lp_lgpu_warp_state;
  * operand model: for tex/stex/iatom, dst_bank is the rd field
  * (destination SPR bank) and src_bank the rs2 field (source SPR
  * bank); for dquery, rd/rs1/rs2 are the result, handle and lod
- * registers. The sampler handle rides the fixed staging register
+ * registers (dquery.lodq, B-LODQ: rs2 is the source SPR bank of
+ * staged coordinates, result pair at rd/rd+1). The sampler
+ * handle rides the fixed staging register
  * x7 (t2) by convention for the sample-class forms. */
 struct lp_lgpu_tex_op {
    unsigned group;

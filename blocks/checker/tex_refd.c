@@ -94,11 +94,14 @@ static int exec_req(const struct lgpu_tex_req *rq,
   const uint32_t part = rq->active;
   if (!part) return LGPU_TEX_OK;
 
-  if (rq->group == LGPU_DQUERY_FUNCT5) {
+  const int is_lodq = rq->group == LGPU_DQUERY_FUNCT5 &&
+                      f3 == LGPU_DQUERY_F3_LODQ;
+  if (rq->group == LGPU_DQUERY_FUNCT5 && !is_lodq) {
     // Descriptor query (Landing 2): funct3 selects size /
     // levels / samples, mirroring blocks/tex/lgpu_tex.c; the
     // samples form reads the per-entry side table (gates
-    // item 7).
+    // item 7). lodq (B-LODQ) rides the gallivm path below
+    // with the OP_LODQ key.
     for (unsigned l = 0; l < 32; l++) {
       if (!(part & (1u << l))) continue;
       const uint64_t h = rq->img_handle[l];
@@ -128,9 +131,13 @@ static int exec_req(const struct lgpu_tex_req *rq,
     return LGPU_TEX_OK;
   }
 
-  const int is_fetch = f3 == LGPU_TEX_F3_FETCH;
+  const int is_fetch = !is_lodq && f3 == LGPU_TEX_F3_FETCH;
   unsigned key;
-  switch (f3) {
+  if (is_lodq) {
+    key = (LP_SAMPLER_OP_LODQ << LP_SAMPLER_OP_TYPE_SHIFT) |
+          (LP_SAMPLER_LOD_IMPLICIT << LP_SAMPLER_LOD_CONTROL_SHIFT) |
+          (LP_SAMPLER_LOD_SCALAR << LP_SAMPLER_LOD_PROPERTY_SHIFT);
+  } else switch (f3) {
     case LGPU_TEX_F3_SAMPLE:
       key = (LP_SAMPLER_OP_TEXTURE << LP_SAMPLER_OP_TYPE_SHIFT) |
             (LP_SAMPLER_LOD_IMPLICIT << LP_SAMPLER_LOD_CONTROL_SHIFT) |
@@ -289,6 +296,13 @@ static int exec_req(const struct lgpu_tex_req *rq,
       for (unsigned i = 0; i < 8; i++) {
         if (!(bl & (1u << i))) continue;
         const unsigned l = blk * 8 + i;
+        if (is_lodq) {
+          uint32_t lo, hi;
+          memcpy(&lo, &out[0][i], 4);
+          memcpy(&hi, &out[1][i], 4);
+          rp->size_result[l] = (uint64_t)lo | ((uint64_t)hi << 32);
+          continue;
+        }
         for (unsigned c = 0; c < 4; c++)
           memcpy(&rp->rgba[l][c], &out[c][i], 4);
       }

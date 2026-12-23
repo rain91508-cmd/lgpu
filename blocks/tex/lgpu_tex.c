@@ -362,12 +362,15 @@ static int tex_exec(const struct lgpu_tex_req *rq,
   const uint32_t part = rq->active;
   if (!part) return LGPU_TEX_OK;
 
-  if (rq->group == LGPU_DQUERY_FUNCT5) {
+  const int is_lodq = rq->group == LGPU_DQUERY_FUNCT5 &&
+                      f3 == LGPU_DQUERY_F3_LODQ;
+  if (rq->group == LGPU_DQUERY_FUNCT5 && !is_lodq) {
     // Descriptor query (Landing 2): the query that left the tex
     // group under ruling 7(c); funct3 selects size / levels /
     // samples. The sample count rides the per-entry samples side
     // table (gates item 7; position convention in lgpu_m2.h), so
-    // all three forms execute here.
+    // all three forms execute here. lodq (B-LODQ) rides the
+    // sample-class grouping below.
     for (unsigned l = 0; l < 32; l++) {
       if (!(part & (1u << l))) continue;
       const uint64_t img_h = rq->img_handle[l];
@@ -412,8 +415,9 @@ static int tex_exec(const struct lgpu_tex_req *rq,
     return LGPU_TEX_OK;
   }
 
-  const int is_fetch = f3 == LGPU_TEX_F3_FETCH;
-  if (f3 != LGPU_TEX_F3_SAMPLE && f3 != LGPU_TEX_F3_SAMPLE_LOD &&
+  const int is_fetch = !is_lodq && f3 == LGPU_TEX_F3_FETCH;
+  if (!is_lodq && f3 != LGPU_TEX_F3_SAMPLE &&
+      f3 != LGPU_TEX_F3_SAMPLE_LOD &&
       f3 != LGPU_TEX_F3_SAMPLE_BIAS && !is_fetch &&
       f3 != LGPU_TEX_F3_GATHER)
     return LGPU_TEX_FAULT;
@@ -494,7 +498,15 @@ static int tex_exec(const struct lgpu_tex_req *rq,
         for (unsigned c = 0; c < 4; c++) coords[c][i] = rq->coords[l][c];
         lod[i] = rq->lod[l];
       }
-      if (lgpu_tex_sample(&groups[g].img,
+      if (is_lodq) {
+        if (lgpu_tex_lodq(&groups[g].img,
+                          (const struct lgpu_samp_desc *)
+                              groups[g].e->samp,
+                          &coords[0][0], &out[0][0]) != 0) {
+          TDBG("tex: lodq out of coverage\n");
+          return LGPU_TEX_FAULT;
+        }
+      } else if (lgpu_tex_sample(&groups[g].img,
                           is_fetch ? NULL
                                    : (const struct lgpu_samp_desc *)
                                          groups[g].e->samp,
@@ -506,6 +518,13 @@ static int tex_exec(const struct lgpu_tex_req *rq,
       for (unsigned i = 0; i < 8; i++) {
         if (!(block_lanes & (1u << i))) continue;
         const unsigned l = block * 8 + i;
+        if (is_lodq) {
+          uint32_t lo, hi;
+          memcpy(&lo, &out[0][i], 4);
+          memcpy(&hi, &out[1][i], 4);
+          rp->size_result[l] = (uint64_t)lo | ((uint64_t)hi << 32);
+          continue;
+        }
         for (unsigned c = 0; c < 4; c++)
           memcpy(&rp->rgba[l][c], &out[c][i], 4);
       }

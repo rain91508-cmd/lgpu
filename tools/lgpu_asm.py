@@ -312,7 +312,8 @@ def encode(mn, ops, pc, labels):
               "spr.pop": lgpu_isa.SPRPP_F3_POP}[mn]
         return lgpu_isa.enc_sprpp(f3, BANK(ops[0]), parse_int(ops[1]))
     # dquery group: dquery.size xD, xI, xL (xL = integer LOD
-    # register); dquery.levels / dquery.samples xD, xI.
+    # register); dquery.levels / dquery.samples xD, xI;
+    # dquery.lodq xD, xI, bK (bK = source SPR bank, B-LODQ).
     if mn == "dquery.size":
         return lgpu_isa.enc_dquery(lgpu_isa.DQUERY_F3_SIZE, XREG[ops[0]],
                                    XREG[ops[1]], XREG[ops[2]])
@@ -322,6 +323,10 @@ def encode(mn, ops, pc, labels):
     if mn == "dquery.samples":
         return lgpu_isa.enc_dquery(lgpu_isa.DQUERY_F3_SAMPLES,
                                    XREG[ops[0]], XREG[ops[1]], 0)
+    if mn == "dquery.lodq":
+        return lgpu_isa.enc_dquery(lgpu_isa.DQUERY_F3_LODQ,
+                                   XREG[ops[0]], XREG[ops[1]],
+                                   BANK(ops[2]))
     if mn == ".word":
         return parse_int(ops[0]) & 0xFFFFFFFF
     raise ValueError("unknown mnemonic: %r" % mn)

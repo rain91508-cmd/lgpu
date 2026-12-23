@@ -613,6 +613,7 @@ static int sh3_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
   const int is_iatom = op->group == LGPU_IATOM_FUNCT5;
   const int is_stex = op->group == LGPU_STEX_FUNCT5;
   const int is_query = op->group == LGPU_DQUERY_FUNCT5;
+  const int is_lodq = is_query && f3 == LGPU_DQUERY_F3_LODQ;
   const int is_fetch = (is_tex || is_stex) && f3 == LGPU_TEX_F3_FETCH;
   const int is_load = (is_tex || is_stex) && f3 == LGPU_TEX_F3_LOAD;
   const int is_store = is_tex && f3 == LGPU_TEX_F3_STORE;
@@ -641,8 +642,27 @@ static int sh3_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
   uint32_t iatom64_mask = 0;
   for (unsigned l = 0; l < 32; l++) {
     rq.img_handle[l] = w->x[l][op->rs1];
-    if (is_query) {
+    if (is_query && !is_lodq) {
       rq.level[l] = (uint32_t)w->x[l][op->rs2];
+      continue;
+    }
+    if (is_lodq) {
+      // dquery.lodq (B-LODQ): sampler handle in x7, coordinates
+      // from the source SPR bank (rs2 field) marshaled to JIT
+      // rows by descriptor target, as for tex.sample.
+      rq.samp_handle[l] = w->x[l][7];
+      struct lgpu_img_desc drec;
+      const uint64_t img_h = rq.img_handle[l];
+      unsigned target = 2;
+      if (img_h % 32 == 0 && img_h + 32 <= ds->img_table_bytes) {
+        lgpu_bus_read(LGPU_BUS_GPU, ds->img_table_off + img_h,
+                      &drec, sizeof(drec));
+        target = drec.target;
+      }
+      uint32_t rows[4], lodv;
+      sh3_spr_jit_rows(w, l, sb, target, 0, rows, &lodv);
+      for (unsigned c = 0; c < 4; c++)
+        memcpy(&rq.coords[l][c], &rows[c], 4);
       continue;
     }
     if (!is_fetch && !is_load && !is_store && !is_iatom)
@@ -781,19 +801,22 @@ static void sh3_install_response(const struct lgpu_tex_resp *rp) {
     w->tex_out_stores--;
   } else if (e.group == LGPU_DQUERY_FUNCT5) {
     // dquery (Landing 2): the packed result's low word at x[rd],
-    // the high word at x[rd+1] (the pair is size's form; levels
+    // the high word at x[rd+1] (the pair is size's form and
+    // lodq's (clamped, computed) lod pair, B-LODQ; levels
     // and samples write the single count at rd, and the
-    // interpreter pended rd+1 only for size).
+    // interpreter pended rd+1 only for the pair forms).
     const uint32_t gone = e.part & (w->exec_killed | w->exec_exited);
     stat_add(15, __builtin_popcount(gone));
     for (unsigned l = 0; l < 32; l++)
       if ((e.part & (1u << l)) && !(gone & (1u << l))) {
         w->x[l][e.base] = (uint32_t)rp->size_result[l];
-        if (e.funct3 == LGPU_DQUERY_F3_SIZE)
+        if (e.funct3 == LGPU_DQUERY_F3_SIZE ||
+            e.funct3 == LGPU_DQUERY_F3_LODQ)
           w->x[l][e.base + 1] = (uint32_t)(rp->size_result[l] >> 32);
       }
     w->pend_x &= ~(1u << e.base);
-    if (e.funct3 == LGPU_DQUERY_F3_SIZE)
+    if (e.funct3 == LGPU_DQUERY_F3_SIZE ||
+        e.funct3 == LGPU_DQUERY_F3_LODQ)
       w->pend_x &= ~(1u << (e.base + 1));
     w->tex_out_loads--;
   } else if (e.group == LGPU_STEX_FUNCT5) {

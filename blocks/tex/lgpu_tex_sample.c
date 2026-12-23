@@ -576,3 +576,125 @@ sample_lanes:
   (void)per_element;  // granularity is encoded in lodv/ilevel layout
   return 0;
 }
+
+/* lp_build_log2 (lp_bld_arit.c, LOG_POLY_DEGREE 4, no edge-case
+ * handling): exponent/mantissa split, y = (mant-1)/(mant+1),
+ * z = y^2, res = mad(y, P(z), logexp) with P the even/odd
+ * polynomial form. Coefficients are the f32 roundings of the
+ * double table. */
+static uint32_t log2_poly(uint32_t xb) {
+  static const uint32_t coef[5] = {
+    0x4038aa3bu, 0x3f7637f9u, 0x3f13d321u, 0x3ece8316u, 0x3ed03d59u
+  };
+  const int32_t logexp_i = (int32_t)((xb >> 23) & 0xffu) - 127;
+  const uint32_t logexp = lgpu_sf_from_i32(logexp_i);
+  const uint32_t mant = (xb & 0x7fffffu) | 0x3f800000u;
+  const uint32_t y = lgpu_sf_div(lgpu_sf_sub(mant, LGPU_SF_1),
+                                 lgpu_sf_add(mant, LGPU_SF_1));
+  const uint32_t z = lgpu_sf_mul(y, y);
+  uint32_t even = 0, odd = 0;
+  int have_even = 0, have_odd = 0;
+  for (int i = 5; i-- > 0;) {
+    if (i % 2 == 0) {
+      even = have_even ? lgpu_sf_muladd(z, even, coef[i]) : coef[i];
+      have_even = 1;
+    } else {
+      odd = have_odd ? lgpu_sf_muladd(z, odd, coef[i]) : coef[i];
+      have_odd = 1;
+    }
+  }
+  const uint32_t pz = lgpu_sf_muladd(odd, z, even);
+  return lgpu_sf_muladd(y, pz, logexp);
+}
+
+int lgpu_tex_lodq(const struct lgpu_tex_image *img,
+                  const struct lgpu_samp_desc *sd,
+                  const float *coords, float *out) {
+  if (!img || img->target != 2) return -1;
+  if (img->levels < 1 || img->levels > LGPU_TEX_SAMPLE_MAX_LEVELS)
+    return -1;
+  if (!sd) return -1;
+  if (sd->compare_func != 0) return -1;
+  if (sd->max_aniso > 1) return -1;
+  if (sd->min_filter != FILT_NEAREST && sd->min_filter != FILT_LINEAR)
+    return -1;
+  if (sd->mag_filter != FILT_NEAREST && sd->mag_filter != FILT_LINEAR)
+    return -1;
+  if (sd->mip_filter != MIP_NEAREST && sd->mip_filter != MIP_LINEAR &&
+      sd->mip_filter != MIP_NONE)
+    return -1;
+
+  const float min_lod = lgpu_sfp_float(lgpu_sf_div(
+      lgpu_sf_from_ui32(sd->min_lod_x16), LGPU_SF_16));
+  const float max_lod = lgpu_sfp_float(lgpu_sf_div(
+      lgpu_sf_from_ui32(sd->max_lod_x16), LGPU_SF_16));
+  /* Static-state apply flags, as in lgpu_tex_sample; the mip
+   * filter is NOT collapsed for a single-level view here:
+   * lp_build_sample_soa_code keeps it for op_is_lodq. */
+  int apply_min_lod = 0, apply_max_lod = 0;
+  if (sd->mip_filter != MIP_NONE || sd->min_filter != sd->mag_filter) {
+    if (!lgpu_sf_eq(lgpu_sfp_bits(min_lod), lgpu_sfp_bits(max_lod))) {
+      apply_min_lod = lgpu_sf_lt(LGPU_SF_0, lgpu_sfp_bits(min_lod));
+      apply_max_lod = lgpu_sf_lt(
+          lgpu_sfp_bits(max_lod),
+          lgpu_sf_from_i32(PIPE_MAX_TEXTURE_LEVELS - 1));
+    }
+  }
+  const int lod_bias_non_zero =
+      !lgpu_sf_eq(lgpu_sfp_bits(sd->lod_bias), LGPU_SF_0);
+  const uint32_t last = lgpu_sf_from_i32((int32_t)img->levels - 1);
+
+  for (int q = 0; q < 2; q++) {
+    /* Per-quad rho from the top-left lane's derivatives
+     * (lp_build_packed_ddx_ddy_twocoord + lp_build_rho
+     * no_rho_approx), broadcast to the quad's lanes. */
+    const float *sv = coords + 4 * q;
+    const float *tv = coords + 8 + 4 * q;
+    const uint32_t dsdx = lgpu_sf_sub(lgpu_sfp_bits(sv[1]),
+                                      lgpu_sfp_bits(sv[0]));
+    const uint32_t dsdy = lgpu_sf_sub(lgpu_sfp_bits(sv[2]),
+                                      lgpu_sfp_bits(sv[0]));
+    const uint32_t dtdx = lgpu_sf_sub(lgpu_sfp_bits(tv[1]),
+                                      lgpu_sfp_bits(tv[0]));
+    const uint32_t dtdy = lgpu_sf_sub(lgpu_sfp_bits(tv[2]),
+                                      lgpu_sfp_bits(tv[0]));
+    const uint32_t wb = lgpu_sf_from_ui32(img->width);
+    const uint32_t hb = lgpu_sf_from_ui32(img->height);
+    const uint32_t ax = lgpu_sf_mul(dsdx, wb);
+    const uint32_t ay = lgpu_sf_mul(dsdy, wb);
+    const uint32_t bx = lgpu_sf_mul(dtdx, hb);
+    const uint32_t by = lgpu_sf_mul(dtdy, hb);
+    const uint32_t rx = lgpu_sf_add(lgpu_sf_mul(ax, ax),
+                                    lgpu_sf_mul(bx, bx));
+    const uint32_t ry = lgpu_sf_add(lgpu_sf_mul(ay, ay),
+                                    lgpu_sf_mul(by, by));
+    const uint32_t rho2 = lgpu_sf_lt(ry, rx) ? rx : ry;
+    /* lod = 0.5 * lp_build_log2(rho^2) + sampler lod bias is
+     * the computed lod (out_lod); the apply clamps and then
+     * the mip-filter clamp produce the clamped lod. */
+    uint32_t lod = lgpu_sf_mul(log2_poly(rho2), LGPU_SF_HALF);
+    if (lod_bias_non_zero)
+      lod = lgpu_sf_add(lod, lgpu_sfp_bits(sd->lod_bias));
+    const uint32_t computed = lod;
+    if (apply_max_lod && lgpu_sf_lt(lgpu_sfp_bits(max_lod), lod))
+      lod = lgpu_sfp_bits(max_lod);
+    if (apply_min_lod && lgpu_sf_lt(lod, lgpu_sfp_bits(min_lod)))
+      lod = lgpu_sfp_bits(min_lod);
+    uint32_t clamped;
+    if (sd->mip_filter == MIP_NONE) {
+      clamped = LGPU_SF_0;
+    } else {
+      if (sd->mip_filter == MIP_NEAREST)
+        lod = lgpu_sf_rint(lod);
+      /* lp_build_clamp(lod, 0, last_level) */
+      clamped = lod;
+      if (lgpu_sf_lt(last, clamped)) clamped = last;
+      if (lgpu_sf_lt(clamped, LGPU_SF_0)) clamped = LGPU_SF_0;
+    }
+    for (int i = 0; i < 4; i++) {
+      out[4 * q + i] = lgpu_sfp_float(clamped);
+      out[8 + 4 * q + i] = lgpu_sfp_float(computed);
+    }
+  }
+  return 0;
+}

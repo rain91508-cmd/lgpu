@@ -191,6 +191,7 @@ TEX_SENDS = [
     "dquery.size",     # descriptor query: image dimensions (Landing 2)
     "dquery.levels",   # descriptor query: mip level count
     "dquery.samples",  # descriptor query: sample count
+    "dquery.lodq",     # descriptor query: textureQueryLod (B-LODQ)
 ]
 
 # 5.4 Graphics I/O. No VS export instruction in v1 (D-ISA-4): VS outputs
@@ -1238,9 +1239,21 @@ def decode_sprpp(word):
 # low5 0x1F and cannot alias it. aux = 0 (reserved).
 #
 #   [24:20]  rs2 = x-register holding the integer lod
-#                  (dquery.size only; ignored otherwise)
+#                  (dquery.size only; ignored otherwise).
+#                  dquery.lodq (B-LODQ, 2026-12-22): rs2 is the
+#                  source SPR bank holding the staged
+#                  coordinates in slot-table order (spatial
+#                  coords, array layer, shadow comparator when
+#                  present), the sampler handle rides the fixed
+#                  staging register x7 (t2) as for tex.sample,
+#                  and the result pair is (clamped lod,
+#                  computed lod) as f32 bit patterns -- the
+#                  gallivm lod-selector is_lodq result
+#                  (lp_build_lod_selector + the mip-filter
+#                  clamp in lp_build_sample_common), serviced
+#                  from the full static sampler/view state.
 #   [19:15]  rs1 = x-register holding the image handle
-#   [14:12]  funct3 = query (DQUERY_F3_* below; 3..7 reserved)
+#   [14:12]  funct3 = query (DQUERY_F3_* below; 4..7 reserved)
 #   [11:7]   rd  = result x-register. dquery.size writes the
 #                  packed pair at rd (low word: width |
 #                  height << 16) and rd + 1 (depth |
@@ -1259,19 +1272,22 @@ def DQUERY_FUNCT7(aux):
 DQUERY_F3_SIZE = 0
 DQUERY_F3_LEVELS = 1
 DQUERY_F3_SAMPLES = 2
+DQUERY_F3_LODQ = 3
 
 DQUERY_MNEMONICS = {
     DQUERY_F3_SIZE: "dquery.size",
     DQUERY_F3_LEVELS: "dquery.levels",
     DQUERY_F3_SAMPLES: "dquery.samples",
+    DQUERY_F3_LODQ: "dquery.lodq",
 }
 
 
 def enc_dquery(funct3, rd, rs1, rs2=0):
     """Encode one dquery-group instruction (see the layout
     comment above). rd is the result x-register (the pair base
-    for dquery.size); rs1 holds the image handle; rs2 holds the
-    integer lod for dquery.size."""
+    for dquery.size / dquery.lodq); rs1 holds the image handle;
+    rs2 holds the integer lod for dquery.size and the source SPR
+    bank for dquery.lodq."""
     if funct3 not in DQUERY_MNEMONICS:
         raise ValueError("dquery funct3 out of range: %r" % (funct3,))
     for v in (rd, rs1, rs2):

@@ -64,4 +64,19 @@ int lgpu_tex_sample(const struct lgpu_tex_image *img,
                     unsigned funct3, unsigned aux,
                     const float *coords, const float *lod, float *out);
 
+/* dquery.lodq (B-LODQ): one 8-lane block of textureQueryLod.
+ * coords as above; out SoA [2][8]: row 0 the clamped lod, row 1
+ * the computed lod (gallivm lp_build_sample_common is_lodq
+ * texel_out[0]/[1]). Same covered set as lgpu_tex_sample,
+ * minus the texel-format requirements the query never reads
+ * (format/tiling/wrap are not consulted); anisotropy and
+ * compare mode fault, as there. The descriptor min/max lod are
+ * the x16-quantized publication, so the block clamp is the
+ * descriptor-precision form of the service's full-precision
+ * clamp -- the same precision boundary every block sampler
+ * state read already has. */
+int lgpu_tex_lodq(const struct lgpu_tex_image *img,
+                  const struct lgpu_samp_desc *samp,
+                  const float *coords, float *out);
+
 #endif

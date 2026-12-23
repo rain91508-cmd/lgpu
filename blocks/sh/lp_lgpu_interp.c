@@ -2311,7 +2311,10 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
              * op.group. M3 async model (G7): SYNC means the
              * results are already installed; ASYNC pends the
              * destination in the scoreboard (the SPR bank bit for
-             * tex/stex/iatom, the x pair for dquery) and counts
+             * tex/stex/iatom, the x pair for dquery -- size and
+             * lodq, B-LODQ funct3 3, whose rs2 field is the
+             * source SPR bank of staged coordinates with the
+             * sampler handle in x7) and counts
              * the op outstanding (the shell clears both when it
              * installs the response); FULL parks the warp to
              * re-issue once the queue drains; FAULT faults the
@@ -2353,11 +2356,12 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                   w->tex_out_stores++;
                } else if (op.group == LGPU_DQUERY_FUNCT5) {
                   /* dquery results are the x register rd (the
-                   * pair at rd/rd+1 for size). */
+                   * pair at rd/rd+1 for size and lodq). */
                   if (op.rd > 30)
                      FAULT();
                   w->pend_x |= 1u << op.rd;
-                  if (op.funct3 == LGPU_DQUERY_F3_SIZE)
+                  if (op.funct3 == LGPU_DQUERY_F3_SIZE ||
+                      op.funct3 == LGPU_DQUERY_F3_LODQ)
                      w->pend_x |= 1u << (op.rd + 1);
                   w->tex_out_loads++;
                } else if (op.group == LGPU_TEX_FUNCT5 &&
