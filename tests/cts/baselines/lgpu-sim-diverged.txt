@@ -1,286 +1,240 @@
-# LGPU-owned sim-vs-reference divergences. Recorded from the
-# CI recount of 2026-12-17
-# (https://github.com/rain91508-cmd/lgpu/actions/runs/50102568627
-# + shard-18 recovery run 50120266438;
-# lgpu 55464d6, mesa_ref adfaefa8cff4a21cc7bb9069d156ed749d5b8eca):
-# 264 cases. 260 are the defect-13 remainder (252
-# glsl.atomic_operations *_reference, 7 pipeline.*.misc, 1
-# glsl.helper_invocations.load_from_address; all Pass,Crash):
-# cases whose shaders decline and whose native-fallback
-# execution dereferences app-written buffer device addresses
-# under the GPU-address handout (defect-8 mechanism; user
-# rulings 2026-12-12/13). The local verdicts of record exclude
-# them as declined/not-run; CI applies no exclusion, so they
-# record here. The 4 fragcoord_msaa cases that also stood
-# here under gates item 6 judgment call (a) were retired
-# 2026-12-21 by the xlate-mseval landing (record
-# runs/xlate-mseval-2026-12-21.md): the per-sample
-# gl_FragCoord carriage landed in xlate-smalls, no
-# CSR/param word was needed, and the cases pass executed
-# on both arms locally. The Dec-14 ledger's instability case
-# (image.non_uniform_offset_sample.texture_proj_offset.single_mip_frag)
-# passed in this run and left the set. See
-# runs/ci-recount-2026-12-17.md for the full ledger. Any
-# OTHER sim verdict that differs from the reference arm is
-# unrecorded and fails the shard under gate=all.
+# LGPU-owned sim-vs-reference divergences. Recorded from
+# the CI recount of 2026-12-22
+# (https://github.com/rain91508-cmd/lgpu/actions/runs/51234381564
+# + shard-15 recovery run 51251324009; lgpu 1a19123,
+# mesa_ref 544f09d214cbec57cbff953d99d464aaa495fae8):
+# 216 cases, all defect-13 remainder, all Pass,Crash,
+# all glsl.atomic_operations *_reference in non-fragment
+# stages (vertex/geometry/tess/mesh/task): cases whose
+# shaders decline and whose native-fallback execution
+# dereferences app-written buffer device addresses under
+# the GPU-address handout (defect-8 mechanism; user
+# rulings 2026-12-12/13). The 44 fragment-stage /
+# helper_invocations / pipeline-misc members of the
+# Dec-17 set of 260 retired in this recount: B-FSGLOBAL
+# admitted their FS global forms, they now execute and
+# Pass, and no case in this file declines any more.
+# The 224 image.texel_view_compatible divergences named
+# by the Dec-21 recount also retired (texel-view fix,
+# mesa f2beab1) and were never ledgered here. Zero
+# entrants, zero pair changes vs the previous baseline.
+# See runs/ci-recount-2026-12-22.md for the full ledger.
+# Any OTHER sim verdict that differs from the reference
+# arm is unrecorded and fails the shard under gate=all.
 # Format: case,RefVerdict,SimVerdict.
-dEQP-VK.glsl.atomic_operations.add_float32_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_float32_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_float32_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_float32_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_float32_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_float32_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_float32_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.add_signed64bit_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_signed64bit_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_signed64bit_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_signed64bit_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_signed64bit_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_signed64bit_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_signed64bit_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.add_signed_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_signed_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_signed_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_signed_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_signed_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_signed_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_signed_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.add_unsigned64bit_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_unsigned64bit_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_unsigned64bit_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_unsigned64bit_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_unsigned64bit_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_unsigned64bit_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_unsigned64bit_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.add_unsigned_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_unsigned_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_unsigned_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_unsigned_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_unsigned_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_unsigned_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_unsigned_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.and_signed64bit_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.and_signed64bit_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.and_signed64bit_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.and_signed64bit_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.and_signed64bit_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.and_signed64bit_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.and_signed64bit_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.and_signed_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.and_signed_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.and_signed_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.and_signed_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.and_signed_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.and_signed_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.and_signed_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.and_unsigned64bit_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.and_unsigned64bit_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.and_unsigned64bit_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.and_unsigned64bit_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.and_unsigned64bit_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.and_unsigned64bit_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.and_unsigned64bit_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.and_unsigned_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.and_unsigned_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.and_unsigned_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.and_unsigned_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.and_unsigned_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.and_unsigned_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.and_unsigned_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.comp_swap_signed64bit_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.comp_swap_signed64bit_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.comp_swap_signed64bit_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.comp_swap_signed64bit_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.comp_swap_signed64bit_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.comp_swap_signed64bit_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.comp_swap_signed64bit_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.comp_swap_signed_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.comp_swap_signed_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.comp_swap_signed_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.comp_swap_signed_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.comp_swap_signed_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.comp_swap_signed_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.comp_swap_signed_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.comp_swap_unsigned64bit_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.comp_swap_unsigned64bit_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.comp_swap_unsigned64bit_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.comp_swap_unsigned64bit_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.comp_swap_unsigned64bit_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.comp_swap_unsigned64bit_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.comp_swap_unsigned64bit_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.comp_swap_unsigned_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.comp_swap_unsigned_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.comp_swap_unsigned_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.comp_swap_unsigned_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.comp_swap_unsigned_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.comp_swap_unsigned_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.comp_swap_unsigned_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.exchange_float32_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_float32_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_float32_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_float32_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_float32_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_float32_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_float32_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.exchange_signed64bit_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_signed64bit_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_signed64bit_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_signed64bit_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_signed64bit_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_signed64bit_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_signed64bit_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.exchange_signed_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_signed_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_signed_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_signed_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_signed_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_signed_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_signed_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.exchange_unsigned64bit_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_unsigned64bit_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_unsigned64bit_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_unsigned64bit_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_unsigned64bit_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_unsigned64bit_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_unsigned64bit_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.exchange_unsigned_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_unsigned_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_unsigned_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_unsigned_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_unsigned_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_unsigned_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.exchange_unsigned_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.max_float32_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_float32_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_float32_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_float32_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_float32_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_float32_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_float32_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.max_signed64bit_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_signed64bit_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_signed64bit_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_signed64bit_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_signed64bit_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_signed64bit_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_signed64bit_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.max_signed_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_signed_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_signed_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_signed_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_signed_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_signed_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_signed_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.max_unsigned64bit_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_unsigned64bit_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_unsigned64bit_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_unsigned64bit_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_unsigned64bit_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_unsigned64bit_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_unsigned64bit_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.max_unsigned_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_unsigned_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_unsigned_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_unsigned_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_unsigned_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_unsigned_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.max_unsigned_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.min_float32_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_float32_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_float32_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_float32_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_float32_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_float32_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_float32_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.min_signed64bit_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_signed64bit_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_signed64bit_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_signed64bit_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_signed64bit_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_signed64bit_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_signed64bit_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.min_signed_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_signed_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_signed_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_signed_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_signed_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_signed_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_signed_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.min_unsigned64bit_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_unsigned64bit_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_unsigned64bit_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_unsigned64bit_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_unsigned64bit_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_unsigned64bit_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_unsigned64bit_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.min_unsigned_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_unsigned_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_unsigned_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_unsigned_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_unsigned_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_unsigned_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.min_unsigned_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.or_signed64bit_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.or_signed64bit_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.or_signed64bit_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.or_signed64bit_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.or_signed64bit_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.or_signed64bit_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.or_signed64bit_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.or_signed_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.or_signed_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.or_signed_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.or_signed_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.or_signed_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.or_signed_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.or_signed_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.or_unsigned64bit_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.or_unsigned64bit_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.or_unsigned64bit_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.or_unsigned64bit_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.or_unsigned64bit_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.or_unsigned64bit_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.or_unsigned64bit_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.or_unsigned_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.or_unsigned_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.or_unsigned_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.or_unsigned_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.or_unsigned_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.or_unsigned_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.or_unsigned_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.xor_signed64bit_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_signed64bit_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_signed64bit_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_signed64bit_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_signed64bit_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_signed64bit_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_signed64bit_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.xor_signed_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_signed_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_signed_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_signed_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_signed_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_signed_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_signed_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.xor_unsigned64bit_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_unsigned64bit_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_unsigned64bit_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_unsigned64bit_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_unsigned64bit_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_unsigned64bit_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_unsigned64bit_vertex_reference,Pass,Crash
-dEQP-VK.glsl.atomic_operations.xor_unsigned_fragment_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_unsigned_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_unsigned_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_unsigned_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_unsigned_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_unsigned_tess_eval_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_unsigned_vertex_reference,Pass,Crash
-dEQP-VK.glsl.helper_invocations.load_from_address,Pass,Crash
-dEQP-VK.pipeline.fast_linked_library.misc.color_write_mask_none,Pass,Crash
-dEQP-VK.pipeline.monolithic.misc.color_write_mask_none,Pass,Crash
-dEQP-VK.pipeline.pipeline_library.misc.color_write_mask_none,Pass,Crash
-dEQP-VK.pipeline.shader_object_linked_binary.misc.color_write_mask_none,Pass,Crash
-dEQP-VK.pipeline.shader_object_linked_spirv.misc.color_write_mask_none,Pass,Crash
-dEQP-VK.pipeline.shader_object_unlinked_binary.misc.color_write_mask_none,Pass,Crash
-dEQP-VK.pipeline.shader_object_unlinked_spirv.misc.color_write_mask_none,Pass,Crash
