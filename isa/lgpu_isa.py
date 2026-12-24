@@ -1798,7 +1798,21 @@ PARAM_CS_FIRST_HANDLE_W = 52      # + slot (0..31): tex-slot handle words
 # tests/cts/runs/diverged61-2026-12-18.md.
 PARAM_CS_CONST_SIZE_W = 84   # + binding (0..15): u32 const num_elements
 PARAM_CS_SSBO_SIZE_W = 100   # + binding (0..31): u32 SSBO num_elements
-PARAM_CS_WORDS = 132
+
+# Dynamic-slot count area (section 9 amendment, 2026-12-24,
+# handle-chain admission): 32 words appended after the CS block,
+# one per tex slot. A dynamically-indexed descriptor-array slot
+# whose element count the shader does not declare (runtime-sized
+# array, several array bindings, RT dispatcher) resolves its
+# exact count at launch from the bound set's noted binding
+# extent; the builder publishes the resolved count here and the
+# translator's index guard loads it (idx >= count selects the
+# all-ones handle). Static slots and declared-count dynamic
+# slots publish their count or 0; only the guard reads the word,
+# and only for a launch-resolved slot. FS words 106..137 and
+# VS words 132..163 are the same area under stage constants.
+PARAM_CS_FIRST_COUNT_W = 132  # + slot (0..31): dynamic element count
+PARAM_CS_WORDS = 164
 
 
 def param_handle_word(index):
@@ -1850,7 +1864,8 @@ PARAM_VS_SAMP_TABLE_BYTES_W = 51  # u32: sampler descriptor table size, bytes
 PARAM_VS_FIRST_HANDLE_W = 52      # + slot (0..31): tex-slot handle words
 PARAM_VS_CONST_SIZE_W = 84   # + binding (0..15): u32 const num_elements
 PARAM_VS_SSBO_SIZE_W = 100   # + binding (0..31): u32 SSBO num_elements
-PARAM_VS_WORDS = 132
+PARAM_VS_FIRST_COUNT_W = 132  # + slot (0..31): dynamic count (2026-12-24)
+PARAM_VS_WORDS = 164
 
 
 def param_vs_handle_word(index):
@@ -1919,6 +1934,7 @@ PARAM_FS_NR_SSBO_BASES = 16   # words 52..67
 # occupy 68..73).  Unbound slots publish 0.
 PARAM_FS_CONST_SIZE_W = 74   # + binding (0..15): u32 const num_elements
 PARAM_FS_SSBO_SIZE_W = 90    # + binding (0..15): u32 SSBO num_elements
-PARAM_FS_WORDS = 106
+PARAM_FS_FIRST_COUNT_W = 106  # + slot (0..31): dynamic count (2026-12-24)
+PARAM_FS_WORDS = 138
 PARAM_FS_POS_COEF_F32S = ["z_a0", "z_dadx", "z_dady",
                           "w_a0", "w_dadx", "w_dady"]

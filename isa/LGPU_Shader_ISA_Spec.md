@@ -577,6 +577,7 @@ the block halves in bytes). For FS, the block's layout is pinned (S3/S5, reconci
 | 36..51 | Constant-buffer base VAs, one per constant buffer (16; push constants ride UBO 0), read by FS `load_ubo` |
 | 52..67 | SSBO base VAs, one per SSBO binding (16), read by FS `load_ssbo` / `store_ssbo` (pinned M5, E-M5-2; previously reserved) |
 | 68.. | Position slot's z/w plane coefficients at PARAM_FS_POS_W = 68 (six f32, byte offset 272) |
+| 106..137 | Dynamic-slot count words, one per tex slot (2026-12-24 amendment): the launch-resolved element count of a dynamically-indexed descriptor-array slot whose count the shader does not declare; the compiler's index guard loads it. CS/VS carry the same area at words 132..163 |
 
 The allocation rule that keeps the areas disjoint is the slot
 cap: handles can never reach word 36 because a program holds at
