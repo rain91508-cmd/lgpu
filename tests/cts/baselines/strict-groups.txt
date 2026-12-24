@@ -1,3 +1,21 @@
 # Groups at zero declines, under strict mode (any decline
-# fails the run). Empty at Phase-1 seeding: no group has
-# reached zero yet. One group prefix per line.
+# fails the run). One group prefix per line; prefixes are
+# exactly the tranche groups of ../groups.txt.
+#
+# Every group is strict (policy step 2026-12-23, record
+# ../runs/strict-groups-2026-12-23.md): eight groups were at
+# zero declines in the CI recount of 2026-12-23b, and glsl.
+# reached zero with the VS frame-codegen landing (the last
+# 6 declines, directed-verified executed; full-set proof is
+# the next recount's). Strict checks declines only: the 180
+# recorded glsl. divergences (defect-13 stage remainder,
+# lgpu-sim-diverged.txt) decline nothing and do not interact.
+dEQP-VK.api.
+dEQP-VK.image.
+dEQP-VK.texture.
+dEQP-VK.pipeline.
+dEQP-VK.fragment_operations.
+dEQP-VK.glsl.
+dEQP-VK.compute.
+dEQP-VK.draw.
+dEQP-VK.query_pool.
