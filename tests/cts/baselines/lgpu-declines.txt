@@ -1,19 +1,27 @@
 # LGPU-owned per-case decline expectations (sim arm).
-# Recorded from the CI recount of 2026-12-22
-# (https://github.com/rain91508-cmd/lgpu/actions/runs/51234381564
-# + shard-15 recovery run 51251324009; lgpu 1a19123,
-# mesa_ref 544f09d214cbec57cbff953d99d464aaa495fae8):
-# ZERO cases. The translator declined no shader in the
-# whole tranche: 2,167,882 translations, 0 declined
-# events, PASS-VIA-FALLBACK 0. The Dec-21 recount's
-# remaining 26,828 xlate-declining cases (63,797 events)
-# were retired by the four census bundles (B-OUTARRAY,
-# B-F64IN, B-FSGLOBAL, B-LODQ; records in ../runs/),
-# with unmasking measured at 0 in this recount. This
-# file previously carried the Dec-17 derivation
-# (473,896 cases), frozen through the Dec-18 and
-# Dec-21 STOP recounts. See
-# runs/ci-recount-2026-12-22.md for the full ledger.
-# Cases not listed are expected to decline zero shaders
-# -- now every case.
+# Recorded from the CI recount of 2026-12-23
+# (https://github.com/rain91508-cmd/lgpu/actions/runs/51449911449
+# + shard-16 recovery run 51467246864; lgpu b7713bf,
+# mesa_ref a22f01b3523d8049727017a7150fefeb78580056):
+# 6 cases / 6 events, all kind=codegen, all Pass via
+# fallback: the honest frame-size remainder
+# (glsl.indexing.uniform_array dynamic_loop_read_vertex x4,
+# glsl.struct.uniform dynamic_loop*_vertex x2; translated
+# frame 2,064-5,808 B exceeds the 2,048 B bound; frame-bound
+# provisioning is a named leftover, not taken). The Dec-23
+# STOP recount's 1,262 declining cases (1,862 events) were
+# otherwise retired by the VS shim fixes + draw_id CSR +
+# VS f64 stores (records runs/vs-shimfixes-2026-12-23.md,
+# runs/vs-drawid-f64-2026-12-23.md): 1,256 decline leavers,
+# 0 entrants vs the STOP set. Vs the Dec-22 zero-decline
+# baseline these 6 are the only entrants -- pipelines the
+# B-VSGLOBAL one-element VS gate newly attempts. See
+# runs/ci-recount-2026-12-23b.md for the full ledger.
+# Cases not listed are expected to decline zero shaders.
 # Format: case,N.
+dEQP-VK.glsl.indexing.uniform_array.float_dynamic_loop_read_vertex,1
+dEQP-VK.glsl.indexing.uniform_array.vec2_dynamic_loop_read_vertex,1
+dEQP-VK.glsl.indexing.uniform_array.vec3_dynamic_loop_read_vertex,1
+dEQP-VK.glsl.indexing.uniform_array.vec4_dynamic_loop_read_vertex,1
+dEQP-VK.glsl.struct.uniform.dynamic_loop_nested_struct_array_vertex,1
+dEQP-VK.glsl.struct.uniform.dynamic_loop_struct_array_vertex,1
