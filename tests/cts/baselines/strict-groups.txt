@@ -1,8 +1,10 @@
 # Groups at zero declines, under strict mode (any decline
-# fails the run). One group prefix per line; prefixes are
-# exactly the tranche groups of ../groups.txt.
+# fails the run). One group prefix per line. These are the
+# original 9 tranche groups of ../groups.txt; groups admitted
+# later (tranche 1, 2026-12-24) join this file only when a
+# recount proves them at zero declines.
 #
-# Every group is strict (policy step 2026-12-23, record
+# Every original group is strict (policy step 2026-12-23, record
 # ../runs/strict-groups-2026-12-23.md): eight groups were at
 # zero declines in the CI recount of 2026-12-23b, and glsl.
 # reached zero with the VS frame-codegen landing (the last

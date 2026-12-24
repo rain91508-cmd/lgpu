@@ -43,3 +43,33 @@ dEQP-VK.glsl.
 dEQP-VK.compute.
 dEQP-VK.draw.
 dEQP-VK.query_pool.
+#
+# Tranche 1 admission (user ruling 2026-12-24, scope census
+# 2026-12-24 tranches 1,2,3,4,7,13; record
+# runs/admit-tranche1-2026-12-24.md): the admission-only groups
+# below join the tranche, 508,707 mustpass cases. They are NOT
+# strict yet: a group joins baselines/strict-groups.txt only
+# when a recount proves it at zero declines (strict-per-group
+# policy). The local sample found mechanism debt inside
+# binding_model / synchronization{,2} / memory_model /
+# descriptor_indexing (divergences and declines, enumerated in
+# the record); admission ledgers it, the recount measures it.
+dEQP-VK.synchronization.
+dEQP-VK.synchronization2.
+dEQP-VK.renderpasses.
+dEQP-VK.binding_model.
+dEQP-VK.spirv_assembly.
+dEQP-VK.ssbo.
+dEQP-VK.ubo.
+dEQP-VK.memory.
+dEQP-VK.memory_model.
+dEQP-VK.descriptor_indexing.
+dEQP-VK.rasterization.
+dEQP-VK.clipping.
+dEQP-VK.depth.
+dEQP-VK.multiview.
+dEQP-VK.dynamic_state.
+dEQP-VK.conditional_rendering.
+dEQP-VK.imageless_framebuffer.
+dEQP-VK.info.
+dEQP-VK.device_group.
