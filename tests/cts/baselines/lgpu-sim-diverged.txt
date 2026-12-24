@@ -1,8 +1,8 @@
 # LGPU-owned sim-vs-reference divergences. Recorded from
-# the CI recount of 2026-12-23
-# (https://github.com/rain91508-cmd/lgpu/actions/runs/51449911449
-# + shard-16 recovery run 51467246864; lgpu b7713bf,
-# mesa_ref a22f01b3523d8049727017a7150fefeb78580056):
+# the CI recount of 2026-12-23c
+# (https://github.com/rain91508-cmd/lgpu/actions/runs/51492827317
+# + shard-16/18 recovery run 51510018881; lgpu 13ee4de,
+# mesa_ref 01302dee705ec590d5ddd723197dff07b0da36c9):
 # 180 cases, all defect-13 remainder, all Pass,Crash,
 # all glsl.atomic_operations *_reference in geometry /
 # tess_ctrl / tess_eval / mesh / task stages (36 each):
@@ -10,14 +10,10 @@
 # shader is never attempted and native JIT dereferences the
 # app-written buffer device address -- a GPU-space registry
 # address under the defect-8 handout -- as a host pointer.
-# The 36 vertex members of the Dec-22 set of 216 retired
-# via B-VSGLOBAL (mesa 19d9e2f); the 691 divergences named
-# by the Dec-23 STOP recount retired via the VS shim fixes
-# (mesa 17b8c12) and were never ledgered here. Zero
-# entrants, zero pair changes vs the previous baseline;
-# no case in this file declines. Retiring the 180 needs
-# stage support (scope decision). See
-# runs/ci-recount-2026-12-23b.md for the full ledger.
+# Set-exact vs the Dec-23b baseline: leavers 0, entrants 0,
+# pair changes 0; no case in this file declines. Retiring
+# the 180 needs stage support (scope decision). See
+# runs/ci-recount-2026-12-23c.md for the full ledger.
 # Any OTHER sim verdict that differs from the reference
 # arm is unrecorded and fails the shard under gate=all.
 # Format: case,RefVerdict,SimVerdict.

@@ -6,8 +6,8 @@
 # ../runs/strict-groups-2026-12-23.md): eight groups were at
 # zero declines in the CI recount of 2026-12-23b, and glsl.
 # reached zero with the VS frame-codegen landing (the last
-# 6 declines, directed-verified executed; full-set proof is
-# the next recount's). Strict checks declines only: the 180
+# 6 declines); full-set proof supplied by the CI recount
+# of 2026-12-23c (strict violations 0 in all 9 groups). Strict checks declines only: the 180
 # recorded glsl. divergences (defect-13 stage remainder,
 # lgpu-sim-diverged.txt) decline nothing and do not interact.
 dEQP-VK.api.
