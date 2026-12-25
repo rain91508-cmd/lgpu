@@ -9,6 +9,19 @@ How a run works:
   * The caselist is split into chunks (--chunk-size). Chunks run as
     separate deqp-vk processes, up to --jobs concurrently, each with
     its own .qpa log and merged stdout+stderr capture.
+  * --mem-budget-gb (default 0 = unlimited) gates deqp launches on
+    memory: before a new deqp process (chunk or isolated re-run)
+    starts, the summed RSS of the deqp processes already running
+    must be under the budget, else the launch waits (polling). A
+    launch with nothing else running always proceeds, so a single
+    case may exceed the budget alone. This bounds aggregate RSS
+    when several multi-GB cases land in nearby chunks (recount
+    shard 6: three cooperative_matrix spacetodepth cases,
+    3.5-5.8 GB RSS each in the sim arm, ballooned concurrently at
+    --jobs 4 to ~17 GB and OOM-killed the 16 GB CI runner). It
+    changes scheduling only, never verdicts. RSS is read from
+    /proc/<pid>/status (VmRSS); where that is unreadable the gate
+    never waits (unlimited).
   * Verdicts come from the .qpa (the canonical record):
     '#beginTestCaseResult <case>' ... '<Result StatusCode="X">'.
     Result names are canonicalised: Pass/QualityWarning/
@@ -53,6 +66,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -131,10 +145,124 @@ def parse_stream(path):
     return per_case, unattributed
 
 
-def run_deqp(deqp, cases, workdir, tag, env, timeout, cwd):
+def _rss_bytes(pid):
+    """VmRSS of pid in bytes, or None if unreadable (non-Linux,
+    process gone, zombie)."""
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+class MemBudget:
+    """Gate deqp launches so the aggregate RSS of the running deqp
+    children stays under a budget (see module docstring). A budget
+    of 0 disables the gate entirely."""
+
+    def __init__(self, budget_gb):
+        self.budget_gb = budget_gb
+        self.budget = int(budget_gb * 1024 ** 3)
+        self._pids = set()
+        self._lock = threading.Lock()
+        # Serialises launchers across wait+spawn+register so two
+        # threads cannot both pass the gate on the same stale RSS
+        # reading. Runners unregister under _lock only, so a waiting
+        # launcher never blocks a finishing child (no deadlock: the
+        # children whose RSS is being waited on run in other threads
+        # and finish independently).
+        self.launch_lock = threading.Lock()
+        self.peak_rss = 0
+        self._stop = threading.Event()
+        self._sampler = None
+
+    @property
+    def enabled(self):
+        return self.budget > 0
+
+    def _aggregate(self):
+        """(running children, summed RSS bytes). A child whose RSS
+        is unreadable counts as running but adds 0, so on a platform
+        without /proc the sum stays 0 and the gate never waits."""
+        with self._lock:
+            pids = list(self._pids)
+        running = 0
+        total = 0
+        for pid in pids:
+            rss = _rss_bytes(pid)
+            if rss is not None:
+                running += 1
+                total += rss
+            else:
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    pass
+                else:
+                    running += 1
+        return running, total
+
+    def wait_for_slot(self):
+        """Block until a launch is allowed: nothing else running
+        (a single case may exceed the budget alone), or aggregate
+        RSS under budget. Caller holds launch_lock."""
+        waited = False
+        while True:
+            running, total = self._aggregate()
+            if running == 0 or total < self.budget:
+                if waited:
+                    print(f"mem-budget: launching (aggregate deqp RSS "
+                          f"{total / 1024 ** 3:.2f} GiB, {running} "
+                          f"running, budget {self.budget_gb:g} GiB)",
+                          file=sys.stderr, flush=True)
+                return
+            if not waited:
+                print(f"mem-budget: aggregate deqp RSS "
+                      f"{total / 1024 ** 3:.2f} GiB >= budget "
+                      f"{self.budget_gb:g} GiB with {running} running; "
+                      f"delaying launch", file=sys.stderr, flush=True)
+                waited = True
+            time.sleep(1.0)
+
+    def register(self, pid):
+        with self._lock:
+            self._pids.add(pid)
+
+    def unregister(self, pid):
+        with self._lock:
+            self._pids.discard(pid)
+
+    def start(self):
+        """Sample aggregate RSS once a second for the run summary."""
+        if not self.enabled:
+            return
+
+        def sample():
+            while True:
+                _, total = self._aggregate()
+                if total > self.peak_rss:
+                    self.peak_rss = total
+                if self._stop.wait(1.0):
+                    return
+
+        self._sampler = threading.Thread(target=sample, daemon=True)
+        self._sampler.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._sampler is not None:
+            self._sampler.join(timeout=2.0)
+
+
+def run_deqp(deqp, cases, workdir, tag, env, timeout, cwd, budget=None):
     """Run one deqp-vk process over `cases`. Returns
     (verdicts, acct_per_case, unattributed, status) with status in
-    {"ok", "died", "timeout"}."""
+    {"ok", "died", "timeout"}. With a MemBudget, the launch first
+    waits for aggregate-RSS headroom (chunk and isolated re-run
+    processes alike)."""
     casefile = os.path.join(workdir, f"{tag}.cases.txt")
     qpafile = os.path.join(workdir, f"{tag}.qpa")
     logfile = os.path.join(workdir, f"{tag}.log")
@@ -147,13 +275,28 @@ def run_deqp(deqp, cases, workdir, tag, env, timeout, cwd):
            "--deqp-log-shader-sources=disable"]
     status = "ok"
     with open(logfile, "wb") as log:
+        def spawn():
+            return subprocess.Popen(cmd, stdout=log,
+                                    stderr=subprocess.STDOUT,
+                                    env=env, cwd=cwd)
+
+        if budget is not None and budget.enabled:
+            with budget.launch_lock:
+                budget.wait_for_slot()
+                proc = spawn()
+                budget.register(proc.pid)
+        else:
+            proc = spawn()
         try:
-            r = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT,
-                               env=env, timeout=timeout, cwd=cwd)
-            if r.returncode != 0:
+            if proc.wait(timeout=timeout) != 0:
                 status = "died"
         except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
             status = "timeout"
+        finally:
+            if budget is not None and budget.enabled:
+                budget.unregister(proc.pid)
     verdicts = parse_qpa(qpafile)
     acct, unattributed = parse_stream(logfile)
     return verdicts, acct, unattributed, status
@@ -175,6 +318,12 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--workdir", required=True)
     ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--mem-budget-gb", type=float, default=0.0,
+                    help="gate deqp launches so aggregate RSS of "
+                         "running deqp children stays under this "
+                         "many GiB (0 = unlimited, the default); a "
+                         "launch with nothing else running always "
+                         "proceeds")
     ap.add_argument("--chunk-size", type=int, default=250)
     ap.add_argument("--chunk-timeout", type=int, default=3600)
     ap.add_argument("--case-timeout", type=int, default=900)
@@ -183,6 +332,8 @@ def main():
                          "cases it already records and append the "
                          "remainder (recovery for a killed run)")
     args = ap.parse_args()
+    if args.mem_budget_gb < 0:
+        ap.error("--mem-budget-gb must be >= 0")
     # deqp-vk resolves its data files (./vulkan/amber/... and the
     # rest of the module data tree) relative to the process working
     # directory, which must be the module directory containing the
@@ -249,12 +400,14 @@ def main():
         out_f.write(json.dumps(rec, sort_keys=True) + "\n")
         out_f.flush()
 
+    budget = MemBudget(args.mem_budget_gb)
+
     def do_chunk(idx_chunk):
         idx, chunk = idx_chunk
         v, a, u, status = run_deqp(args.deqp_vk, chunk, args.workdir,
                                    f"chunk-{idx:04d}", env,
                                    args.chunk_timeout,
-                                   args.cts_build_dir)
+                                   args.cts_build_dir, budget=budget)
         return chunk, v, a, u, status
 
     retry_seq = [0]
@@ -283,7 +436,8 @@ def main():
                 v1, a1, u1, st1 = run_deqp(
                     args.deqp_vk, [c], args.workdir,
                     f"retry-{retry_seq[0]:06d}", env,
-                    args.case_timeout, args.cts_build_dir)
+                    args.case_timeout, args.cts_build_dir,
+                    budget=budget)
                 verdicts.update(v1)
                 merge_acct(a1)
                 unattributed[0] += u1[0]
@@ -306,11 +460,15 @@ def main():
                 n_crash += 1
             emit(c)
 
-    with ThreadPoolExecutor(max_workers=args.jobs) as ex:
-        futs = [ex.submit(do_chunk, ic)
-                for ic in enumerate(chunks)]
-        for fut in as_completed(futs):
-            process_chunk(*fut.result())
+    budget.start()
+    try:
+        with ThreadPoolExecutor(max_workers=args.jobs) as ex:
+            futs = [ex.submit(do_chunk, ic)
+                    for ic in enumerate(chunks)]
+            for fut in as_completed(futs):
+                process_chunk(*fut.result())
+    finally:
+        budget.stop()
     out_f.close()
 
     summary = {
@@ -323,6 +481,10 @@ def main():
         "unattributed_acct": {"translated": unattributed[0],
                               "declined": unattributed[1]},
         "wall_seconds": round(time.time() - started, 1),
+        "mem_budget_gb": args.mem_budget_gb,
+        "peak_aggregate_rss_gb": (
+            round(budget.peak_rss / 1024 ** 3, 2)
+            if budget.enabled else None),
     }
     with open(os.path.join(args.workdir, "run-summary.json"), "w") as f:
         json.dump(summary, f, indent=2, sort_keys=True)

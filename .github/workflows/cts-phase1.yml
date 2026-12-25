@@ -303,6 +303,20 @@ jobs:
             run-ref/run-summary.json
           retention-days: 14
 
+      # --mem-budget-gb 4 (sim arm only): recount shard 6 sim
+      # OOM-killed the 16 GB runner three times (exit 143) when
+      # three cooperative_matrix spacetodepth cases (3.5-5.8 GB RSS
+      # each in the sim arm) in nearby chunks ballooned
+      # concurrently at --jobs 4 (~17 GB aggregate). The budget
+      # delays chunk launches until aggregate deqp RSS is under
+      # 4 GiB; scheduling only, verdicts unaffected. The threshold
+      # sits far under runner RAM because children balloon after
+      # launch: on the shard-6 head locally, budget 10 peaked at
+      # 18.3 GiB aggregate and budget 6 at 16.5 GiB (all three
+      # killer chunks launched under the threshold, then grew),
+      # while budget 4 delays the third killer chunk until an
+      # earlier one finishes and peaked at 12.3 GiB. The ref arm
+      # is ~4x lighter on these cases and stays ungated.
       - name: Run sim arm
         run: |
           python3 tests/cts/run_arm.py \
@@ -315,6 +329,7 @@ jobs:
             --out results-sim.jsonl \
             --workdir run-sim \
             --jobs 4 \
+            --mem-budget-gb 4 \
             --resume
 
       - name: Diff against baselines
