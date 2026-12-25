@@ -1,22 +1,216 @@
 # LGPU-owned sim-vs-reference divergences. Recorded from
-# the CI recount of 2026-12-23c
-# (https://github.com/rain91508-cmd/lgpu/actions/runs/51492827317
-# + shard-16/18 recovery run 51510018881; lgpu 13ee4de,
-# mesa_ref 01302dee705ec590d5ddd723197dff07b0da36c9):
-# 180 cases, all defect-13 remainder, all Pass,Crash,
-# all glsl.atomic_operations *_reference in geometry /
-# tess_ctrl / tess_eval / mesh / task stages (36 each):
-# stages with no sim execution path, so the atomic stage's
-# shader is never attempted and native JIT dereferences the
-# app-written buffer device address -- a GPU-space registry
-# address under the defect-8 handout -- as a host pointer.
-# Set-exact vs the Dec-23b baseline: leavers 0, entrants 0,
-# pair changes 0; no case in this file declines. Retiring
-# the 180 needs stage support (scope decision). See
-# runs/ci-recount-2026-12-23c.md for the full ledger.
+# the CI recount of 2026-12-25
+# (https://github.com/rain91508-cmd/lgpu/actions/runs/51776950717
+# + shard-6 recovery run 51840120175; mesa_ref
+# b7cd13e5cc21c18d1905efeaa4e3785ce9382173, lgpu fd64716;
+# the recovery shard ran at lgpu c527c65, a harness-only
+# memory-budget scheduling change with no model or verdict
+# effect -- see runs/ci-recount-2026-12-25.md):
+# 488 cases, all reference Pass (268 sim Fail, 220 sim
+# Crash): the 180 defect-13 glsl.atomic_operations
+# *_reference cases (geometry / tess_ctrl / tess_eval /
+# mesh / task, 36 each), set-exact vs the Dec-23c
+# baseline (leavers 0, pair changes 0), plus 308
+# entrants in the groups admitted 2026-12-24/25 --
+# binding_model 186 (descriptorset_random 85,
+# descriptor_heap 63, descriptor_buffer 38),
+# memory_model 64 (message_passing.ext 24, transitive
+# coherent 20, transitive noncoherent 20),
+# spirv_assembly 40, renderpasses 16
+# (dynamic_rendering m10_feedback_loop sample_2 leg),
+# memory 2 (pipeline_barrier uniform_texel_buffer).
+# 86 of the entrants also decline (lgpu-declines.txt).
+# See runs/ci-recount-2026-12-25.md for the full ledger.
 # Any OTHER sim verdict that differs from the reference
-# arm is unrecorded and fails the shard under gate=all.
+# arm on a reference-Pass case is unrecorded and fails
+# the shard under gate=all.
 # Format: case,RefVerdict,SimVerdict.
+dEQP-VK.binding_model.descriptor_buffer.sparse_binding_buffer.mutable_descriptor.graphics_vert_type_mask1,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.sparse_binding_buffer.mutable_descriptor.graphics_vert_type_mask12,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.sparse_binding_buffer.mutable_descriptor.graphics_vert_type_mask128,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.sparse_binding_buffer.mutable_descriptor.graphics_vert_type_mask16,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.sparse_binding_buffer.mutable_descriptor.graphics_vert_type_mask192,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.sparse_binding_buffer.mutable_descriptor.graphics_vert_type_mask240,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.sparse_binding_buffer.mutable_descriptor.graphics_vert_type_mask32,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.sparse_binding_buffer.mutable_descriptor.graphics_vert_type_mask4,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.sparse_binding_buffer.mutable_descriptor.graphics_vert_type_mask48,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.sparse_binding_buffer.mutable_descriptor.graphics_vert_type_mask64,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.sparse_binding_buffer.mutable_descriptor.graphics_vert_type_mask8,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.sparse_residency_buffer.mutable_descriptor.graphics_vert_type_mask1,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.sparse_residency_buffer.mutable_descriptor.graphics_vert_type_mask12,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.sparse_residency_buffer.mutable_descriptor.graphics_vert_type_mask128,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.sparse_residency_buffer.mutable_descriptor.graphics_vert_type_mask16,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.sparse_residency_buffer.mutable_descriptor.graphics_vert_type_mask192,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.sparse_residency_buffer.mutable_descriptor.graphics_vert_type_mask240,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.sparse_residency_buffer.mutable_descriptor.graphics_vert_type_mask32,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.sparse_residency_buffer.mutable_descriptor.graphics_vert_type_mask4,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.sparse_residency_buffer.mutable_descriptor.graphics_vert_type_mask48,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.sparse_residency_buffer.mutable_descriptor.graphics_vert_type_mask64,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.sparse_residency_buffer.mutable_descriptor.graphics_vert_type_mask8,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.sparse_residency_buffer.push_template.graphics_chit_sets3_push_set2_commands_2,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.sparse_residency_buffer.push_template.graphics_comp_sets4_push_set3_commands_2,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.sparse_residency_buffer.push_template.graphics_miss_sets3_push_set0_commands_2,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.sparse_residency_buffer.push_template.graphics_rgen_sets3_push_set2_commands_2,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.sparse_residency_buffer.push_template.graphics_sect_sets4_push_set3_commands_2,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.traditional_buffer.mutable_descriptor.graphics_vert_type_mask1,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.traditional_buffer.mutable_descriptor.graphics_vert_type_mask12,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.traditional_buffer.mutable_descriptor.graphics_vert_type_mask128,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.traditional_buffer.mutable_descriptor.graphics_vert_type_mask16,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.traditional_buffer.mutable_descriptor.graphics_vert_type_mask192,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.traditional_buffer.mutable_descriptor.graphics_vert_type_mask240,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.traditional_buffer.mutable_descriptor.graphics_vert_type_mask32,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.traditional_buffer.mutable_descriptor.graphics_vert_type_mask4,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.traditional_buffer.mutable_descriptor.graphics_vert_type_mask48,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.traditional_buffer.mutable_descriptor.graphics_vert_type_mask64,Pass,Fail
+dEQP-VK.binding_model.descriptor_buffer.traditional_buffer.mutable_descriptor.graphics_vert_type_mask8,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.basic.compute.acceleration_structure,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.basic.compute.sampled_image,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.basic.compute.sampler,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.basic.compute.sampler_custom_border,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.basic.compute.storage_buffer,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.basic.compute.storage_image,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.basic.compute.storage_texel_buffer,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.basic.compute.uniform_buffer,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.basic.compute.uniform_texel_buffer,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.basic.fragment.storage_buffer,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.basic.fragment.uniform_buffer,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.basic.raygen.acceleration_structure,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.basic.raygen.sampled_image,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.basic.raygen.sampler,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.basic.raygen.sampler_custom_border,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.basic.raygen.storage_buffer,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.basic.raygen.storage_image,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.basic.raygen.storage_texel_buffer,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.basic.raygen.uniform_buffer,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.basic.raygen.uniform_texel_buffer,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.binding_mapping.heap_with_constant_offset.acceleration_structure,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.binding_mapping.heap_with_constant_offset.sampler,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.binding_mapping.heap_with_constant_offset.storage_buffer,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.binding_mapping.heap_with_constant_offset.uniform_buffer,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.binding_mapping.heap_with_indirect_index.acceleration_structure,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.binding_mapping.heap_with_indirect_index.sampled_image,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.binding_mapping.heap_with_indirect_index.sampler,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.binding_mapping.heap_with_indirect_index.storage_buffer,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.binding_mapping.heap_with_indirect_index_array.acceleration_structure,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.binding_mapping.heap_with_indirect_index_array.uniform_buffer,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.binding_mapping.heap_with_push_index.acceleration_structure,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.binding_mapping.heap_with_push_index.sampled_image,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.binding_mapping.heap_with_push_index.sampler,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.binding_mapping.heap_with_push_index.storage_buffer,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.binding_mapping.heap_with_push_index.uniform_buffer,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.binding_mapping.heap_with_push_index.uniform_texel_buffer,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.binding_mapping.heap_with_shader_record_index.storage_image,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.binding_mapping.indirect_address.acceleration_structure,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.binding_mapping.indirect_address.uniform_buffer,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.binding_mapping.push_address.acceleration_structure,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.binding_mapping.push_address.storage_buffer,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.binding_mapping.push_address.uniform_buffer,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.binding_mapping.push_data.uniform_buffer,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.binding_mapping.resource_heap_data.uniform_buffer,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.binding_mapping.shader_record_address.acceleration_structure,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.binding_mapping.shader_record_address.storage_buffer,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.binding_mapping.shader_record_address.uniform_buffer,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.binding_mapping.shader_record_data.uniform_buffer,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.combined_image_samplers.heap_with_constant_offset.embedded.basic,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.combined_image_samplers.heap_with_constant_offset.non_embedded.indexed,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.dynamic_indexing.acceleration_structure,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.dynamic_indexing.uniform_buffer,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.graphics.vertex_geometry_fragment,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.graphics.vertex_secondary_cmdbuf,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.graphics.vertex_tessellation_fragment_secondary_cmdbuf,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.graphics.vertex_tessellation_geometry_fragment,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.high_binding.count_0x4_set_0xf_binding_0x12c,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.non_packed.heap_with_indirect_index.sampler_stride_64,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.push_data_access.push_data_access,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.resource_masking.resource_masking,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.spirv.array_variable_pointers,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.switch_heaps.switch_heaps_with_push_descriptors,Pass,Fail
+dEQP-VK.binding_model.descriptor_heap.ycbcr.ycbcr,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimithigh.sbolimitlow.sampledimglow.outimgtexlow.iublimitlow.uab.sect.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimithigh.sampledimglow.outimgtexlow.noiub.uab.ahit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimghigh.outimgtexlow.iublimitlow.uab.chit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.iublimitlow.uab.sect.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.ahit.noia.6,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.chit.noia.6,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.sect.noia.5,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.dynindexed.noubo.nosbo.nosampledimg.lowimgnotex.noiub.nouab.ahit.noia.7,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.dynindexed.noubo.nosbo.nosampledimg.lowimgnotex.noiub.nouab.chit.noia.7,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.dynindexed.noubo.nosbo.nosampledimg.lowimgnotex.noiub.uab.ahit.noia.7,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.dynindexed.noubo.nosbo.nosampledimg.lowimgnotex.noiub.uab.chit.noia.7,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.dynindexed.noubo.nosbo.nosampledimg.lowimgsingletex.noiub.nouab.sect.noia.9,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.dynindexed.noubo.nosbo.nosampledimg.lowimgsingletex.noiub.uab.sect.noia.9,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.dynindexed.noubo.nosbo.nosampledimg.outimgonly.iublimitlow.nouab.sect.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.dynindexed.noubo.nosbo.nosampledimg.outimgonly.noiub.uab.ahit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.dynindexed.noubo.nosbo.nosampledimg.outimgonly.noiub.uab.sect.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.dynindexed.noubo.nosbo.nosampledimg.outimgtexlow.noiub.nouab.ahit.noia.9,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.dynindexed.noubo.nosbo.nosampledimg.outimgtexlow.noiub.nouab.chit.noia.9,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.dynindexed.noubo.nosbo.nosampledimg.outimgtexlow.noiub.uab.ahit.noia.9,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.dynindexed.noubo.nosbo.nosampledimg.outimgtexlow.noiub.uab.chit.noia.9,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.dynindexed.noubo.nosbo.nosampledimg.storageimghigh.iublimithigh.nouab.sect.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.dynindexed.noubo.nosbo.nosampledimg.storageimghigh.noiub.uab.sect.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.dynindexed.noubo.nosbo.sampledimghigh.outimgonly.noiub.nouab.sect.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.dynindexed.noubo.nosbo.sampledimglow.outimgonly.iublimitlow.uab.sect.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.dynindexed.noubo.nosbo.sampledimglow.outimgonly.noiub.nouab.sect.noia.7,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.dynindexed.noubo.nosbo.sampledimglow.outimgonly.noiub.uab.sect.noia.7,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.dynindexed.noubo.sbolimithigh.nosampledimg.outimgonly.noiub.nouab.sect.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.unifindexed.ubolimitlow.sbolimithigh.sampledimglow.lowimgnotex.iublimitlow.nouab.ahit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.unifindexed.ubolimitlow.sbolimithigh.sampledimglow.lowimgsingletex.iublimitlow.nouab.chit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.unifindexed.ubolimitlow.sbolimitlow.sampledimghigh.lowimgnotex.iublimithigh.nouab.sect.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.unifindexed.ubolimitlow.sbolimitlow.sampledimghigh.lowimgsingletex.noiub.nouab.ahit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.unifindexed.ubolimitlow.sbolimitlow.sampledimghigh.outimgtexlow.iublimitlow.nouab.chit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.unifindexed.ubolimitlow.sbolimitlow.sampledimglow.lowimgnotex.iublimitlow.nouab.chit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.unifindexed.ubolimitlow.sbolimitlow.sampledimglow.lowimgnotex.noiub.uab.ahit.noia.3,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.unifindexed.ubolimitlow.sbolimitlow.sampledimglow.lowimgnotex.noiub.uab.chit.noia.3,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.unifindexed.ubolimitlow.sbolimitlow.sampledimglow.lowimgnotex.noiub.uab.sect.noia.2,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.unifindexed.ubolimitlow.sbolimitlow.sampledimglow.lowimgsingletex.noiub.uab.ahit.noia.5,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.unifindexed.ubolimitlow.sbolimitlow.sampledimglow.lowimgsingletex.noiub.uab.chit.noia.5,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.unifindexed.ubolimitlow.sbolimitlow.sampledimglow.lowimgsingletex.noiub.uab.sect.noia.4,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.unifindexed.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.iublimitlow.uab.chit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.unifindexed.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.ahit.noia.8,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.unifindexed.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.chit.noia.8,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.unifindexed.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.sect.noia.7,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.unifindexed.ubolimitlow.sbolimitlow.sampledimglow.storageimghigh.iublimitlow.nouab.ahit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.constant.ubolimithigh.sbolimitlow.sampledimglow.outimgtexlow.iublimithigh.nouab.chit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.constant.ubolimithigh.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.sect.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.constant.ubolimitlow.sbolimitlow.sampledimghigh.outimgtexlow.noiub.nouab.chit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.iublimitlow.uab.chit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.dynindexed.noubo.nosbo.nosampledimg.lowimgnotex.iublimithigh.nouab.ahit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.dynindexed.noubo.nosbo.nosampledimg.lowimgnotex.noiub.uab.ahit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.dynindexed.noubo.nosbo.nosampledimg.lowimgsingletex.noiub.nouab.ahit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.dynindexed.noubo.nosbo.nosampledimg.outimgonly.iublimithigh.uab.chit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.dynindexed.noubo.nosbo.nosampledimg.outimgonly.noiub.nouab.ahit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.dynindexed.noubo.nosbo.nosampledimg.outimgtexlow.iublimithigh.uab.ahit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.dynindexed.noubo.nosbo.nosampledimg.storageimghigh.iublimithigh.nouab.ahit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.dynindexed.noubo.nosbo.nosampledimg.storageimghigh.noiub.uab.ahit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.dynindexed.noubo.nosbo.sampledimghigh.outimgonly.noiub.nouab.ahit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.dynindexed.noubo.nosbo.sampledimglow.outimgonly.iublimitlow.uab.ahit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.dynindexed.noubo.sbolimithigh.nosampledimg.outimgonly.iublimitlow.nouab.ahit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.dynindexed.noubo.sbolimitlow.nosampledimg.outimgonly.iublimithigh.uab.chit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.dynindexed.ubolimithigh.nosbo.nosampledimg.outimgonly.iublimithigh.nouab.chit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.dynindexed.ubolimithigh.nosbo.nosampledimg.outimgonly.noiub.uab.chit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.dynindexed.ubolimithigh.sbolimitlow.sampledimglow.lowimgnotex.iublimitlow.nouab.chit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.dynindexed.ubolimithigh.sbolimitlow.sampledimglow.lowimgsingletex.iublimithigh.nouab.sect.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.dynindexed.ubolimithigh.sbolimitlow.sampledimglow.outimgtexlow.iublimitlow.nouab.ahit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.dynindexed.ubolimitlow.nosbo.nosampledimg.outimgonly.noiub.nouab.ahit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.dynindexed.ubolimitlow.sbolimithigh.sampledimglow.lowimgsingletex.iublimithigh.nouab.ahit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.dynindexed.ubolimitlow.sbolimithigh.sampledimglow.outimgtexlow.iublimitlow.nouab.sect.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.dynindexed.ubolimitlow.sbolimitlow.sampledimghigh.lowimgnotex.iublimitlow.nouab.sect.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.dynindexed.ubolimitlow.sbolimitlow.sampledimghigh.outimgtexlow.noiub.nouab.chit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.dynindexed.ubolimitlow.sbolimitlow.sampledimglow.lowimgnotex.iublimithigh.uab.chit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.dynindexed.ubolimitlow.sbolimitlow.sampledimglow.lowimgnotex.noiub.nouab.ahit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.dynindexed.ubolimitlow.sbolimitlow.sampledimglow.lowimgsingletex.noiub.uab.chit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.dynindexed.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.iublimithigh.uab.chit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.dynindexed.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.ahit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.dynindexed.ubolimitlow.sbolimitlow.sampledimglow.storageimghigh.noiub.nouab.ahit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.noarray.ubolimithigh.sbolimitlow.sampledimglow.outimgtexlow.iublimitlow.nouab.chit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.noarray.ubolimitlow.sbolimitlow.sampledimghigh.outimgtexlow.iublimithigh.nouab.ahit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.iublimitlow.nouab.chit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.ahit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.runtimesize.noubo.nosbo.nosampledimg.lowimgnotex.iublimitlow.nouab.chit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.runtimesize.noubo.nosbo.nosampledimg.lowimgsingletex.iublimithigh.uab.chit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.runtimesize.noubo.nosbo.nosampledimg.outimgonly.iublimithigh.nouab.chit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.runtimesize.noubo.nosbo.nosampledimg.outimgonly.iublimitlow.uab.ahit.noia.0,Pass,Fail
+dEQP-VK.binding_model.descriptorset_random.sets8.runtimesize.noubo.nosbo.nosampledimg.outimgtexlow.iublimitlow.uab.chit.noia.0,Pass,Fail
 dEQP-VK.glsl.atomic_operations.add_float32_geometry_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_float32_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.add_float32_task_reference,Pass,Crash
@@ -197,3 +391,125 @@ dEQP-VK.glsl.atomic_operations.xor_unsigned_mesh_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_unsigned_task_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_unsigned_tess_ctrl_reference,Pass,Crash
 dEQP-VK.glsl.atomic_operations.xor_unsigned_tess_eval_reference,Pass,Crash
+dEQP-VK.memory.pipeline_barrier.host_write_uniform_texel_buffer.1048576,Pass,Fail
+dEQP-VK.memory.pipeline_barrier.transfer_dst_uniform_texel_buffer.1048576,Pass,Fail
+dEQP-VK.memory_model.message_passing.ext.f32.coherent.atomic_atomic.atomicwrite.device.payload_local.physbuffer.guard_local.buffer.frag,Pass,Fail
+dEQP-VK.memory_model.message_passing.ext.f32.coherent.atomic_atomic.atomicwrite.queuefamily.payload_local.physbuffer.guard_local.buffer.frag,Pass,Fail
+dEQP-VK.memory_model.message_passing.ext.f32.noncoherent.atomic_atomic.atomicwrite.device.payload_local.physbuffer.guard_local.buffer.frag,Pass,Fail
+dEQP-VK.memory_model.message_passing.ext.f32.noncoherent.atomic_atomic.atomicwrite.queuefamily.payload_local.physbuffer.guard_local.buffer.frag,Pass,Fail
+dEQP-VK.memory_model.message_passing.ext.u32.coherent.atomic_atomic.atomicwrite.device.payload_local.physbuffer.guard_local.buffer.frag,Pass,Fail
+dEQP-VK.memory_model.message_passing.ext.u32.coherent.atomic_atomic.atomicwrite.queuefamily.payload_local.physbuffer.guard_local.buffer.frag,Pass,Fail
+dEQP-VK.memory_model.message_passing.ext.u32.coherent.atomic_fence.atomicwrite.device.payload_local.physbuffer.guard_local.buffer.frag,Pass,Fail
+dEQP-VK.memory_model.message_passing.ext.u32.coherent.atomic_fence.atomicwrite.queuefamily.payload_local.physbuffer.guard_local.buffer.frag,Pass,Fail
+dEQP-VK.memory_model.message_passing.ext.u32.coherent.fence_atomic.atomicwrite.device.payload_local.physbuffer.guard_local.buffer.frag,Pass,Fail
+dEQP-VK.memory_model.message_passing.ext.u32.coherent.fence_atomic.atomicwrite.queuefamily.payload_local.physbuffer.guard_local.buffer.frag,Pass,Fail
+dEQP-VK.memory_model.message_passing.ext.u32.coherent.fence_fence.atomicwrite.device.payload_local.physbuffer.guard_local.buffer.frag,Pass,Fail
+dEQP-VK.memory_model.message_passing.ext.u32.coherent.fence_fence.atomicwrite.queuefamily.payload_local.physbuffer.guard_local.buffer.frag,Pass,Fail
+dEQP-VK.memory_model.message_passing.ext.u32.noncoherent.atomic_atomic.atomicwrite.device.payload_local.physbuffer.guard_local.buffer.frag,Pass,Fail
+dEQP-VK.memory_model.message_passing.ext.u32.noncoherent.atomic_atomic.atomicwrite.queuefamily.payload_local.physbuffer.guard_local.buffer.frag,Pass,Fail
+dEQP-VK.memory_model.message_passing.ext.u32.noncoherent.atomic_fence.atomicwrite.device.payload_local.physbuffer.guard_local.buffer.frag,Pass,Fail
+dEQP-VK.memory_model.message_passing.ext.u32.noncoherent.atomic_fence.atomicwrite.queuefamily.payload_local.physbuffer.guard_local.buffer.frag,Pass,Fail
+dEQP-VK.memory_model.message_passing.ext.u32.noncoherent.fence_atomic.atomicwrite.device.payload_local.physbuffer.guard_local.buffer.frag,Pass,Fail
+dEQP-VK.memory_model.message_passing.ext.u32.noncoherent.fence_atomic.atomicwrite.queuefamily.payload_local.physbuffer.guard_local.buffer.frag,Pass,Fail
+dEQP-VK.memory_model.message_passing.ext.u32.noncoherent.fence_fence.atomicwrite.device.payload_local.physbuffer.guard_local.buffer.frag,Pass,Fail
+dEQP-VK.memory_model.message_passing.ext.u32.noncoherent.fence_fence.atomicwrite.queuefamily.payload_local.physbuffer.guard_local.buffer.frag,Pass,Fail
+dEQP-VK.memory_model.message_passing.ext.u64.coherent.atomic_atomic.atomicwrite.device.payload_local.physbuffer.guard_local.buffer.frag,Pass,Fail
+dEQP-VK.memory_model.message_passing.ext.u64.coherent.atomic_atomic.atomicwrite.queuefamily.payload_local.physbuffer.guard_local.buffer.frag,Pass,Fail
+dEQP-VK.memory_model.message_passing.ext.u64.noncoherent.atomic_atomic.atomicwrite.device.payload_local.physbuffer.guard_local.buffer.frag,Pass,Fail
+dEQP-VK.memory_model.message_passing.ext.u64.noncoherent.atomic_atomic.atomicwrite.queuefamily.payload_local.physbuffer.guard_local.buffer.frag,Pass,Fail
+dEQP-VK.memory_model.transitive.coherent.atomic_atomic.payload_local.buffer.guard_local.physbuffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.coherent.atomic_atomic.payload_local.image.guard_local.physbuffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.coherent.atomic_atomic.payload_local.physbuffer.guard_local.buffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.coherent.atomic_atomic.payload_local.physbuffer.guard_local.image.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.coherent.atomic_atomic.payload_local.physbuffer.guard_local.physbuffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.coherent.atomic_fence.payload_local.buffer.guard_local.physbuffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.coherent.atomic_fence.payload_local.image.guard_local.physbuffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.coherent.atomic_fence.payload_local.physbuffer.guard_local.buffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.coherent.atomic_fence.payload_local.physbuffer.guard_local.image.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.coherent.atomic_fence.payload_local.physbuffer.guard_local.physbuffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.coherent.fence_atomic.payload_local.buffer.guard_local.physbuffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.coherent.fence_atomic.payload_local.image.guard_local.physbuffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.coherent.fence_atomic.payload_local.physbuffer.guard_local.buffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.coherent.fence_atomic.payload_local.physbuffer.guard_local.image.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.coherent.fence_atomic.payload_local.physbuffer.guard_local.physbuffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.coherent.fence_fence.payload_local.buffer.guard_local.physbuffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.coherent.fence_fence.payload_local.image.guard_local.physbuffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.coherent.fence_fence.payload_local.physbuffer.guard_local.buffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.coherent.fence_fence.payload_local.physbuffer.guard_local.image.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.coherent.fence_fence.payload_local.physbuffer.guard_local.physbuffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.noncoherent.atomic_atomic.payload_local.buffer.guard_local.physbuffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.noncoherent.atomic_atomic.payload_local.image.guard_local.physbuffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.noncoherent.atomic_atomic.payload_local.physbuffer.guard_local.buffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.noncoherent.atomic_atomic.payload_local.physbuffer.guard_local.image.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.noncoherent.atomic_atomic.payload_local.physbuffer.guard_local.physbuffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.noncoherent.atomic_fence.payload_local.buffer.guard_local.physbuffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.noncoherent.atomic_fence.payload_local.image.guard_local.physbuffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.noncoherent.atomic_fence.payload_local.physbuffer.guard_local.buffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.noncoherent.atomic_fence.payload_local.physbuffer.guard_local.image.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.noncoherent.atomic_fence.payload_local.physbuffer.guard_local.physbuffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.noncoherent.fence_atomic.payload_local.buffer.guard_local.physbuffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.noncoherent.fence_atomic.payload_local.image.guard_local.physbuffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.noncoherent.fence_atomic.payload_local.physbuffer.guard_local.buffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.noncoherent.fence_atomic.payload_local.physbuffer.guard_local.image.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.noncoherent.fence_atomic.payload_local.physbuffer.guard_local.physbuffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.noncoherent.fence_fence.payload_local.buffer.guard_local.physbuffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.noncoherent.fence_fence.payload_local.image.guard_local.physbuffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.noncoherent.fence_fence.payload_local.physbuffer.guard_local.buffer.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.noncoherent.fence_fence.payload_local.physbuffer.guard_local.image.transvis,Pass,Crash
+dEQP-VK.memory_model.transitive.noncoherent.fence_fence.payload_local.physbuffer.guard_local.physbuffer.transvis,Pass,Crash
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.d16_unorm_samples_4_loop_Y_sample_2,Pass,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.d16_unorm_samples_4_loop_Y_sample_2_general_layout,Pass,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.d24_unorm_s8_uint_samples_4_loop_Y_sample_2,Pass,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.d24_unorm_s8_uint_samples_4_loop_Y_sample_2_general_layout,Pass,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.d32_sfloat_s8_uint_samples_4_loop_Y_sample_2,Pass,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.d32_sfloat_s8_uint_samples_4_loop_Y_sample_2_general_layout,Pass,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.r8g8b8a8_unorm_samples_4_loop_NY_sample_2,Pass,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.r8g8b8a8_unorm_samples_4_loop_NY_sample_2_general_layout,Pass,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.r8g8b8a8_unorm_samples_4_loop_YN_sample_2,Pass,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.r8g8b8a8_unorm_samples_4_loop_YN_sample_2_general_layout,Pass,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.r8g8b8a8_unorm_samples_4_loop_YY_sample_2,Pass,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.r8g8b8a8_unorm_samples_4_loop_YY_sample_2_general_layout,Pass,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.r8g8b8a8_unorm_samples_4_loop_Y_sample_2,Pass,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.r8g8b8a8_unorm_samples_4_loop_Y_sample_2_general_layout,Pass,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.s8_uint_samples_4_loop_Y_sample_2,Pass,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.s8_uint_samples_4_loop_Y_sample_2_general_layout,Pass,Fail
+dEQP-VK.spirv_assembly.instruction.compute.float_controls2.fp16.input_args.round_ev_testedWithout_NSZ_arg1_minusZero_arg2_one_res_minusZero_deco,Pass,Fail
+dEQP-VK.spirv_assembly.instruction.compute.float_controls2.fp16.input_args.round_ev_testedWithout_NSZ_arg1_minusZero_arg2_one_res_minusZero_exec,Pass,Fail
+dEQP-VK.spirv_assembly.instruction.compute.float_controls2.fp16.input_args.round_testedWithout_NSZ_arg1_minusZero_arg2_one_res_minusZero_deco,Pass,Fail
+dEQP-VK.spirv_assembly.instruction.compute.float_controls2.fp16.input_args.round_testedWithout_NSZ_arg1_minusZero_arg2_one_res_minusZero_exec,Pass,Fail
+dEQP-VK.spirv_assembly.instruction.compute.float_controls2.fp32.input_args.round_ev_testedWithout_NSZ_arg1_minusZero_arg2_one_res_minusZero_deco,Pass,Fail
+dEQP-VK.spirv_assembly.instruction.compute.float_controls2.fp32.input_args.round_ev_testedWithout_NSZ_arg1_minusZero_arg2_one_res_minusZero_exec,Pass,Fail
+dEQP-VK.spirv_assembly.instruction.compute.float_controls2.fp32.input_args.round_testedWithout_NSZ_arg1_minusZero_arg2_one_res_minusZero_deco,Pass,Fail
+dEQP-VK.spirv_assembly.instruction.compute.float_controls2.fp32.input_args.round_testedWithout_NSZ_arg1_minusZero_arg2_one_res_minusZero_exec,Pass,Fail
+dEQP-VK.spirv_assembly.instruction.graphics.float_controls2.fp16.input_args.round_ev_testedWithout_NSZ_arg1_minusZero_arg2_one_res_minusZero_deco_frag,Pass,Fail
+dEQP-VK.spirv_assembly.instruction.graphics.float_controls2.fp16.input_args.round_ev_testedWithout_NSZ_arg1_minusZero_arg2_one_res_minusZero_exec_frag,Pass,Fail
+dEQP-VK.spirv_assembly.instruction.graphics.float_controls2.fp16.input_args.round_testedWithout_NSZ_arg1_minusZero_arg2_one_res_minusZero_deco_frag,Pass,Fail
+dEQP-VK.spirv_assembly.instruction.graphics.float_controls2.fp16.input_args.round_testedWithout_NSZ_arg1_minusZero_arg2_one_res_minusZero_exec_frag,Pass,Fail
+dEQP-VK.spirv_assembly.instruction.graphics.float_controls2.fp32.input_args.round_ev_testedWithout_NSZ_arg1_minusZero_arg2_one_res_minusZero_deco_frag,Pass,Fail
+dEQP-VK.spirv_assembly.instruction.graphics.float_controls2.fp32.input_args.round_ev_testedWithout_NSZ_arg1_minusZero_arg2_one_res_minusZero_exec_frag,Pass,Fail
+dEQP-VK.spirv_assembly.instruction.graphics.float_controls2.fp32.input_args.round_testedWithout_NSZ_arg1_minusZero_arg2_one_res_minusZero_deco_frag,Pass,Fail
+dEQP-VK.spirv_assembly.instruction.graphics.float_controls2.fp32.input_args.round_testedWithout_NSZ_arg1_minusZero_arg2_one_res_minusZero_exec_frag,Pass,Fail
+dEQP-VK.spirv_assembly.instruction.maint9_vectorization.bit_count.result_s32i-base_s16i,Pass,Fail
+dEQP-VK.spirv_assembly.instruction.maint9_vectorization.bit_count.result_s32i-base_s64i,Pass,Fail
+dEQP-VK.spirv_assembly.instruction.maint9_vectorization.bit_count.result_s32i-base_s8i,Pass,Fail
+dEQP-VK.spirv_assembly.instruction.maint9_vectorization.bit_count.result_s32u-base_s16u,Pass,Fail
+dEQP-VK.spirv_assembly.instruction.maint9_vectorization.bit_count.result_s32u-base_s64u,Pass,Fail
+dEQP-VK.spirv_assembly.instruction.maint9_vectorization.bit_count.result_s32u-base_s8u,Pass,Fail
+dEQP-VK.spirv_assembly.instruction.maint9_vectorization.bit_count.result_v32i-base_v16i,Pass,Fail
+dEQP-VK.spirv_assembly.instruction.maint9_vectorization.bit_count.result_v32i-base_v64i,Pass,Fail
+dEQP-VK.spirv_assembly.instruction.maint9_vectorization.bit_count.result_v32i-base_v8i,Pass,Fail
+dEQP-VK.spirv_assembly.instruction.maint9_vectorization.bit_count.result_v32u-base_v16u,Pass,Fail
+dEQP-VK.spirv_assembly.instruction.maint9_vectorization.bit_count.result_v32u-base_v64u,Pass,Fail
+dEQP-VK.spirv_assembly.instruction.maint9_vectorization.bit_count.result_v32u-base_v8u,Pass,Fail
+dEQP-VK.spirv_assembly.type.scalar.i16.sign_test_high_part_zero_comp,Pass,Fail
+dEQP-VK.spirv_assembly.type.scalar.i16.sign_test_high_part_zero_frag,Pass,Fail
+dEQP-VK.spirv_assembly.type.scalar.i8.sign_comp,Pass,Fail
+dEQP-VK.spirv_assembly.type.scalar.i8.sign_frag,Pass,Fail
+dEQP-VK.spirv_assembly.type.vec2.i16.sign_test_high_part_zero_comp,Pass,Fail
+dEQP-VK.spirv_assembly.type.vec2.i16.sign_test_high_part_zero_frag,Pass,Fail
+dEQP-VK.spirv_assembly.type.vec2.i8.sign_frag,Pass,Fail
+dEQP-VK.spirv_assembly.type.vec3.i16.sign_test_high_part_zero_comp,Pass,Fail
+dEQP-VK.spirv_assembly.type.vec3.i16.sign_test_high_part_zero_frag,Pass,Fail
+dEQP-VK.spirv_assembly.type.vec4.i16.sign_test_high_part_zero_comp,Pass,Fail
+dEQP-VK.spirv_assembly.type.vec4.i16.sign_test_high_part_zero_frag,Pass,Fail
+dEQP-VK.spirv_assembly.type.vec4.i8.sign_frag,Pass,Fail

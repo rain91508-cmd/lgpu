@@ -27,3 +27,74 @@ dEQP-VK.pipeline.monolithic.extended_dynamic_state.after_pipelines.tess_domain_o
 # sim divergence; recorded so the expectation is explicit
 # and any change surfaces under the diff.
 dEQP-VK.api.driver_properties.conformance_version,Fail
+
+#
+# Added from the CI recount of 2026-12-25
+# (https://github.com/rain91508-cmd/lgpu/actions/runs/51776950717
+# + shard-6 recovery run 51840120175; mesa_ref
+# b7cd13e5cc21c18d1905efeaa4e3785ce9382173, lgpu fd64716;
+# the recovery shard ran at lgpu c527c65, a harness-only
+# memory-budget scheduling change with no model or verdict
+# effect -- see runs/ci-recount-2026-12-25.md):
+# the 47 reference-arm results Mesa's curation did not
+# predict, all in groups admitted 2026-12-24/25:
+# renderpasses.dynamic_rendering m10_feedback_loop
+# sample_0/sample_1 legs Fail where Pass is predicted
+# (32; sim agrees Fail -- the sample_2 leg passes on
+# the reference arm and diverges in sim, recorded in
+# lgpu-sim-diverged.txt), multiview multisample_resolve
+# no_queries Pass where Crash is predicted (13),
+# info.device_extension_dependencies Fail (1, already
+# seen in the tranche-1 admission sample), and
+# shader_object.misc.state...clip_control Pass where
+# Fail is predicted (1). Reference-side results, not
+# LGPU sim divergences; recorded so the expectation is
+# explicit and any change surfaces under the diff. See
+# runs/ci-recount-2026-12-25.md.
+dEQP-VK.info.device_extension_dependencies,Fail
+dEQP-VK.multiview.multisample_resolve.no_queries.15,Pass
+dEQP-VK.multiview.multisample_resolve.no_queries.15_15_15_15,Pass
+dEQP-VK.multiview.multisample_resolve.no_queries.1_2_4_8,Pass
+dEQP-VK.multiview.multisample_resolve.no_queries.1_2_4_8_16_32,Pass
+dEQP-VK.multiview.multisample_resolve.no_queries.8,Pass
+dEQP-VK.multiview.multisample_resolve.no_queries.8_1_1_8,Pass
+dEQP-VK.multiview.multisample_resolve.no_queries.max_multi_view_view_count,Pass
+dEQP-VK.multiview.renderpass2.multisample_resolve.no_queries.15,Pass
+dEQP-VK.multiview.renderpass2.multisample_resolve.no_queries.15_15_15_15,Pass
+dEQP-VK.multiview.renderpass2.multisample_resolve.no_queries.1_2_4_8_16_32,Pass
+dEQP-VK.multiview.renderpass2.multisample_resolve.no_queries.5_10_5_10,Pass
+dEQP-VK.multiview.renderpass2.multisample_resolve.no_queries.8,Pass
+dEQP-VK.multiview.renderpass2.multisample_resolve.no_queries.max_multi_view_view_count,Pass
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.d16_unorm_samples_4_loop_Y_sample_0,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.d16_unorm_samples_4_loop_Y_sample_0_general_layout,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.d16_unorm_samples_4_loop_Y_sample_1,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.d16_unorm_samples_4_loop_Y_sample_1_general_layout,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.d24_unorm_s8_uint_samples_4_loop_Y_sample_0,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.d24_unorm_s8_uint_samples_4_loop_Y_sample_0_general_layout,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.d24_unorm_s8_uint_samples_4_loop_Y_sample_1,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.d24_unorm_s8_uint_samples_4_loop_Y_sample_1_general_layout,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.d32_sfloat_s8_uint_samples_4_loop_Y_sample_0,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.d32_sfloat_s8_uint_samples_4_loop_Y_sample_0_general_layout,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.d32_sfloat_s8_uint_samples_4_loop_Y_sample_1,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.d32_sfloat_s8_uint_samples_4_loop_Y_sample_1_general_layout,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.r8g8b8a8_unorm_samples_4_loop_NY_sample_0,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.r8g8b8a8_unorm_samples_4_loop_NY_sample_0_general_layout,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.r8g8b8a8_unorm_samples_4_loop_NY_sample_1,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.r8g8b8a8_unorm_samples_4_loop_NY_sample_1_general_layout,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.r8g8b8a8_unorm_samples_4_loop_YN_sample_0,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.r8g8b8a8_unorm_samples_4_loop_YN_sample_0_general_layout,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.r8g8b8a8_unorm_samples_4_loop_YN_sample_1,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.r8g8b8a8_unorm_samples_4_loop_YN_sample_1_general_layout,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.r8g8b8a8_unorm_samples_4_loop_YY_sample_0,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.r8g8b8a8_unorm_samples_4_loop_YY_sample_0_general_layout,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.r8g8b8a8_unorm_samples_4_loop_YY_sample_1,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.r8g8b8a8_unorm_samples_4_loop_YY_sample_1_general_layout,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.r8g8b8a8_unorm_samples_4_loop_Y_sample_0,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.r8g8b8a8_unorm_samples_4_loop_Y_sample_0_general_layout,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.r8g8b8a8_unorm_samples_4_loop_Y_sample_1,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.r8g8b8a8_unorm_samples_4_loop_Y_sample_1_general_layout,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.s8_uint_samples_4_loop_Y_sample_0,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.s8_uint_samples_4_loop_Y_sample_0_general_layout,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.s8_uint_samples_4_loop_Y_sample_1,Fail
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.s8_uint_samples_4_loop_Y_sample_1_general_layout,Fail
+dEQP-VK.shader_object.misc.state.pipeline.vert_tess_geom_frag.depth.clip_control,Pass
