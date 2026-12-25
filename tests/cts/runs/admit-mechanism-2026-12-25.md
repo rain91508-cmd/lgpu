@@ -456,7 +456,122 @@ width outside subset"). Fixes mirror gallivm
   min(+0,-0) = -0), constants unfolded. This also retires
   the same refusal for ALU fmin/fmax at f64.
 
-### Fix: reconvergence maximal — TBD
+### Fix: reconvergence maximal — LANDED (mesa 4142225)
+
+Re-census first, on the subgroups binary (mesa
+d8a01e5), whole family 6,253 sim arm: PASS-ON 1,289,
+FALLBACK 0, DIVERGED 164 (Crash 116 + Fail 48,
+NotSupported 0), UNSUP 4,800, declined 0. Against the
+census (530 / 1 / 922 = 633 NS + 175 Fail + 114 Crash)
+the participant-mask fix had already retired most of
+the debt: NS->Pass 596, NS->Fail 36, NS->Crash 1,
+Fail->Pass 163, Fail->Fail 11, Fail->Crash 1,
+Crash->Crash 114, Pass->Pass 530, Pass->Fail 1, and
+the one fallback (terminate_helpers) now Passes ON.
+The census NS hypothesis was wrong in mechanism: the
+CTS storage-buffer-limit message
+(vktReconvergenceTests.cpp:5229) is the second size
+check, after the counting pass — shader-reported
+per-invocation location counts (incremented per
+executed ballot/store) exceeded the CPU model because
+lanes executed under wrong participant masks, and the
+realloc size then exceeded maxStorageBufferRange. No
+device-limit or reporting fix was needed or made
+(lvp_device.c untouched); the NS leg was semantics.
+
+Three mechanisms remained, all maximal.compute
+nesting2-6, diagnosed per shape:
+
+Crash 116 — duplicate recon label symbol kills the
+process. The translator emits a unique label asm
+(lgpu_recon_N: + addi x0,x0,N nop) at each
+reconvergence block head (lp_lgpu_nir.c begin_block);
+the RISC-V backend tail-duplicated small merge blocks
+into predecessors, duplicating the label definition,
+and the assembler error killed the process during LLVM
+emit, before the setrecon fixup could decline
+(single nesting2.0.0: symbol 'lgpu_recon_8' is already
+defined). Two backend passes do this: regular and
+early (pre-regalloc) tail duplication. Fix: disable
+both in the codegen llc options
+(--disable-tail-duplicate, --disable-early-taildup,
+lp_lgpu_nir.c codegen): reconvergence blocks are
+compiler-owned merge points and duplicating them is
+exactly what the mask-stack discipline forbids.
+Measured stepwise on the directed debt: shared label
+(below) + regular disable only left Crash 49; adding
+the early disable took Crash 49 -> 0. Jump threading
+was tested and is not implicated
+(--jump-threading-threshold=0 changed nothing).
+
+Fail shape A — several recon labels at one block
+head, arrival order mismatch. Several ifs commonly
+reconverge at the same block (an if at the end of an
+arm merges where the enclosing if merges; nested
+elect-break ifs share a loop exit), each with its own
+label nop at the head. The mask-stack cascade pops
+frames in stack order but walks the label nops in
+emission order; when the orders disagree, a frame
+whose recon PC sits behind the current PC never
+arrives and post-merge code runs under its
+un-restored mask (single nesting3.0.40: final ballot
+lane 0 only vs ref all lanes). Fix: one label per
+arrival block, shared by every site slot targeting it
+(cf_label_for_block), so all such frames name the
+same arrival PC and the cascade pops them all there;
+the fixup counts distinct labels vs placeholders
+accordingly.
+
+Fail shape B — partial loop escape. An arm whose
+lanes split between breaking/continuing out of the
+loop and falling through to the if merge: the frame
+named one reconvergence point, the loop exit/header
+(cf_scan_list escape retargeting), so the deferred
+arm was held until loop end and merge code ran
+without it (single nesting4.2.20: merge ballot
+missing the deferred lane). Arm-uniform escape
+worked; switch-break was not implicated (NIR switch
+lowers to ifs merging normally); return partial
+escape already worked (endpgm arrival). A bounded
+refusal at the cf_scan gate was implemented and
+priced exactly: directed debt 118 Pass ON + 46
+FALLBACK, PASS-ON whole 1,233 ON + 56 FALLBACK —
+102 fallback to retire 32 Fail, a poor trade — and
+rejected in favor of the proper fix. Fix: escape
+points. New ISA companions setrecon.break /
+setrecon.continue (+ .far forms, custom-0 funct7
+0x09/0x0A/0x0B/0x0C, pinned 2026-12-25 in
+isa/lgpu_isa.py, spec section 5.1/8, D-ISA-9 depth
+amended): a divergent branch inside a loop names,
+beside its merge point, the loop exit and continue
+point (continue-construct block, else header). The
+translator emits both companions for every in-loop
+if, even when neither arm escapes, so the executor
+can tell deferred lanes still in the loop from a
+deferred arm outside it. Interpreter arrival
+(lp_lgpu_interp.c process_arrival/arrive, mirrored in
+blocks/sh): merge arrivals accumulate, escape
+arrivals park as stack entries and release when the
+remaining lanes arrive at that point; continued
+lanes rejoin for the next iteration or run it alone
+if every remaining lane breaks; parked lanes are not
+groupmask participants. Mask-stack bound 32 -> 128
+(parked sets accumulate across elect-peeling
+iterations; overflow faults). One interim defect was
+caught by the directed population: parked break lanes
+waited for any owed deferred frame below them,
+including a deferred arm outside the loop that would
+never reach the exit, stranding them past their
+merge (18 Fail); the guard now only waits for frames
+that can still arrive at the parked point
+(frame_can_reach), which the always-emitted escape
+points make decidable.
+
+Defect-8: no host-pointer publication anywhere in
+this landing — declined 0 in every population below,
+no publish declines, no new publication path; the
+Crash shape was a translator-process assembler error,
+not a native stage dereferencing a GPU-form address.
 ### Fix: subgroups reduce/broadcast correctness — LANDED (mesa d8a01e5)
 
 One root mechanism under the 480 reduce Fail, the 67
@@ -654,3 +769,71 @@ Deferred to the CI recount: full-set headlines and
 baseline re-derivation, as in the census section. The
 453-case denorm ruling is the only robustness item
 left open from this tranche's fix order.
+
+### Reconvergence fix verification + recount consequence
+
+Local, final binary (mesa 4142225, pushed; no CI):
+directed debt population (re-census Crash 116 + Fail
+48) 164/164 Pass EXECUTED, declined 0, unmasking 0;
+directed PASS-ON whole 1,289/1,289 Pass, declined 0;
+whole family exact 6,253: PASS-ON 1,453, FALLBACK 0,
+DIVERGED 0, UNSUP 4,800 (uniform-control-flow,
+feature not exposed, unchanged), declined 0 — the
+entire ref-Pass population now Passes executed.
+Mechanism-tranche sample 11,192 vs the subgroups
+binary: Pass->Pass 6,962, Fail->Pass 6, Crash->Pass
+4, Fail->Fail 13, NotSupported->NotSupported 4,207,
+deterministic Pass->Fail 0, declined 0 -> 0.
+Established sample 5,823/5,823 Pass, declined 0;
+regress 6,407/6,407 Pass, changed 0, declined 0;
+goldens x6 two rounds byte-exact against the
+standing hashes; block chain solo cold ALL M2/M3/M4/M5 GATE RUNS PASSED.
+
+Reconvergence debt after this landing: fallback
+1 -> 0, diverged 922 -> 0 against census (164 -> 0
+against the re-census on the subgroups binary; the
+difference is the participant-mask movement already
+recorded in the subgroups section, not double-counted
+here). Expected recount consequence vs census:
+PASS-ON +923, fallback -1, diverged -922.
+Deferred to the CI recount: full-set headlines,
+baseline re-derivation, strict eligibility,
+stage-debt retirement. No CI dispatched.
+
+### Tranche close — mechanism tranche summary
+
+All four families admitted, censused exact where the
+population allowed, and fixed family by family
+(shader_object needed no fix). Local evidence only;
+the recount that proves the headlines is deferred
+and no CI was dispatched in this tranche.
+
+Per-family movement vs census: robustness PASS-ON
++5,774 / fallback -2,624 / diverged -3,150 (453
+denormal diverged deferred pending the FP ruling);
+subgroups +2,609 / -2,029 / -580; reconvergence
++923 / -1 / -922; shader_object 0 (no debt found;
+strict candidate if the recount confirms zero
+declines).
+
+Admitted estimate, revised: PASS-ON ~150,822
+(141,516 + 5,774 + 2,609 + 923), FALLBACK ~0
+(4,654 - 2,624 - 2,029 - 1), DIVERGED ~453
+(5,105 - 3,150 - 580 - 922; the deferred denormal
+shape is the only diverged debt left in the
+tranche), UNSUP ~242,824 unchanged, NIS -394,099
+-> 556,317 as admitted.
+
+Revised expected recount headlines, against the
+small-families expected recount (PASS-ON ~1,115,599,
+fallback ~2,373, diverged ~4,228): PASS-ON-LGPU
+~1,266,421, fallback ~2,373, diverged ~4,681.
+Baseline consequence as tranche 1: gate=all fails
+on the recount by design (unrecorded
+divergences/declines in the new groups); strict
+groups unaffected (strict stays 9; shader_object is
+the candidate to evaluate at recount). Deferred to
+the CI recount: every full-set headline, baseline
+re-derivation, strict eligibility, stage-debt
+retirement (mesh/task/raygen/tessellation PASS-ON),
+and the 453-case denormal ruling.

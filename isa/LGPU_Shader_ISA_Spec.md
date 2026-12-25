@@ -132,7 +132,12 @@ debug facility in v1.
   re-dispatching on pop. Overflow beyond the implementation's depth
   faults the warp; at depth = warp width it is unreachable by
   construction, an assertion rather than a policy, and the compiler
-  owes no depth accounting), return-address
+  owes no depth accounting. Escape parking (pinned 2026-12-25)
+  adds parked entries beside the divergence frames — lanes parked
+  at a loop exit/continue point accumulate across iterations of an
+  elect-peeling loop — so the implementation bound must cover
+  frames plus parked sets (the FL sim bound is 128 entries;
+  overflow faults the warp), return-address
   state for warp-level calls (§9), scoreboard state (§1.6), and the
   launch context (stage, workgroup ID, stamp/primitive identity for
   FS) from which the CSRs of §4 are derived.
@@ -206,6 +211,7 @@ lanes in (current exec mask ∩ member mask argument).
 |---|---|
 | `setrecon target` | **Reconvergence marker** (SSY analogue). Declares that the reconvergence point of the next divergent branch executed by this warp is `target` (a code address, assembler-resolved label). Must dominate the branch it serves and name its immediate post-dominator. The hardware pushes {restore mask, `target`} when that branch diverges. A `setrecon` whose branch turns out uniform is a no-op. The compiler must emit `setrecon` before every potentially divergent branch (ABI obligation, §9); a divergent branch with no live `setrecon` reconverges at warp end (defined, but a compiler bug in practice). |
 | `setrecon.far target` | **Wide-reach form of `setrecon`** (adopted 2026-11-29, D-ISA-14). Identical semantics; only the target offset field is wider (18 bits, §8), for shaders whose reconvergence point sits beyond the base form's ±4 KiB reach (large shaders — the S5 fractal FS is ~78 KiB). Encoders must emit the base form whenever its offset fits and `setrecon.far` only when it cannot reach; decoders accept both. |
+| `setrecon.break target` / `setrecon.continue target` | **Escape-point companions to `setrecon`** (pinned 2026-12-25, reconvergence maximal landing). A divergent branch inside a loop names, beside its merge reconvergence point, the loop exit (`break`) and the loop continue point (`continue`: the continue-construct block, else the header) its lanes may escape to; the companions follow the merge `setrecon`, which clears escape points armed for an earlier branch. Lanes arriving at an escape point park there until the remaining lanes reconverge at that point — a partial loop escape (arm lanes split between breaking out and falling through to the merge) reconverges with the deferred arm at the merge while the broken lanes rejoin only at the exit, and continued lanes rejoin at the continue point for the next iteration (or run it alone if every remaining lane breaks). The compiler emits both companions for every branch inside a loop, even when neither arm escapes, so the executor can tell deferred lanes still in the loop from a deferred arm outside it. Parked lanes are not subgroup participants (`groupmask` excludes them). Wide-reach `.far` forms mirror `setrecon.far`. |
 | `syncwarp rs1` | **Explicit convergence + ordering.** Participants = lanes named in `rs1` ∩ live lanes. Each participating lane waits until all participants have arrived, then all proceed with the exec mask restored to the participant set. Acts as an acquire+release fence among the participating lanes. This is the `bar.warp.sync` analogue; it is the *only* guaranteed reconvergence point other than a `setrecon` IPDOM. **Mask uniformity (D-ISA-8):** the `rs1` value must be identical in all participating lanes — a compiler obligation, discharged by construction (legal masks originate from `ballot`/`activemask`/`vote`, whose results agree across participants). If the values nevertheless differ, the value presented by the **lowest-numbered participating lane** defines the rendezvous (deterministic in FL/CL/RTL; not undefined behavior). |
 | `activemask rd` | `rd` = the warp's current execution mask (identical value in every active lane). |
 | `groupmask rd` | `rd` = the subgroup participant mask (identical value in every active lane): the execution mask of the innermost `setrecon` region — divergence not named by a `setrecon` (compiler-created branches, e.g. an expanded select) does not remove lanes — minus exited lanes and, outside full-quads launch mode, dead/helper lanes. Pinned 2026-12-25 (subgroups fix landing): partial subgroups and fragment helper lanes are not subgroup participants (in full-quads mode helper lanes are participants, matching gallivm's group-op mask), and a deferred lane of a compiler-created branch still is. |
@@ -220,7 +226,11 @@ the live `setrecon` entry, executes the taken side under its
 sub-mask, on reaching the reconvergence PC executes the deferred
 side under the complementary sub-mask, and on its reaching the same
 PC restores the saved mask and continues (the two-arrival pop of the
-study, Part 1 §1.2). Calls (`jal/jalr`) behave identically: the
+study, Part 1 §1.2). A side may instead arrive at a named escape
+point (`setrecon.break` / `setrecon.continue`, pinned 2026-12-25):
+those lanes park at the loop exit / continue point and rejoin the
+active mask only when the remaining lanes arrive there, so merge
+code runs with exactly the lanes that fell through to it. Calls (`jal/jalr`) behave identically: the
 return address is warp state; a callee executes under the caller's
 mask at the call point, and divergent control flow inside the callee
 uses the same stack.
@@ -499,6 +509,8 @@ the reservation, bit-level polish is Stage 2 work):
 | custom-0 | f7=0x03 | `kill`, `endpgm` (f3) |
 | custom-0 | f7=0x05–0x07 | `shfl.idx` (f7=0x05), `shfl.up`/`shfl.down` (f7=0x06, f3 bit 0 = down), `shfl.bfly` (f7=0x07); f3 bit 1 = f class (the moved value is an f32 bit pattern; under Zfinx both classes move x-register values), rs2 = source selector (absolute lane / delta / xor mask), rd = destination; participants = current exec mask, segment width = warp (pinned M5, E-M5-3) |
 | custom-0 | f7=0x08 | `redux.*` (f3 = op/type) |
+| custom-0 | f7=0x09 / 0x0A | `setrecon.break` / `setrecon.continue` (13-bit target offset in bits [24:12]) (pinned 2026-12-25) |
+| custom-0 | f7=0x0B / 0x0C | `setrecon.break.far` / `setrecon.continue.far` (18-bit target offset, `setrecon.far` layout) (pinned 2026-12-25) |
 | custom-0 | f7=0x10–0x12 | `fence.acq/rel/acqrel` (f3 = scope) |
 | custom-0 | f7=0x20–0x26 | `sfu.rcp/rsqrt/sqrt.approx/sin/cos/exp2/log2` (f-reg R-type) (funct3=0, rs2=0; pinned S5, E-S5-2) |
 | custom-1 | f7=(aux<<5)+0x03, f3=0x0–0x3 | `tex.sample`, `tex.sample.lod`, `tex.sample.bias`, `tex.gather` (pinned S3, E-S3-1) |
@@ -512,14 +524,18 @@ the reservation, bit-level polish is Stage 2 work):
 | custom-1 | f7=0x02 | `rtwrite`, `zwrite` (f3) |
 | custom-1 | f7=0x7F | `trace.query` — ray query send (RTU): rs1 = TLAS handle, rs2 = packed query word (ray flags [15:0], cull mask [23:16]), rd = f-group base (ray in, committed hit record out, in place) (pinned M5, E-M5-1) |
 
-The two `setrecon` forms (pinned in `isa/lgpu_isa.py`): both are
+The `setrecon` forms (pinned in `isa/lgpu_isa.py`): all are
 custom-0 with the target carried as a signed byte offset relative
 to the instruction's own PC, and decoders match on funct7 alone
 (the offset's low bits occupy the funct3 position, E-S4-2). The
 base form (f7=0x00) carries a 13-bit offset in bits [24:12] with
 bits [11:7] = 0, range −4096..4094. `setrecon.far` (f7=0x04)
 splits an 18-bit offset across bits [24:12] (imm[12:0]) and bits
-[11:7] (imm[17:13]), range −131072..131068.
+[11:7] (imm[17:13]), range −131072..131068. The escape companions
+share these layouts: `setrecon.break` (f7=0x09) and
+`setrecon.continue` (f7=0x0A) are the 13-bit forms,
+`setrecon.break.far` (f7=0x0B) and `setrecon.continue.far`
+(f7=0x0C) the 18-bit forms (pinned 2026-12-25).
 
 SFU precision contract (**D-ISA-12**, PTX-form): the ISA publishes
 per-op error bounds, adopting PTX's documented `.approx` bounds —
@@ -685,7 +701,10 @@ base in `t1` from the VA map, §6):
   hardcoded constant), overflow faults the warp. At depth = warp
   width, overflow is provably unreachable for structured divergence
   (§3), so no spill mechanism and no compiler depth accounting
-  exist in the design.
+  exist in the design. Amended 2026-12-25 (escape points): parked
+  escape sets sit on the same stack and accumulate across loop
+  iterations, so the implementation bound covers divergence frames
+  plus parked sets (FL sim: 128); overflow still faults.
 - **D-ISA-10** Warp width **RULED 2026-11-28 (user)**: the
   architectural warp is **32 threads** (superseding the earlier
   width-16 sub-decision), matching NVIDIA and AMD-graphics. The

@@ -281,6 +281,30 @@ SETRECON_FUNCT7 = 0x00
 # the base form cannot reach.
 SETRECON_FAR_FUNCT7 = 0x04
 
+# setrecon.break / setrecon.continue (custom-0): escape-point
+# companions to setrecon, pinned 2026-12-25 (reconvergence maximal
+# landing). A divergent branch inside a loop names, beside its
+# merge reconvergence point, the loop exit (break) and the loop
+# continue point (continue construct block, else header) its lanes
+# may escape to. Lanes arriving at an escape point park there
+# until the remaining lanes reconverge at that point; this is what
+# a partial loop escape requires -- an arm whose lanes split
+# between breaking out and falling through to the merge
+# reconverges with the deferred arm at the merge, while the broken
+# lanes rejoin only at the exit (continued lanes at the continue
+# point, for the next iteration). The translator emits the
+# companions for every if inside a loop, even when neither arm
+# escapes, so the executor can tell deferred lanes still in the
+# loop from a deferred arm outside it. A plain setrecon clears
+# any escape points armed for an earlier branch; the companions
+# follow it. Same offset layouts as setrecon (13-bit, funct7
+# 0x09/0x0A) and setrecon.far (18-bit split, funct7 0x0B/0x0C);
+# encoders choose the near form whenever the offset fits.
+SETRECON_BREAK_FUNCT7 = 0x09
+SETRECON_CONTINUE_FUNCT7 = 0x0A
+SETRECON_BREAK_FAR_FUNCT7 = 0x0B
+SETRECON_CONTINUE_FAR_FUNCT7 = 0x0C
+
 # kill / endpgm (custom-0): R-type layout, rs1/rs2/rd = 0.
 # funct7 = 0x03, funct3 selects: 0 = kill, 1 = endpgm.
 MASKCTL_FUNCT7 = 0x03
@@ -358,7 +382,8 @@ def enc_setrecon_far(offset):
 def decode_setrecon(word):
     """Decode a setrecon / setrecon.far word. Returns a dict with
     mnemonic and the signed byte offset, or None if the word is not
-    a setrecon form (custom-0 with funct7 0x00 or 0x04)."""
+    a setrecon form (custom-0 with funct7 0x00/0x04 merge,
+    0x09/0x0B break, 0x0A/0x0C continue)."""
     if (word & 0x7F) != OP_CUSTOM0:
         return None
     funct7 = (word >> 25) & 0x7F
@@ -373,6 +398,23 @@ def decode_setrecon(word):
             off -= 0x40000
         return {"mnemonic": "setrecon.far", "funct7": funct7,
                 "offset": off}
+    if funct7 in (SETRECON_BREAK_FUNCT7, SETRECON_CONTINUE_FUNCT7):
+        off = (word >> 12) & 0x1FFF
+        if off >= 0x1000:
+            off -= 0x2000
+        return {"mnemonic": "setrecon.break"
+                if funct7 == SETRECON_BREAK_FUNCT7
+                else "setrecon.continue",
+                "funct7": funct7, "offset": off}
+    if funct7 in (SETRECON_BREAK_FAR_FUNCT7,
+                  SETRECON_CONTINUE_FAR_FUNCT7):
+        off = (((word >> 12) & 0x1FFF) | (((word >> 7) & 0x1F) << 13))
+        if off >= 0x20000:
+            off -= 0x40000
+        return {"mnemonic": "setrecon.break.far"
+                if funct7 == SETRECON_BREAK_FAR_FUNCT7
+                else "setrecon.continue.far",
+                "funct7": funct7, "offset": off}
     return None
 
 
