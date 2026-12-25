@@ -338,9 +338,165 @@ stages), which admission enumerates but does not fix.
 
 ## Fix sections (placeholders, family by family)
 
-### Fix: robustness null-image publication — TBD
-### Fix: robustness r64 image/texel store — TBD
+### Fix: robustness null-image publication — LANDED (mesa 5c7f57b)
+
+Two sub-mechanisms, both in the null entry's published
+semantics, neither address-shaped. Defect-8: the null
+entry's base remains the GPU-form registry address of the
+shared zero page (lp_lgpu_entry_base_va); the fixes change
+only shader-visible values (samples count, queryLod
+result) to zero. No host pointer is published; dims,
+levels and now samples all read zero and every access is
+dropped/zero by the zero dims.
+
+1. Samples query (samples_4, diverged 2,880).
+   lp_lgpu_publish_null_img_entry published
+   img_entry_samples = 1; the dquery SAMPLES service
+   returns it verbatim, so textureSamples/imageSamples
+   on a null MS descriptor answered 1 where robustness2
+   requires 0 (size/levels already 0). Fix:
+   img_entry_samples = 0 (lp_lgpu_tex.c:2115). Audited
+   consumers: store/fb-fetch/iatom bounds treat 0 as the
+   single-sample bound (samples > 0 ? samples : 1), the
+   load64 MS test keys on levels, and zero dims drop
+   every access anyway, so no access path changes.
+2. textureQueryLod (sampled null samples_1, frag x
+   {3d, cube, cube_array}, diverged 216). The lodq
+   service ran the gallivm lod selector over the null
+   entry's 1x1x1 zero-page dyn state; for 3D/cube
+   targets the coordinate derivatives yield a nonzero
+   computed lod (2D yields 0, hence 2D passed). Fix:
+   lodq writeback answers 0/0 when the entry descriptor
+   has levels == 0 (lp_lgpu_tex.c:1925); groups are
+   per-entry, so mixed null/real dynamic arrays stay
+   exact per lane.
+
+Directed exact populations, sim arm, final binary:
+null samples_4 5,280 = Pass-ON 2,880 + UNSUP 2,400;
+sampled null samples_1 3,696 = Pass-ON 2,016 (1,800
+already passing + 216 retired) + UNSUP 1,680. Declined
+0, unmasking 0 (every ref-Pass case Pass executed).
+### Fix: robustness r64 image/texel store — LANDED (mesa 5c7f57b)
+
+Mechanism: all 2,624 fallbacks are no_fmt_qual; every
+fmt_qual case already passed ON. Without a format
+qualifier nir_intrinsic_format is PIPE_FORMAT_NONE and
+the 64-bit store gate (lp_lgpu_nir.c, was :6236)
+rejected it as "image store format outside subset",
+although the tex store service already takes texel
+width from the bound descriptor format (ruling (a),
+2026-12-07). Fix: admit PIPE_FORMAT_NONE in
+xlate_bindless_image_store (lp_lgpu_nir.c:6251) — the
+shader names no format, so there is nothing to check;
+a named format must still be the 64-bit single channel.
+Same class fix in xlate_bindless_image_atomic
+(lp_lgpu_nir.c:6383), whose service likewise takes RMW
+width from the descriptor.
+
+Unmasking caught by directed singles and fixed in the
+same landing: r64 null-descriptor no_fmt frag then
+Failed (previously fallback Pass). The translator's
+64-bit image-load fill was the constant (0,0,1); a null
+descriptor load must be zero in every component (the
+zzzo form is fmt_qual-only). The fill is a descriptor
+property, so xlate_bindless_image_load now takes green
+and alpha fill from service bank slots 2/3
+(lp_lgpu_nir.c:6128): 0/1 for a real R64 entry, 0/0 for
+the null entry, exact per lane.
+
+Directed exact population 9,408 = Pass-ON 5,248 +
+UNSUP 4,160; fallback 2,624 -> 0, declined 0,
+unmasking 0.
 ### Fix: subgroups scan + vote — TBD
 ### Fix: reconvergence maximal — TBD
 ### Fix: subgroups reduce/broadcast correctness — TBD
-### Fix: robustness vert floatvec — TBD
+### Fix: robustness vert floatvec — PARTIAL (mesa 5c7f57b), 453 DEFERRED
+
+The 507 split into two mechanisms.
+
+Vertex-attribute-fetch (42 Fail + 12 Crash) — fixed.
+The VS shim fetch (lp_lgpu_vs.c) memcpy'd the attribute
+record unconditionally: a null vertex buffer (map NULL,
+size 0) segfaulted, and out-of-range indices over-read
+past the buffer, reading heap garbage where robustness
+requires the zero fill. Fix mirrors the native draw
+fetch bound (draw_llvm.c buffer_size_adj): fetch only
+when map is non-null and vi * stride < size -
+(blocksize - 1) - (buffer_offset + src_offset), with
+underflow making every index out of range
+(lp_lgpu_vs.c:736). The out-of-range fill is zero in
+fetched components; only components the format does
+not carry take the (0,0,1) conversion fill, so a
+four-component format reads (0,0,0,0) out of range
+(lp_lgpu_vs.c:700) — the first form of this fix kept
+w = 1 unconditionally and flipped 5 mechanism-sample
+pipeline_robustness rgba32f VAF cases Pass->Fail,
+caught by the sample differential and corrected before
+landing. The fetch is host-side shim work; the shader
+sees attribute values only (defect-8 unaffected).
+
+Buffer/texel unroll (453 Fail) — deferred, price named.
+All remaining cases: rg32f/rgba32f, unroll only,
+storage/uniform buffer (+dynamic) 423, storage/uniform
+texel buffer 30, all len (non-null) shapes. Mechanism
+isolated: the CTS data generator writes int bits 2i+3
+into the float buffer (vktRobustnessExtsTests.cpp float
+branch overwritten by the int branch), so the buffer
+holds float denormals and the shader's reference array
+is those denormals. The dontunroll/scalar NIR compares
+load against the denormal constant directly and passes;
+the VS unroll vec2/vec4 NIR is algebraically rewritten
+to a form (fabs sums compared to 0) that is equivalent
+only under flush-denormals semantics. Native gallivm
+executes FTZ+DAZ, so ref passes; the LGPU interpreter
+deliberately clears FTZ+DAZ (the simulated RISC-V FP
+has no flush-to-zero; SFU helpers depend on strict
+denormals), so the denormal sums are nonzero and the
+cases Fail. lavapipe reports denorm neither
+flush-required nor preserve-required
+(shaderDenormFlushToZeroFloat32 = false,
+shaderDenormPreserveFloat32 = false), so neither side
+is spec-wrong; the divergence is a semantics choice,
+not a defect with a bounded refusal gate. Fixing it
+needs a ruling: (i) FP32 flush-to-zero in the
+interpreter's OP-FP arithmetic (architectural contract
+change; SFU strictness and goldens impact to price),
+(ii) an upstream NIR algebraic guard (mesa compiler,
+outside the LGPU files), or (iii) leave diverged.
+A translator pattern refusal would be a test-shaped
+hack and was rejected. Deferred price: 453 diverged
+remain in robustness; no other shape is affected.
+
+Directed vert union 2,903 (buffer 1,143 + VAF 419 +
+texel rest 1,414, deduplicated): Pass-ON 2,347 +
+Fail 453 (the deferred denorm shape) + UNSUP 103;
+Crash 12 -> 0, VAF Fail 42 -> 0, declined 0.
+
+### Robustness fix verification + recount consequence
+
+Local, final binary (mesa 5c7f57b, pushed; no CI):
+directed exact populations above (null 8,976 + r64
+9,408 + vert union 2,903, sim arm vs census exact ref
+results, declined 0 throughout, unmasking 0);
+mechanism-tranche sample 11,192 vs census sample:
+Pass->Pass 6,827, Fail->Pass 67, Fail->Fail 55,
+Crash->Crash 5, UNSUP 4,238, deterministic Pass->Fail
+0 (the 5 pre-correction VAF flips reprobed 5/5 Pass
+after the fill correction), declined 141 cases / 616
+events unchanged (remaining declines are other
+families); established sample 5,823: Pass->Pass 5,822
++ 1 Pass->Crash chunk-context flake reprobed Pass
+isolated, declined 0; regress 6,407/6,407 Pass,
+changed 0, declined 0; goldens x6 two rounds
+byte-exact; block chain solo cold ALL M2/M3/M4/M5 GATE RUNS PASSED.
+
+Robustness debt after this landing: diverged 3,603 ->
+453 (all the deferred denorm shape), fallback 2,624
+-> 0. Expected recount consequence vs the census
+estimate: PASS-ON +5,774 (2,880 + 216 + 2,624 + 54),
+fallback -2,624, diverged -3,150; admitted estimate
+PASS-ON ~147,290, FALLBACK ~2,030, DIVERGED ~1,955.
+Deferred to the CI recount: full-set headlines and
+baseline re-derivation, as in the census section. The
+453-case denorm ruling is the only robustness item
+left open from this tranche's fix order.
