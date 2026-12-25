@@ -542,12 +542,20 @@ def _r(opcode, funct7, funct3, rd, rs1, rs2):
 
 
 # mask group (custom-0, funct7 = 0x02): activemask / ballot / vote.*
-# (spec section 5.1). Pinned at block milestone M5 (2026-11-30); see
-# the erratum E-M5-3 in docs/Shader_ISA_Bringup_Plan.md. R-type
-# layout: rs2 = 0; funct3 selects the op; participants are the lanes
-# of the current execution mask (the XW member-mask operand of the
+# / groupmask (spec section 5.1). Pinned at block milestone M5
+# (2026-11-30); see the erratum E-M5-3 in
+# docs/Shader_ISA_Bringup_Plan.md. R-type layout: rs2 = 0; funct3
+# selects the op. Ballot/vote participants are the groupmask lanes
+# (below), not the raw execution mask: a compiler-created divergent
+# branch (a select the backend expanded, with no setrecon naming
+# it) defers lanes that are still participants of the enclosing
+# converged region, and dead/helper lanes execute data flow without
+# being subgroup participants (except in full-quads launch mode,
+# where helper lanes are participants). The XW member-mask operand
+# of the
 # section 5 signature is not carried by the pinned form -- compilers
-# lower subgroup ops over active lanes, which is exactly this).
+# lower subgroup ops over the groupmask lanes, which is exactly
+# this. groupmask pinned 2026-12-25 (subgroups fix landing).
 #
 #   funct3: 0 = activemask rd        (rd = current execution mask)
 #           1 = ballot rd, rs1       (rd = mask of participants with
@@ -558,12 +566,19 @@ def _r(opcode, funct7, funct3, rd, rs1, rs2):
 #                                     has rs1 != 0)
 #           4 = vote.uni rd, rs1     (rd = 1 iff all participants
 #                                     agree on rs1 != 0)
+#           5 = groupmask rd         (rd = subgroup participant
+#                                     mask: the execution mask of
+#                                     the innermost setrecon region,
+#                                     minus exited lanes and, outside
+#                                     full-quads mode, dead/helper
+#                                     lanes)
 MASK_FUNCT7 = 0x02
 MASK_F3_ACTIVEMASK = 0
 MASK_F3_BALLOT = 1
 MASK_F3_VOTE_ALL = 2
 MASK_F3_VOTE_ANY = 3
 MASK_F3_VOTE_UNI = 4
+MASK_F3_GROUPMASK = 5
 
 
 def enc_activemask(rd):
@@ -572,6 +587,10 @@ def enc_activemask(rd):
 
 def enc_ballot(rd, rs1):
     return _r(OP_CUSTOM0, MASK_FUNCT7, MASK_F3_BALLOT, rd, rs1, 0)
+
+
+def enc_groupmask(rd):
+    return _r(OP_CUSTOM0, MASK_FUNCT7, MASK_F3_GROUPMASK, rd, 0, 0)
 
 
 def enc_vote(funct3, rd, rs1):

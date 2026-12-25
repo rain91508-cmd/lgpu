@@ -407,9 +407,163 @@ the null entry, exact per lane.
 Directed exact population 9,408 = Pass-ON 5,248 +
 UNSUP 4,160; fallback 2,624 -> 0, declined 0,
 unmasking 0.
-### Fix: subgroups scan + vote — TBD
+### Fix: subgroups scan + vote — LANDED (mesa d8a01e5)
+
+Census split corrected by exact recount of the fallback
+population: FB 2,029 = inclusive/exclusive scan 1,704
+(arithmetic compute 1,136 + graphics 568) + vote 208 +
+f64 reduce 96 (arithmetic 48 + clustered 48) +
+load_num_subgroups shapes 21 (size_control 12,
+builtin_var 8, multiple_dispatches 1). The census text's
+"arithmetic scan 1,752 / clustered scan 48" conflated the
+f64-reduce leg into scan; there is no clustered scan.
+
+Mechanisms, all translator-side (lp_lgpu_nir.c): no
+inclusive_scan/exclusive_scan, vote_all/vote_any/
+vote_ieq/vote_feq, or load_num_subgroups intrinsic case
+existed, and the reduce fold declined f64 ("reduce float
+width outside subset"). Fixes mirror gallivm
+(lp_bld_nir_soa.c emit_reduce / emit_vote):
+
+- One group fold (xlate_group_fold, lp_lgpu_nir.c:6943)
+  now serves reduce (clustered included) and both scans:
+  ascending-lane fold over the participant set (below),
+  non-participants contributing the op identity, scan
+  prefix captured branchlessly at the lane's invocation
+  index. Seed discipline is gallivm's: reduce fadd starts
+  -0.0, scan fadd seeds +0.0, identity +0.0 both; f16
+  folds at f32 and rounds back once; f64 folds at f64 via
+  two 32-bit shfl halves (the i64 form). Bool folds mask
+  the result to a clean i32 0/1 (the 8-bit iand identity
+  0xff otherwise leaks into an exclusive scan's first
+  lane).
+- Vote (xlate_vote, lp_lgpu_nir.c:7329) folds over the
+  participants; allequal compares against the first
+  participant (gallivm compares against the last; outcomes
+  agree, NaN included). Empty participant set answers
+  all/allequal true, any false, as gallivm.
+- load_num_subgroups: CS derives
+  ceil(wgsize.x*wgsize.y*wgsize.z / 8) from the
+  workgroup-size CSRs (native lp_state_cs.c sets the same
+  loop count); non-CS declines by name (no census shape
+  needs it).
+- f64 fmin/fmax (emit_minmax, lp_lgpu_nir.c:1597):
+  llvm.minnum.f64 libcalls on this target and a bare
+  double constant pools, both surfacing as the .rela.text
+  codegen refusal; the f64 form is spelled branchlessly
+  on bit patterns with fmin.d/fmax.d semantics (NaN
+  yields the other operand, both-NaN canonical,
+  min(+0,-0) = -0), constants unfolded. This also retires
+  the same refusal for ALU fmin/fmax at f64.
+
 ### Fix: reconvergence maximal — TBD
-### Fix: subgroups reduce/broadcast correctness — TBD
+### Fix: subgroups reduce/broadcast correctness — LANDED (mesa d8a01e5)
+
+One root mechanism under the 480 reduce Fail, the 67
+broadcastfirst Fail and (in part) the uniform-descriptor
+9: the participant set. Gallivm's group-op mask is
+coverage AND exec (group_op_mask_vec), helper-inclusive
+only under require_full_quads. The sim had no such mask:
+ballot/vote participants were the raw exec mask
+(helpers included), read_first_invocation excluded
+helpers by a ballot predicate, elect was lane%8==0, and
+the convergent reduce fold folded every cluster lane
+unconditionally — so a partial compute subgroup folded
+its absent lanes as their zero-initialized source
+register, the identity only for add/or/xor. That is the
+exact type/op signature of the census Fail set (mul/and/
+unsigned-min/signed-max fail; add/or/xor and the
+zero-safe controls pass), and the FS form: ballot
+counted helper lane 0 as first active while
+broadcastFirst returned the first covered lane.
+
+Fix is an ISA pin (2026-12-25): `groupmask` (mask group
+f3=5) reads the subgroup participant mask — the innermost
+setrecon region's exec mask, expanding through unarmed
+(compiler-created) divergence so backend-deferred lanes
+stay participants, minus exited lanes and, outside
+full-quads launch mode, dead/helper lanes. Ballot/vote
+participants are amended to the groupmask lanes. The
+interpreter (both copies) records whether a mask-stack
+frame was setrecon-armed to draw that line; the FS shim
+launches full-quads programs (nir
+info.fs.require_full_quads, captured at translation) in
+group-include-dead mode. Translator lowerings all take
+participants from emit_groupmask (lp_lgpu_nir.c:1511):
+the group fold, vote, elect and read_first_invocation
+(first participant lane, lp_lgpu_nir.c:7289; the FS
+nested-loop RFI decline from the handle-chain admission
+is unchanged). The raw activemask word stays pinned;
+no lowering reads it now.
+
+Bool Crash 44 (broadcast/broadcastfirst/clusteredrotate
+bool shapes): the shuffle lowering truncated a bool
+result to i1, violating the translator's bool-def
+invariant (i32 0/1 lanes); same-block consumers built
+mixed-width IR and the backend died in codegen. The
+class audit found the same producer shape at load_reg
+(bool array reload truncating to i1 — the
+subgroupbroadcast_bool crash), load_const bool, ballot
+predicate width, and cs_load/cs_store (+checked) at
+bit_size 1 (byte element, i32 0/1 result). All fixed at
+the producer.
+
+uniform_descriptor_indexing 9/9: not the descriptor
+index (per-lane traced handle, correct) but loop
+termination. The peeling loop's covered lanes break one
+index at a time; helper lanes whose material index no
+participant holds then loop forever (15 stamps hit the
+32M-step hang guard). Native gallivm's loop-end
+condition is (exec AND coverage) != 0 (lp_exec_endloop):
+helpers alone never keep a loop alive. The interpreter
+now ends a helper-only loop continuation at the back
+edge (JAL/conditional branch, both copies), handing
+control to the arrival cascade.
+
+Defect-8: groupmask/ballot/vote/scan values are masks
+and lane values only; descriptor handling is unchanged
+and no host pointer is published. The full-quads mode
+flag is launch state, not shader-visible data.
+
+### Subgroups fix verification + recount consequence
+
+Local, final binary (mesa d8a01e5, pushed; no CI):
+directed exact FB+DIV population 2,609/2,609 Pass
+EXECUTED, declined 0, unmasking 0; directed PASS-ON
+whole population 8,916/8,916 Pass, declined 0 (one
+interim flip, shader_quad_control.require_full_quads,
+caught by this population and fixed by the full-quads
+participant mode above); mechanism-tranche sample
+11,192 vs the robustness-landing binary: Pass->Pass
+6,894, Fail->Pass 41, Crash->Pass 1, NotSupported->Pass
+26, NotSupported->Fail 5, Fail->Fail 14, Crash->Crash 4,
+NotSupported->NotSupported 4,207, deterministic
+Pass->Fail 0, declined 141 cases / 616 events -> 0. The
+NotSupported movement is reconvergence maximal compute
+(the participant-mask fix also retires reconvergence
+ballot shapes; the 5 NS->Fail are that family's
+previously limit-refused shapes now executing and
+failing — named here, priced in that family's fix, not
+hidden in the subgroups numbers). Established sample
+5,823/5,823 Pass, declined 0 (the prior chunk-context
+Crash flake Passes); regress 6,407/6,407 Pass, changed
+0, declined 0; goldens x6 two rounds byte-exact against
+the standing hashes; block chain solo cold ALL M2/M3/M4/M5 GATE RUNS PASSED.
+
+Subgroups debt after this landing: fallback 2,029 -> 0,
+diverged 580 -> 0; the whole ref-Pass population
+(11,525 = 8,916 + 2,609) now Passes executed locally.
+UNSUP 37,096 is lavapipe support surface, unchanged;
+mesh/task stage debt (4,540 PASS-ON) remains inside
+PASS-ON as enumerated in the census. Expected recount
+consequence vs the robustness record's estimate:
+PASS-ON +2,609 (~149,899), fallback -2,029 (~1),
+diverged -580 (~1,375) on subgroups arithmetic alone;
+the reconvergence sample movement above will move its
+exact counts by an amount only the recount settles.
+Deferred to the CI recount: full-set headlines, baseline
+re-derivation, strict eligibility, stage-debt
+retirement. No CI dispatched.
 ### Fix: robustness vert floatvec — PARTIAL (mesa 5c7f57b), 453 DEFERRED
 
 The 507 split into two mechanisms.

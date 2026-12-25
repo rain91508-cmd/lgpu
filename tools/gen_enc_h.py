@@ -279,6 +279,7 @@ def main():
     lines.append("#define LGPU_MASK_F3_VOTE_ALL %uu" % lgpu_isa.MASK_F3_VOTE_ALL)
     lines.append("#define LGPU_MASK_F3_VOTE_ANY %uu" % lgpu_isa.MASK_F3_VOTE_ANY)
     lines.append("#define LGPU_MASK_F3_VOTE_UNI %uu" % lgpu_isa.MASK_F3_VOTE_UNI)
+    lines.append("#define LGPU_MASK_F3_GROUPMASK %uu" % lgpu_isa.MASK_F3_GROUPMASK)
     lines.append("#define LGPU_SHFL_IDX_FUNCT7 0x%02Xu" % lgpu_isa.SHFL_IDX_FUNCT7)
     lines.append("#define LGPU_SHFL_UPDOWN_FUNCT7 0x%02Xu" % lgpu_isa.SHFL_UPDOWN_FUNCT7)
     lines.append("#define LGPU_SHFL_BFLY_FUNCT7 0x%02Xu" % lgpu_isa.SHFL_BFLY_FUNCT7)
