@@ -73,3 +73,20 @@ dEQP-VK.conditional_rendering.
 dEQP-VK.imageless_framebuffer.
 dEQP-VK.info.
 dEQP-VK.device_group.
+#
+# Mechanism tranche admission (user ruling 2026-12-24/25, scope
+# census 2026-12-24 tranches 6, 5, 8; record
+# runs/admit-mechanism-2026-12-25.md): the mechanism groups
+# below join the tranche, 394,099 mustpass cases. Unlike
+# tranche 1 these are expected to carry mechanism debt
+# (unlinked shader-object linking and attachment surface,
+# robust-access bounds/null-descriptor semantics, subgroup
+# ops and reconvergence); admission ledgers it, the local
+# census enumerates it, fixes land family by family. They are
+# NOT strict yet: a group joins baselines/strict-groups.txt
+# only when a recount proves it at zero declines
+# (strict-per-group policy).
+dEQP-VK.shader_object.
+dEQP-VK.robustness.
+dEQP-VK.subgroups.
+dEQP-VK.reconvergence.
