@@ -194,8 +194,11 @@ def prog_two_queries():
     for _ in range(40):
         a.emit(addi(23, 23, 1))
     # color = (hit.t, hit.bary_u, miss.t, miss.hit_word)
+    # hit_word is an integer word (0x101 for a hit): move it with
+    # addi, not fadd -- as float bits it is a denormal, and OP-FP
+    # .s arithmetic flushes denormals (FTZ+DAZ, ruling 2026-12-25).
     a.emit(fadd_s(24, 17, 28), fadd_s(25, 18, 28),
-           fadd_s(26, 9, 28), fadd_s(27, 8, 28))
+           fadd_s(26, 9, 28), addi(27, 8, 0))
     a.emit(addi(28, 0, 0), isa.enc_rtwrite(28, 24), isa.enc_endpgm())
     return a.done()
 
@@ -224,8 +227,9 @@ def prog_three_queries():
     _set_ray(a, 16, HIT2_RAY)
     a.emit(isa.enc_trace(16, 29, 30))
     # color = (hit2.t, hit2.bary_u, miss.t, hit2.hit_word)
+    # (hit_word moved by addi: see prog_two_queries.)
     a.emit(fadd_s(24, 17, 28), fadd_s(25, 18, 28),
-           fadd_s(26, 9, 28), fadd_s(27, 16, 28))
+           fadd_s(26, 9, 28), addi(27, 16, 0))
     a.emit(addi(28, 0, 0), isa.enc_rtwrite(28, 24), isa.enc_endpgm())
     return a.done()
 

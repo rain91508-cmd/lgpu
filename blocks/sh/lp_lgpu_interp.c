@@ -24,12 +24,15 @@
 #if defined(__x86_64__) && defined(__SSE__)
 #include <xmmintrin.h>
 /* The interpreter's C float arithmetic must observe strict IEEE
- * semantics (the simulated RISC-V FP has no flush-to-zero), but the
+ * semantics except where the FP32 OP-FP contract flushes denormals
+ * explicitly in software (ftz_s below, ruling 2026-12-25), but the
  * host thread's MXCSR may carry FTZ/DAZ set by the driver's own JIT
  * setup. Every slice therefore runs with FTZ+DAZ cleared and the
- * caller's state restored on exit. Without this, denormal operands
- * and results silently flush inside interpreter helpers (observed:
- * SFU log2/sin returning the x==0 result for all denormal inputs). */
+ * caller's state restored on exit, so the only flushing is the
+ * explicit OP-FP one. Without this, denormal operands and results
+ * silently flush inside interpreter helpers (observed: SFU
+ * log2/sin returning the x==0 result for all denormal inputs; the
+ * SFU contract, f64/f16 arithmetic, fsgnj and fclass stay strict). */
 #define LGPU_MXCSR_SAVE(var) const unsigned var = _mm_getcsr()
 #define LGPU_MXCSR_STRICT() _mm_setcsr(_mm_getcsr() & ~0x8040u)
 #define LGPU_MXCSR_RESTORE(var) _mm_setcsr(var)
@@ -426,6 +429,27 @@ static double
 canon_d(double d)
 {
    return isnan(d) ? f64_of(0x7FF8000000000000ull) : d;
+}
+
+/* FP32 denormal flush (ruling 2026-12-25): the OP-FP .s arithmetic
+ * contract matches native lavapipe FTZ+DAZ -- denormal inputs read
+ * as signed zero (DAZ) and denormal results write as signed zero
+ * (FTZ), the semantics hardware GPUs implement and the reference
+ * arm executes. Applied explicitly at each .s op site (fadd/fsub/
+ * fmul/fdiv/fsqrt/fmadd family, fmin/fmax, feq/flt/fle, and the
+ * FP32-source/result conversions fcvt.s.d, fcvt.d.s, fcvt.h.s,
+ * fcvt.{w,wu}.s) rather than through host MXCSR, so the contract
+ * is portable and the strict paths stay strict: SFU helpers,
+ * f64/f16 arithmetic, fsgnj (a bit op; fabs of a denormal stays
+ * denormal until an arithmetic op flushes it) and fclass (which
+ * classifies the actual bits). lavapipe reports denorm neither
+ * flush-required nor preserve-required for FP32, so this is a
+ * semantics choice matching the reference, not a spec repair. */
+static float
+ftz_s(float f)
+{
+   const uint32_t b = bits_f32(f);
+   return (b & 0x7F800000u) == 0 ? f32_of(b & 0x80000000u) : f;
 }
 
 /* fcvt float -> integer with RISC-V saturation. rm: 0 = round to
@@ -2009,25 +2033,25 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                if ((rd | rs1 | rs2) & 1) FAULT(); \
             } while (0)
             switch (f7) {
-            case 0x00: w->x[l][rd] = bits_f32(canon_s(f32_of(xa) + f32_of(xb))); break;
+            case 0x00: w->x[l][rd] = bits_f32(ftz_s(canon_s(ftz_s(f32_of(xa)) + ftz_s(f32_of(xb))))); break;
             case 0x01:
                LGPU_EVEN3();
                LGPU_SETPAIR(rd, bits_f64(canon_d(f64_of(LGPU_PAIR(rs1)) + f64_of(LGPU_PAIR(rs2)))));
                break;
             case 0x02: w->x[l][rd] = box_f16(canon_s(f32_of_f16(xa) + f32_of_f16(xb))); break;
-            case 0x04: w->x[l][rd] = bits_f32(canon_s(f32_of(xa) - f32_of(xb))); break;
+            case 0x04: w->x[l][rd] = bits_f32(ftz_s(canon_s(ftz_s(f32_of(xa)) - ftz_s(f32_of(xb))))); break;
             case 0x05:
                LGPU_EVEN3();
                LGPU_SETPAIR(rd, bits_f64(canon_d(f64_of(LGPU_PAIR(rs1)) - f64_of(LGPU_PAIR(rs2)))));
                break;
             case 0x06: w->x[l][rd] = box_f16(canon_s(f32_of_f16(xa) - f32_of_f16(xb))); break;
-            case 0x08: w->x[l][rd] = bits_f32(canon_s(f32_of(xa) * f32_of(xb))); break;
+            case 0x08: w->x[l][rd] = bits_f32(ftz_s(canon_s(ftz_s(f32_of(xa)) * ftz_s(f32_of(xb))))); break;
             case 0x09:
                LGPU_EVEN3();
                LGPU_SETPAIR(rd, bits_f64(canon_d(f64_of(LGPU_PAIR(rs1)) * f64_of(LGPU_PAIR(rs2)))));
                break;
             case 0x0A: w->x[l][rd] = box_f16(canon_s(f32_of_f16(xa) * f32_of_f16(xb))); break;
-            case 0x0C: w->x[l][rd] = bits_f32(canon_s(f32_of(xa) / f32_of(xb))); break;
+            case 0x0C: w->x[l][rd] = bits_f32(ftz_s(canon_s(ftz_s(f32_of(xa)) / ftz_s(f32_of(xb))))); break;
             case 0x0D:
                LGPU_EVEN3();
                LGPU_SETPAIR(rd, bits_f64(canon_d(f64_of(LGPU_PAIR(rs1)) / f64_of(LGPU_PAIR(rs2)))));
@@ -2035,7 +2059,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             case 0x0E: w->x[l][rd] = box_f16(canon_s(f32_of_f16(xa) / f32_of_f16(xb))); break;
             case 0x2C:
                if (rs2f != 0) FAULT();
-               w->x[l][rd] = bits_f32(canon_s(sqrtf(f32_of(xa))));
+               w->x[l][rd] = bits_f32(ftz_s(canon_s(sqrtf(ftz_s(f32_of(xa))))));
                break;
             case 0x2D:
                if (rs2f != 0 || (rs1 & 1) || (rd & 1)) FAULT();
@@ -2072,8 +2096,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                break;
             }
             case 0x14:
-               if (f3 == 0) w->x[l][rd] = bits_f32(fmin_s(f32_of(xa), f32_of(xb)));
-               else if (f3 == 1) w->x[l][rd] = bits_f32(fmax_s(f32_of(xa), f32_of(xb)));
+               if (f3 == 0) w->x[l][rd] = bits_f32(ftz_s(fmin_s(ftz_s(f32_of(xa)), ftz_s(f32_of(xb)))));
+               else if (f3 == 1) w->x[l][rd] = bits_f32(ftz_s(fmax_s(ftz_s(f32_of(xa)), ftz_s(f32_of(xb)))));
                else FAULT();
                break;
             case 0x15:
@@ -2090,7 +2114,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             case 0x20: /* fcvt.s.d / fcvt.s.h */
                if (rs2f == 1) {
                   if ((rs1 & 1)) FAULT();
-                  w->x[l][rd] = bits_f32(canon_s((float)f64_of(LGPU_PAIR(rs1))));
+                  w->x[l][rd] = bits_f32(ftz_s(canon_s((float)f64_of(LGPU_PAIR(rs1)))));
                } else if (rs2f == 2)
                   w->x[l][rd] = bits_f32(canon_s(f32_of_f16(xa)));
                else
@@ -2099,7 +2123,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             case 0x21: /* fcvt.d.s / fcvt.d.h */
                if (rd & 1) FAULT();
                if (rs2f == 0)
-                  LGPU_SETPAIR(rd, bits_f64(canon_d((double)f32_of(xa))));
+                  LGPU_SETPAIR(rd, bits_f64(canon_d((double)ftz_s(f32_of(xa)))));
                else if (rs2f == 2)
                   LGPU_SETPAIR(rd, bits_f64(canon_d((double)f32_of_f16(xa))));
                else
@@ -2107,7 +2131,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                break;
             case 0x22: /* fcvt.h.s / fcvt.h.d */
                if (rs2f == 0)
-                  w->x[l][rd] = box_f16(f32_of(xa));
+                  w->x[l][rd] = box_f16(ftz_s(f32_of(xa)));
                else if (rs2f == 1) {
                   if (rs1 & 1) FAULT();
                   w->x[l][rd] = box_f16((float)f64_of(LGPU_PAIR(rs1)));
@@ -2118,7 +2142,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                bool cond;
                if (f3 > 2) FAULT();
                if (f7 == 0x50) {
-                  const float a = f32_of(xa), b = f32_of(xb);
+                  const float a = ftz_s(f32_of(xa)), b = ftz_s(f32_of(xb));
                   cond = f3 == 2 ? a == b : f3 == 1 ? a < b : a <= b;
                } else if (f7 == 0x51) {
                   /* Compares write a SCALAR result: only the two
@@ -2141,7 +2165,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                                                 * on RV32 and fault) */
                if (!fcvt_ok_rm(f3)) FAULT();
                if (f7 == 0x61 && (rs1 & 1)) FAULT();
-               const double v = fcvt_round(f7 == 0x60 ? (double)f32_of(xa)
+               const double v = fcvt_round(f7 == 0x60 ? (double)ftz_s(f32_of(xa))
                                            : f7 == 0x61 ? f64_of(LGPU_PAIR(rs1))
                                                         : (double)f32_of_f16(xa), f3);
                switch (rs2f) {
@@ -2234,9 +2258,9 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             if (!(active & (1u << l)))
                continue;
             if (fmt == 0) {
-               const float a = f32_of(w->x[l][rs1]);
-               const float b = f32_of(w->x[l][rs2]);
-               const float c = f32_of(w->x[l][rs3]);
+               const float a = ftz_s(f32_of(w->x[l][rs1]));
+               const float b = ftz_s(f32_of(w->x[l][rs2]));
+               const float c = ftz_s(f32_of(w->x[l][rs3]));
                float r;
                switch (opcode) {
                case 0x43: r = fmaf(a, b, c); break;
@@ -2244,7 +2268,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                case 0x4B: r = fmaf(-a, b, c); break;
                default:   r = fmaf(-a, b, -c); break;
                }
-               w->x[l][rd] = bits_f32(canon_s(r));
+               w->x[l][rd] = bits_f32(ftz_s(canon_s(r)));
             } else if (fmt == 1) {
                const double a = f64_of(w->x[l][rs1] | ((uint64_t)w->x[l][rs1 + 1] << 32));
                const double b = f64_of(w->x[l][rs2] | ((uint64_t)w->x[l][rs2 + 1] << 32));
