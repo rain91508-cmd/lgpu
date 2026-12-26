@@ -90,3 +90,35 @@ dEQP-VK.shader_object.
 dEQP-VK.robustness.
 dEQP-VK.subgroups.
 dEQP-VK.reconvergence.
+#
+# Capability tranche admission (user ruling 2026-12-26, scope
+# census 2026-12-24 tranches 9,10,11,12,14,15,16; record
+# runs/admit-capability-2026-12-26.md): the capability groups
+# below join the tranche, 306,659 mustpass cases
+# (transform_feedback 133,695, ycbcr 62,333, ray_query 38,509,
+# ray_tracing_pipeline 18,681, mesh_shader 28,012,
+# tessellation 1,103, geometry 199, sparse_resources 19,078,
+# dgc 4,473, fragment_shader_interlock 576). 40 match
+# mesa-lvp-skips.txt, so skipped-by-curation 35 -> 75 and the
+# executed tranche grows by 306,619. NOT-IN-SCOPE-YET
+# 556,317 -> 249,658; the remainder is the census tranche-18
+# lavapipe-unsupported-extension set (246,718, approx. zero
+# yield, not admitted here) plus graphicsfuzz 757,
+# image_processing 611 and drm_format_modifiers 1,572.
+# These are capability families (stream-out, YCbCr tex
+# conversion, RT, GS/TCS/TES/mesh/task stage execution,
+# sparse residency, device-generated commands, interlock);
+# admission ledgers the debt, the local census enumerates it,
+# fixes/refusals land family by family. They are NOT strict:
+# baselines/strict-groups.txt keeps its 27 entries; a group
+# joins strict only when a recount proves it at zero declines.
+dEQP-VK.transform_feedback.
+dEQP-VK.ycbcr.
+dEQP-VK.ray_query.
+dEQP-VK.ray_tracing_pipeline.
+dEQP-VK.mesh_shader.
+dEQP-VK.tessellation.
+dEQP-VK.geometry.
+dEQP-VK.sparse_resources.
+dEQP-VK.dgc.
+dEQP-VK.fragment_shader_interlock.
