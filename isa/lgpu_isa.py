@@ -193,6 +193,8 @@ TEX_SENDS = [
     "dquery.levels",   # descriptor query: mip level count
     "dquery.samples",  # descriptor query: sample count
     "dquery.lodq",     # descriptor query: textureQueryLod (B-LODQ)
+    "dquery.size32",   # descriptor query: one full-32-bit dimension
+                       # (entrants L3, 2026-12-25)
 ]
 
 # 5.4 Graphics I/O. No VS export instruction in v1 (D-ISA-4): VS outputs
@@ -1298,10 +1300,14 @@ def decode_sprpp(word):
 # funct7 = (aux << 5) | 0x08; decoder rule: (funct7 & 0x1F) ==
 # 0x08 identifies the group. The tag is the next free custom-1
 # low-5 tag after sprpp (0x07); trace's full funct7 0x7F has
-# low5 0x1F and cannot alias it. aux = 0 (reserved).
+# low5 0x1F and cannot alias it. aux = 0 (reserved), except
+# dquery.size32 (entrants L3, 2026-12-25), whose aux selects
+# the dimension component: 0 = width, 1 = height, 2 = depth,
+# 3 = levels.
 #
 #   [24:20]  rs2 = x-register holding the integer lod
-#                  (dquery.size only; ignored otherwise).
+#                  (dquery.size / dquery.size32 only; ignored
+#                  otherwise).
 #                  dquery.lodq (B-LODQ, 2026-12-22): rs2 is the
 #                  source SPR bank holding the staged
 #                  coordinates in slot-table order (spatial
@@ -1315,12 +1321,18 @@ def decode_sprpp(word):
 #                  clamp in lp_build_sample_common), serviced
 #                  from the full static sampler/view state.
 #   [19:15]  rs1 = x-register holding the image handle
-#   [14:12]  funct3 = query (DQUERY_F3_* below; 4..7 reserved)
+#   [14:12]  funct3 = query (DQUERY_F3_* below; 5..7 reserved)
 #   [11:7]   rd  = result x-register. dquery.size writes the
 #                  packed pair at rd (low word: width |
 #                  height << 16) and rd + 1 (depth |
 #                  levels << 16) -- the packing the retired tex
-#                  SIZE form produced; dquery.levels and
+#                  SIZE form produced, whose 16-bit fields
+#                  truncate a dimension past 65535 (a 1 MiB
+#                  texel buffer has 262144 texels);
+#                  dquery.size32 writes the single aux-selected
+#                  dimension at full 32-bit width at rd (0 when
+#                  the lod is past the last level, as the
+#                  packed form reads there); dquery.levels and
 #                  dquery.samples write the single count at rd.
 DQUERY_FUNCT5 = 0x08
 
@@ -1335,27 +1347,33 @@ DQUERY_F3_SIZE = 0
 DQUERY_F3_LEVELS = 1
 DQUERY_F3_SAMPLES = 2
 DQUERY_F3_LODQ = 3
+DQUERY_F3_SIZE32 = 4
 
 DQUERY_MNEMONICS = {
     DQUERY_F3_SIZE: "dquery.size",
     DQUERY_F3_LEVELS: "dquery.levels",
     DQUERY_F3_SAMPLES: "dquery.samples",
     DQUERY_F3_LODQ: "dquery.lodq",
+    DQUERY_F3_SIZE32: "dquery.size32",
 }
 
 
-def enc_dquery(funct3, rd, rs1, rs2=0):
+def enc_dquery(funct3, rd, rs1, rs2=0, aux=0):
     """Encode one dquery-group instruction (see the layout
     comment above). rd is the result x-register (the pair base
     for dquery.size / dquery.lodq); rs1 holds the image handle;
-    rs2 holds the integer lod for dquery.size and the source SPR
-    bank for dquery.lodq."""
+    rs2 holds the integer lod for dquery.size / dquery.size32
+    and the source SPR bank for dquery.lodq; aux is the
+    dimension component for dquery.size32 and must be 0 for
+    every other form."""
     if funct3 not in DQUERY_MNEMONICS:
         raise ValueError("dquery funct3 out of range: %r" % (funct3,))
+    if funct3 != DQUERY_F3_SIZE32 and aux != 0:
+        raise ValueError("dquery aux nonzero outside size32: %r" % (aux,))
     for v in (rd, rs1, rs2):
         if not 0 <= v <= 31:
             raise ValueError("dquery register field out of range: %r" % (v,))
-    return _r(OP_CUSTOM1, DQUERY_FUNCT7(0), funct3, rd, rs1, rs2)
+    return _r(OP_CUSTOM1, DQUERY_FUNCT7(aux), funct3, rd, rs1, rs2)
 
 
 def decode_dquery(word):
@@ -1374,7 +1392,7 @@ def decode_dquery(word):
     funct3 = (word >> 12) & 0x7
     aux = (funct7 >> 5) & 0x3
     mnemonic = DQUERY_MNEMONICS.get(funct3)
-    if aux != 0:
+    if aux != 0 and funct3 != DQUERY_F3_SIZE32:
         mnemonic = None
     return {
         "mnemonic": mnemonic,

@@ -367,7 +367,10 @@ static int tex_exec(const struct lgpu_tex_req *rq,
   if (rq->group == LGPU_DQUERY_FUNCT5 && !is_lodq) {
     // Descriptor query (Landing 2): the query that left the tex
     // group under ruling 7(c); funct3 selects size / levels /
-    // samples. The sample count rides the per-entry samples side
+    // samples / size32 (entrants L3: aux selects one dimension,
+    // returned at full 32-bit width; the packed size fields
+    // truncate past 65535). The sample count rides the per-entry
+    // samples side
     // table (gates item 7; position convention in lgpu_m2.h), so
     // all three forms execute here. lodq (B-LODQ) rides the
     // sample-class grouping below.
@@ -392,7 +395,8 @@ static int tex_exec(const struct lgpu_tex_req *rq,
                           (img_h / 32) * 4,
                       &samples, sizeof(samples));
         rp->size_result[l] = samples;
-      } else if (f3 == LGPU_DQUERY_F3_SIZE) {
+      } else if (f3 == LGPU_DQUERY_F3_SIZE ||
+                 f3 == LGPU_DQUERY_F3_SIZE32) {
         const uint64_t level = rq->level[l];
         uint64_t result = 0;
         if (level < desc->levels) {
@@ -402,10 +406,16 @@ static int tex_exec(const struct lgpu_tex_req *rq,
           lgpu_bus_read(LGPU_BUS_GPU, rq->img_table_off + off, &erec,
                         sizeof(erec));
           const struct lgpu_img_desc *e = &erec;
-          result = (uint64_t)(e->width & 0xFFFF) |
-                   ((uint64_t)(e->height & 0xFFFF) << 16) |
-                   ((uint64_t)(e->depth & 0xFFFF) << 32) |
-                   ((uint64_t)desc->levels << 48);
+          if (f3 == LGPU_DQUERY_F3_SIZE32)
+            result = rq->aux == 0 ? e->width
+                     : rq->aux == 1 ? e->height
+                     : rq->aux == 2 ? e->depth
+                                    : desc->levels;
+          else
+            result = (uint64_t)(e->width & 0xFFFF) |
+                     ((uint64_t)(e->height & 0xFFFF) << 16) |
+                     ((uint64_t)(e->depth & 0xFFFF) << 32) |
+                     ((uint64_t)desc->levels << 48);
         }
         rp->size_result[l] = result;
       } else {

@@ -621,7 +621,8 @@ static int sh3_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
   const unsigned sb = op->src_bank;
   if (!is_tex && !is_iatom && !is_stex && !is_query)
     return LP_LGPU_TEXCB_FAULT;
-  if (is_query && op->aux != 0) return LP_LGPU_TEXCB_FAULT;
+  if (is_query && op->aux != 0 && f3 != LGPU_DQUERY_F3_SIZE32)
+    return LP_LGPU_TEXCB_FAULT;
   if (s->tq_count >= LGPU_TEXQ_DEPTH) return LP_LGPU_TEXCB_FULL;
   const uint32_t part = op->active & ~op->exited;
   struct lgpu_tex_req rq;

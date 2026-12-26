@@ -112,7 +112,8 @@ static int exec_req(const struct lgpu_tex_req *rq,
         rp->size_result[l] = d0->levels;
       } else if (f3 == LGPU_DQUERY_F3_SAMPLES) {
         rp->size_result[l] = entry_samples(rq, h / 32);
-      } else if (f3 == LGPU_DQUERY_F3_SIZE) {
+      } else if (f3 == LGPU_DQUERY_F3_SIZE ||
+                 f3 == LGPU_DQUERY_F3_SIZE32) {
         uint64_t r = 0;
         if (rq->level[l] < d0->levels) {
           if (h + (uint64_t)rq->level[l] * 32 + 32 > rq->img_table_bytes)
@@ -120,10 +121,16 @@ static int exec_req(const struct lgpu_tex_req *rq,
           const struct lgpu_img_desc *e =
               (const struct lgpu_img_desc *)(GPU(rq->img_table_off) + h +
                                              rq->level[l] * 32);
-          r = (uint64_t)(e->width & 0xFFFF) |
-              ((uint64_t)(e->height & 0xFFFF) << 16) |
-              ((uint64_t)(e->depth & 0xFFFF) << 32) |
-              ((uint64_t)d0->levels << 48);
+          if (f3 == LGPU_DQUERY_F3_SIZE32)
+            r = rq->aux == 0 ? e->width
+                : rq->aux == 1 ? e->height
+                : rq->aux == 2 ? e->depth
+                               : d0->levels;
+          else
+            r = (uint64_t)(e->width & 0xFFFF) |
+                ((uint64_t)(e->height & 0xFFFF) << 16) |
+                ((uint64_t)(e->depth & 0xFFFF) << 32) |
+                ((uint64_t)d0->levels << 48);
         }
         rp->size_result[l] = r;
       } else return LGPU_TEX_FAULT;

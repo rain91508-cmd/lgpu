@@ -2519,11 +2519,19 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             }
          } else if (f7 == FENCE_ACQ_FUNCT7 || f7 == FENCE_REL_FUNCT7 ||
                     f7 == FENCE_ACQREL_FUNCT7) {
-            /* fence.*: single-threaded in-order execution makes
-             * every prior access visible at every scope; only the
-             * scope encoding (funct3) needs validation. */
+            /* fence.* (entrants L3, 2026-12-25): a real host
+             * seq-cst fence. The single-threaded assumption this
+             * arm used to make is false for FS stamps, which run
+             * concurrently on llvmpipe threads: an atomic-access
+             * guard store in one stamp must order the payload
+             * store before it against a partner stamp's guard
+             * load and payload load (memory_model
+             * message_passing). The scope encoding (funct3) is
+             * validated; every scope takes the full host fence,
+             * the conservative form. */
             if (f3 > LGPU_FENCE_SCOPE_SYS)
                FAULT();
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
          } else {
             FAULT();
          }
