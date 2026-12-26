@@ -458,3 +458,170 @@ Exactly what ran:
   recorded at landings 1–2.
 - Full-set judgment deferred to CI recount on user word; no CI
   run for this landing.
+
+# Stage execution — landing 4: mesh (2026-12-26)
+
+Design: diag-stages.md section 5. Sequence TES → TCS → GS → mesh →
+task; this landing is mesh only, on the landing-1/2/3
+infrastructure. Tips at start: mesa-lgpu `lgpu-sim` e790531, lgpu
+`master` ee9587b. Push on commit, no CI (user rule 2026-12-24).
+
+## What executes on the sim now
+
+Mesh executes on the sim for every variant the install gate admits
+and the translator translates: workgroup execution through the CS
+shim (one warp set per mesh workgroup, subgroup/shared/barrier/
+scratch/texture/buffer machinery as CS), per-vertex and
+per-primitive outputs (primitive indices and cull-primitive are
+ordinary per-primitive slots), `SetMeshOutputsEXT` count carriage,
+and task-payload reads/writes/atomics. The task stage itself
+remains native llvmpipe: it writes the payload record and launches
+the mesh grid, and the mesh shim registers that record at its
+exact extent and hands the mesh program its GPU address — payload
+values cross as shader values, no host pointer is published
+(defect-8). A mesh+task pipeline is therefore not sim-executed end
+to end until the task landing; mesh-only pipelines are. VS is not
+applicable to a mesh pipeline (mesh replaces the vertex stage).
+
+Defect-13: the mesh slice is retired — all 36
+`glsl.atomic_operations.*_mesh_reference` cases Pass in the sim
+arm with MESH translated (36 translations) and 0 declines, no
+gate refusals. Defect-13 remainder 72 → 36 (task only), to retire
+at the task landing.
+
+## Mechanism
+
+- Launch ABI (ISA spec §9, MESH row added): a0 param block (the
+  484-word MESH alias block pinned at landing 1, layout-identical
+  to CS), a1 workgroup linear ID, a2 output array
+  `[rows][declared_slots][4]` f32 (rows = align8 of the larger of
+  `max_vertices_out`/`max_primitives_out`, shared by all lanes —
+  the native gallivm output-array shape with the declared-slot
+  stride in place of the native 80-slot width), a3 state record
+  (vertex/primitive counts, payload record GPU address + declared
+  size, maxima), sp per-lane stack top. No new ISA op, no new
+  CSR, no `lgpu_enc.h` change: stage enum MESH=6 was pinned at
+  landing 1; the interpreter needed no change.
+- Translator (`lp_lgpu_nir.c`): mesh joins the workgroup class.
+  Per-vertex/per-primitive output stores and readbacks ride the
+  record channel-linear addressing form on the a2 array (compact
+  and dynamic vertex/primitive/io indices, 32/64-bit and bool IO
+  included; bool lowers to a 32-bit word, so cull-primitive
+  rides it). `set_vertex_and_primitive_count` stores both counts
+  into the a3 record predicated to local invocation 0 — native
+  gallivm stores the scalar (lane-0) value, and CTS
+  `memory_barrier_*_in_mesh_*` calls SetMeshOutputsEXT per
+  invocation with lane-varying arguments relying on that (the
+  one divergence found in verification: unguarded per-lane
+  stores let lane 1 zero the counts, 1 family-sample fail
+  before the fix, 0 after). The third NIR source (decomposed
+  primitive count) is ignored, as native ignores it. Task
+  payload accesses are ordinary memory accesses at payload
+  record +12+offset (grid words first, as
+  `llvmpipe_draw_mesh_tasks` lays it out), atomics through the
+  atomic provider. `launch_mesh_workgroups` declines by name
+  (task stage, next landing); derivatives, ray query,
+  demote/interlock, interpolation and the unserved system values
+  decline by name. Subgroup collectives are admitted as CS
+  (workgroup stage, ISA 8-lane subgroup), unlike GS/TCS.
+- Shim (`lp_lgpu_cs.c` generalized, install in `lp_state_cs.c`
+  `generate_variant` mirroring CS): install gate in front of
+  translation, identity slot map, output array and state record
+  zero-initialized per workgroup (native leaves unwritten
+  claimed slots undefined; zero is the safer defined choice, as
+  TCS). After the warps the shim converts the array into the
+  native io layout mirroring `mesh_convert_to_aos`: counts
+  clamped to the declared maxima into io words 1/2 (past-max is
+  UB; native would overrun), per-vertex records at the native
+  `vsize` stride with header clipmask 0 / edgeflag 1 /
+  vertex_id 0xffff when slot 0 is claimed per-vertex,
+  per-primitive records at `prim_offset`/`psize` with slots
+  rebased by the first per-primitive slot, so
+  `lp_mesh_call_draw` consumes exactly what native produced. An
+  out-of-range vertex/primitive index faults the warp through
+  the interpreter region check (the a2 region is exactly the
+  array) instead of writing host memory; a warp fault or
+  barrier mismatch zero-counts the workgroup. Publish/region
+  refusal falls back to the retained native JIT only when
+  defect-8-safe, else zero counts. Gate refusals keep the
+  native JIT and emit the `LGPU-GATE` census line (not counted
+  as declines): no-nir, nv-mesh, max-output (> 1024 vertices or
+  primitives), payload-size (> 16 KiB), shared-size (> 64 KiB),
+  shader-input, io-layout (conversion write past the native
+  task_out_size), per-view-output, non-arrayed-output (NV
+  primitive-indices form), io-slot-cap (> 64 slots), io-width
+  (8/16-bit IO), no-entrypoint, io-deref-cast, derivative,
+  ray-query, demote-interlock, interp, tess-sysval, sysval,
+  stage-intrinsic.
+
+## Verification (local, sampled under host load)
+
+Exactly what ran:
+
+- Directed mesh defect-13 slice: 36/36 Pass sim, MESH translated
+  36, declined 0, gate refusals 0 (ref 36/36 Pass).
+- Mesh family stratified sample: 1,584 of 28,012
+  `dEQP-VK.mesh_shader.*` — whole ext in_out (560), builtin,
+  misc, pipeline, properties, provoking_vertex, smoke and
+  synchronization groups, stride samples of ext api (100/540),
+  conditional_rendering (200/792) and query (200/24,680), and
+  the NV groups (207, NotSupported on this device): verdicts
+  identical ref/sim (927 Pass / 657 NotSupported), declined 0,
+  MESH translated 880, gate refusals 0. A proportional stride
+  sample (2,000 of 28,012) also ran identical (1,072 Pass / 928
+  NotSupported, MESH 745, declined 0, gate 0) after the
+  set-count lane-0 fix above.
+- Strict-group mesh shapes: stride sample 800 of 7,253
+  glsl./pipeline./draw./query_pool./shader_object. cases with
+  mesh in the name: verdicts identical (613 Pass / 187
+  NotSupported), declined 0, MESH translated 843, gate refusals
+  0. No new decline in a strict group in any run above; strict
+  groups stay 27.
+- Regress 6,407 sim: 6,407 Pass, declined 0 (MESH translated
+  16).
+- Sample differentials (stride-1,000 subsets, ref+sim):
+  tranche-1 identical verdicts (623 Pass / 377 NotSupported;
+  8 declined, all pre-existing shapes as landing 3; MESH
+  translated 8); mechanism 2 deterministic Pass→Fail, both the
+  known pre-existing `robustness.buffer_access.*.oob_uniform_read`
+  pair from landing 1 (MESH translated 101, declined 0);
+  capability subset 897/1,000 verdicts completed before the
+  remaining chunks stuck on the known deferred RT
+  serialization/watertightness/aabbs device-address shapes
+  (admit-capability deferred item 1), declined 1 (CS xlate, as
+  landings 2–3), MESH translated 42, gate refusals 0; completed
+  verdicts identical to the landing-1 capability ref (0 diffs). Full samples deferred to
+  recount.
+- Goldens ×6 byte-exact, native and sim: triangle c04b34ff,
+  texquad 0904bd97, Mandelbulb 800x600 e05bda4d, SAXPY 9b86fc53,
+  reduce 62778836, rtquery dd9cc4b6 (rtquery via the block
+  chain render below).
+- Block chain `run_m5.sh` solo from cold: ALL M5 GATE RUNS PASSED (m4-runs/m5-runs moved aside, `make clean` first).
+
+## What remains native, and the priced remainder
+
+- Task (M) per diag-stages.md; defect-13 remainder 36 retires
+  there. The stage enum, param aliases, gate census,
+  publish/arena/fallback machinery, payload carriage and
+  slot-map carriage are already in place; the task landing adds
+  the launch-grid store carriage (`launch_mesh_workgroups`
+  predicated to local invocation 0, as native) and runs the
+  task workgroups through this same shim, after which
+  mesh+task pipelines execute end to end.
+- Mesh gate-refused shapes stay native with census, unobserved
+  in the directed/family/strict populations above (0 refusals
+  there — the 8/16-bit in_out shapes and the NV family are
+  NotSupported on this device before a variant is created):
+  8/16-bit mesh IO (admitting it also needs the FS side's
+  16-bit `load_input`, declined today, so mesh alone would not
+  retire those cases), NV mesh (non-arrayed primitive indices,
+  per-view outputs), IO beyond 64 slots, maxima beyond 1024,
+  payload beyond 16 KiB, ray-query mesh (FS-only translator
+  subset today). Each is a small follow-up if a population
+  prices it; none is priced into this landing.
+- VS feeding GS native (gate `has_gs_or_tes`), TES compact IO
+  and the TCS/GS gate-refused shapes remain as recorded at
+  landings 1–3. Whole-pipeline execution is not claimed for
+  mesh+task while the task stage is native.
+- Full-set judgment deferred to CI recount on user word; no CI
+  run for this landing.

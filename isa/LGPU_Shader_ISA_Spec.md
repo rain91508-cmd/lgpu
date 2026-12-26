@@ -583,6 +583,7 @@ undefined):
 | TES | param block ptr | patch input array ptr (`[32][slots][4]` f32, shared by all lanes; patch inputs at vertex row 0) | per-lane output record base | output slot stride (bytes) | per-lane stack top |
 | TCS | param block ptr | patch input array ptr (`[32][slots][4]` f32, shared by all lanes; patch inputs at vertex row 0) | shared output array ptr (`[32][slots][4]` f32; patch outputs, tessellation levels included, at vertex row 0) | output slot stride (bytes) | per-lane stack top |
 | GS | param block ptr | per-lane input array ptr (`[6][slots][4]` f32; adjacency rows included) | per-lane current-vertex output record ptr (`[slots][4]` f32) | per-lane emit state record ptr (header, per-stream counters, primitive-length log; names the emit log) | per-lane stack top |
+| MESH | param block ptr | workgroup linear ID | output array ptr (`[rows][slots][4]` f32, rows = align8(max(max_vertices_out, max_primitives_out)), shared by all lanes) | state record ptr (vertex/primitive counts, payload record GPU address + declared size, maxima) | per-lane stack top |
 
 TES lanes are tessellation domain points (batches of 32); TCS lanes
 are the patch invocations (one warp per patch, `vertices_out`
@@ -604,6 +605,19 @@ the sink slot without advancing the counters, end-primitive with
 no current vertices records nothing, and the shim applies the
 implicit final end-primitive per stream at shader end before
 scattering the log into the native per-stream vertex regions);
+Mesh lanes are the workgroup invocations (as CS, ISA 8-lane
+subgroups); per-vertex/per-primitive outputs are ordinary stores
+to the a2 output array (channel-linear addressing, primitive
+indices and cull-primitive ordinary per-primitive slots), the
+set-count stores land in the a3 state record predicated to local
+invocation 0 (the native scalar semantics), and task-payload
+accesses are ordinary memory accesses at the payload record
+named by the a3 record, +12+offset (grid words first). The shim
+zero-initializes the array and converts it into the native io
+layout after the workgroup, counts clamped to the declared
+maxima. The task stage remains native until its landing: it
+writes the payload record and launches the mesh grid, and the
+record crosses to the mesh program by GPU address only.
 set-count and launch for the later stages are
 likewise shim memory carriage, not new ISA ops. Patch IO addressing
 is channel-linear (`base*4 + component + io_offset`, the offset in
