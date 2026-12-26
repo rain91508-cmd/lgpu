@@ -584,6 +584,7 @@ undefined):
 | TCS | param block ptr | patch input array ptr (`[32][slots][4]` f32, shared by all lanes; patch inputs at vertex row 0) | shared output array ptr (`[32][slots][4]` f32; patch outputs, tessellation levels included, at vertex row 0) | output slot stride (bytes) | per-lane stack top |
 | GS | param block ptr | per-lane input array ptr (`[6][slots][4]` f32; adjacency rows included) | per-lane current-vertex output record ptr (`[slots][4]` f32) | per-lane emit state record ptr (header, per-stream counters, primitive-length log; names the emit log) | per-lane stack top |
 | MESH | param block ptr | workgroup linear ID | output array ptr (`[rows][slots][4]` f32, rows = align8(max(max_vertices_out, max_primitives_out)), shared by all lanes) | state record ptr (vertex/primitive counts, payload record GPU address + declared size, maxima) | per-lane stack top |
+| TASK | param block ptr | workgroup linear ID | payload record GPU address (grid xyz in words 0..2, payload data at +12) | state record ptr (payload record GPU address + declared size; mesh count/maxima words unused) | per-lane stack top |
 
 TES lanes are tessellation domain points (batches of 32); TCS lanes
 are the patch invocations (one warp per patch, `vertices_out`
@@ -615,11 +616,15 @@ accesses are ordinary memory accesses at the payload record
 named by the a3 record, +12+offset (grid words first). The shim
 zero-initializes the array and converts it into the native io
 layout after the workgroup, counts clamped to the declared
-maxima. The task stage remains native until its landing: it
-writes the payload record and launches the mesh grid, and the
-record crosses to the mesh program by GPU address only.
-set-count and launch for the later stages are
-likewise shim memory carriage, not new ISA ops. Patch IO addressing
+maxima. Task lanes are the workgroup invocations (as CS/mesh);
+task-payload accesses are ordinary memory accesses at the payload
+record named by the a3 record, +12+offset, and the launch stores
+the mesh grid into the record's words 0..2 predicated to local
+invocation 0 (the native scalar semantics); the host reads the
+grid back after the workgroup to size the mesh dispatch, and the
+same record crosses to the mesh workgroups by GPU address only —
+no host pointer is published to either stage. Set-count and
+launch are shim memory carriage, not new ISA ops. Patch IO addressing
 is channel-linear (`base*4 + component + io_offset`, the offset in
 channel units), which carries compact variables — the TCS
 tessellation levels are a compact `float[4]` patch output — and

@@ -625,3 +625,197 @@ Exactly what ran:
   mesh+task while the task stage is native.
 - Full-set judgment deferred to CI recount on user word; no CI
   run for this landing.
+
+# Stage execution — landing 5: task (2026-12-26) + close-out
+
+Design: diag-stages.md section 5 (task half). Sequence TES → TCS →
+GS → mesh → task; this landing is task, the last native stage, on
+the landing-1/2/3/4 infrastructure. Tips at start: mesa-lgpu
+`lgpu-sim` 27847ba, lgpu `master` 2f0dd17. Push on commit, no CI
+(user rule 2026-12-24).
+
+## What executes on the sim now
+
+Task executes on the sim for every variant the install gate admits
+and the translator translates: workgroup execution through the CS
+shim (one warp set per task workgroup, subgroup/shared/barrier/
+scratch/texture/buffer machinery as CS/mesh), task-payload
+load/store/atomic, and `launch_mesh_workgroups` grid carriage.
+A mesh+task pipeline therefore executes end to end on the sim when
+both stages translate: the task workgroup writes the payload
+record and the mesh grid, the host reads the grid back to size the
+mesh dispatch, and the same record crosses to the mesh workgroups
+by GPU address only — no host pointer is ever published to either
+stage (defect-8). With this landing every programmable stage
+(VS/FS/CS/TES/TCS/GS/mesh/task) executes on the sim for admitted
+shapes; what remains native is enumerated in the close-out below.
+
+Defect-13: the task slice is retired — all 36
+`glsl.atomic_operations.*_task_reference` cases Pass in the sim
+arm with TASK translated (36 translations, MESH 36 for the
+companion mesh shaders) and 0 declines, no gate refusals.
+Defect-13 remainder 36 → 0: all 180 (36 per stage ×
+TES/TCS/GS/mesh/task) are retired.
+
+## Mechanism
+
+- Launch ABI (ISA spec §9, TASK row added): a0 param block (the
+  484-word TASK alias block pinned at landing 1, layout-identical
+  to CS), a1 workgroup linear ID, a2 payload record GPU address,
+  a3 state record (payload record GPU address + declared size;
+  the mesh count/maxima words unused), sp per-lane stack top. No
+  new ISA op, no new CSR, no `lgpu_enc.h` change: stage enum
+  TASK=7 was pinned at landing 1; the interpreter needed no
+  change. `lgpu_enc.h` ×3 byte-identical.
+- Translator (`lp_lgpu_nir.c`): task joins the workgroup class;
+  TASK param words in the eight param-area helpers. Payload
+  load/store/atomic widen mesh → mesh/task (ordinary memory
+  accesses at payload record +12+offset, atomics through the
+  atomic provider). `launch_mesh_workgroups` stores the grid xyz
+  into payload record words 0..2 predicated to local invocation
+  0 — native gallivm stores from local invocation 0 only
+  (`emit_launch_mesh_workgroups`, exec-mask lane 0 active; the
+  per-lane branch on the local index is the same predicate in
+  this model), and an unpredicated per-lane store would let the
+  last lane win. Terminating semantics need no enforcement: the
+  host reads the grid after the workgroup finishes, and a
+  workgroup that never launches leaves the calloc-zeroed grid,
+  launching no mesh workgroups, as native. The lane-0 predicate
+  is factored out of the mesh set-count carriage
+  (`local_invocation_zero`). `load_draw_id` and
+  `load_num_subgroups` widen to task (the shim serves DRAWID
+  from the same `job_info` and the workgroup-size CSRs);
+  derivative-group-quads flag as CS/mesh. Plain
+  load_input/store_output/load_output decline by name at task
+  (no shader IO; results are payload + grid), as do derivatives,
+  ray query, demote/interlock, interpolation and the unserved
+  system values.
+- Shim (`lp_lgpu_cs.c` generalized, install in `lp_state_cs.c`
+  `generate_variant` mirroring mesh): install gate in front of
+  translation; a2 = payload record GPU address, a3 state record
+  with payload address/size, stage CSR = TASK, draw id through
+  DRAWID. The payload record is the one
+  `llvmpipe_draw_mesh_tasks` allocated for this task workgroup
+  (calloc-zeroed grid xyz + payload data at +12). That function
+  now registers the whole payload array once under the sim, so
+  each workgroup's record resolves inside one registry entry —
+  a per-record entry per task workgroup would exhaust the launch
+  region table on many-task-workgroups draws and poison every
+  later launch in the process; the shim still registers the
+  record at its exact extent (12 + declared payload size) in the
+  launch region table, and the shader sees only the GPU address.
+  Publish/region refusal falls back to the retained native JIT
+  only when defect-8-safe, else a zero launch grid (mesh grid
+  empty); a warp fault likewise zero-grids rather than sizing
+  the mesh grid from a partially written record. Gate refusals
+  keep the native JIT and emit the `LGPU-GATE` census line (not
+  counted as declines): no-nir, nv-task, payload-size (> 16
+  KiB), shared-size (> 64 KiB), shader-input, shader-output,
+  no-entrypoint, derivative, ray-query, demote-interlock,
+  interp, tess-sysval, sysval, stage-intrinsic (plain and
+  per-vertex/per-primitive IO, emit/end-primitive, set-count).
+
+## Verification (local, sampled under host load)
+
+Exactly what ran:
+
+- Directed task defect-13 slice: 36/36 Pass sim, TASK translated
+  36, MESH 36, declined 0, gate refusals 0 (ref 36/36 Pass).
+- Mesh family stratified sample: 1,584 of 28,012
+  `dEQP-VK.mesh_shader.*` (same list as landing 4): verdicts
+  identical ref/sim (927 Pass / 657 NotSupported), declined 0,
+  TASK translated 388, MESH 880, gate refusals 0. The
+  proportional stride sample (2,000 of 28,012) also ran
+  identical (1,072 Pass / 928 NotSupported, TASK 379, MESH 745,
+  declined 0, gate 0).
+- Strict-group mesh shapes: stride sample 800 of 7,253 (same
+  list as landing 4): verdicts identical (613 Pass / 187
+  NotSupported), declined 0, MESH translated 843, gate
+  refusals 0. No new decline in a strict group in any run
+  above; strict groups stay 27.
+- Regress 6,407 sim: 6,407 Pass, declined 0.
+- Sample differentials (stride-1,000 subsets, ref+sim):
+  tranche-1 identical verdicts (623 Pass / 377 NotSupported;
+  8 declined, all pre-existing shapes as landings 3–4; TASK
+  translated 3); mechanism 2 deterministic Pass→Fail, both the
+  known pre-existing `robustness.buffer_access.*.oob_uniform_read`
+  pair from landing 1 (TASK translated 37, declined 0);
+  capability subset 897/1,000 verdicts completed before the
+  remaining chunks stuck on the known deferred RT
+  serialization/watertightness/aabbs device-address shapes
+  (admit-capability deferred item 1), declined 1 (CS xlate, as
+  landings 2–4), TASK translated 18, gate refusals 0; completed
+  verdicts identical to the landing-1 capability ref (0 diffs).
+  Full samples deferred to recount.
+- Goldens ×6 byte-exact, native and sim: triangle c04b34ff,
+  texquad 0904bd97, Mandelbulb 800x600 e05bda4d, SAXPY 9b86fc53,
+  reduce 62778836, rtquery dd9cc4b6 (rtquery via the block
+  chain render below).
+- Block chain `run_m5.sh` solo from cold: ALL M5 GATE RUNS
+  PASSED (m4-runs/m5-runs moved aside, `make clean` first). One
+  earlier cold run failed only the M4 reduce watermark-evidence
+  check (`fw_status_consume` read at the watermark under host
+  load, 5 < 5) with every functional check green; the rerun
+  passed whole. That check is timing evidence in the block
+  harness, untouched by this landing.
+
+## Close-out: what remains native across all stages
+
+Stage execution is complete as sequenced: TES, TCS, GS, mesh and
+task all execute on the sim for gate-admitted, translated shapes,
+and defect-13 is 0. Whole-pipeline execution is still not claimed
+unconditionally. What remains native:
+
+- The tessellator is host fixed-function (domain generation
+  between TCS and TES), as are the other fixed-function units
+  downstream of the vertex/mesh stages (primitive assembly,
+  rasterization, TF capture carriage, mesh query/statistics host
+  machinery). No programmable stage remains native by design.
+- VS feeding GS/TES stays native (gate `has_gs_or_tes`): the
+  admitted VS subset is narrow and widening it is a separate
+  priced item (diag-stages.md §6), not bundled with stage
+  execution. A tessellation/geometry pipeline therefore runs
+  TCS/TES/GS on the sim with a native VS in front.
+- Gate-refused shapes stay native with an `LGPU-GATE` census
+  line, per stage as recorded at each landing: TES compact IO
+  (9 instances observed landing 1; the translator has carried
+  channel-linear compact addressing since landing 2, so the gate
+  flip is a small follow-up) and clip/cull-distance (observed in
+  the sample differentials); TCS subgroup and tess-level-default
+  sysval, >48 input / >64 output slots, >64 KiB shared; GS
+  subgroup, >64 IO slots, max_output_vertices > 1024, ray-query
+  GS; mesh/task 8/16-bit IO (admitting mesh 16-bit also needs
+  the FS side's 16-bit `load_input`, declined today), NV mesh
+  (non-arrayed primitive indices, per-view outputs), IO beyond
+  64 slots, mesh maxima beyond 1024, payload beyond 16 KiB,
+  shared beyond 64 KiB, ray-query mesh/task. Per-stage gate
+  refusals were unobserved in the directed/family/strict
+  populations at every landing (0 refusals there); each shape is
+  a small follow-up if a population prices it, none priced here.
+- Publish-refused workgroups/draws fall back to native only when
+  defect-8-safe, else produce the accounted empty result
+  (zero counts / zero grid / clip-all), as recorded per landing.
+- Deferred outside stage execution, unchanged: RT
+  device_address crash shapes (admit-capability deferred item
+  1), the 2 pre-existing robustness `oob_uniform_read` fails.
+
+## Revised expected headlines
+
+Arithmetic only, exact by recount; no CI run for this landing.
+The capability-tranche expectation (admit-capability record,
+pre-stage-execution) was PASS-ON-LGPU ~1,463,000 / fallback
+~11,600 / diverged ~1,900, with the entrants-fix expectation
+diverged ~270 including defect-13 180. Stage landings 1–5 retire
+defect-13 180 diverged → Pass on the sim, and add no counted
+declines (gate refusals are census lines; translator declines
+observed 0 in every directed/family/strict population), so the
+stage-execution revision is: PASS-ON-LGPU ~1,463,180, fallback
+~11,600 unchanged by stage execution, diverged ~1,720; on the
+entrants base, diverged ~270 → ~90. The larger change is not in
+the headlines: the tessellation (1,103), geometry (199) and
+mesh_shader (28,012) families, and the stage-shader debt inside
+transform_feedback, no longer pass with native stage execution
+hidden inside PASS-ON-LGPU — admitted shapes execute on the sim,
+and the refused remainder is enumerated by the gate census
+instead of invisible. Full-set judgment deferred to CI recount
+on user word.
