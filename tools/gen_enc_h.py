@@ -253,10 +253,38 @@ def main():
         0x8DF: "LGPU_CSR_FIRSTVERTEX",
         0x8E0: "LGPU_CSR_WARPWIDTH",
         0x8E1: "LGPU_CSR_STAGE", 0x8E2: "LGPU_CSR_SLMSIZE",
+        0x8E3: "LGPU_CSR_TESSCOORD_X", 0x8E4: "LGPU_CSR_TESSCOORD_Y",
+        0x8E5: "LGPU_CSR_TESSCOORD_Z",
+        0x8E6: "LGPU_CSR_PATCHVERTICESIN",
     }
     for addr in sorted(csr_names):
         assert lgpu_isa.CSRS[addr], addr
         lines.append("#define %s 0x%03Xu" % (csr_names[addr], addr))
+    lines.append("")
+    lines.append("/* Shader stage enum (lgpu.stage CSR; stage execution")
+    lines.append(" * landing 1, 2026-12-26: TES=3/TCS=4/GS=5/MESH=6/TASK=7")
+    lines.append(" * pinned beside VS/FS/CS; isa/lgpu_isa.py STAGE_*). */")
+    for _n in ("VS", "FS", "CS", "TES", "TCS", "GS", "MESH", "TASK"):
+        lines.append("#define LGPU_STAGE_%s %uu"
+                     % (_n, getattr(lgpu_isa, "STAGE_" + _n)))
+    lines.append("")
+    lines.append("/* Param-block areas for TES/TCS/GS/MESH/TASK (section 9")
+    lines.append(" * amendment, stage execution landing 1: the CS/VS")
+    lines.append(" * 484-word layout word-for-word under per-stage")
+    lines.append(" * constants; TES appends the tessellation-level tail")
+    lines.append(" * at PARAM_TES_TESS_LEVEL_W, words 484..489). */")
+    for _st in ("TES", "TCS", "GS", "MESH", "TASK"):
+        for _f in ("SSBO_BASE_W", "CONST_BASE_W", "IMG_TABLE_BASE_W",
+                   "IMG_TABLE_BYTES_W", "SAMP_TABLE_BASE_W",
+                   "SAMP_TABLE_BYTES_W", "FIRST_HANDLE_W",
+                   "CONST_SIZE_W", "SSBO_SIZE_W", "FIRST_COUNT_W",
+                   "EXT_HANDLE_W", "EXT_COUNT_W", "WORDS"):
+            lines.append("#define LGPU_PARAM_%s_%s %uu"
+                         % (_st, _f,
+                            getattr(lgpu_isa,
+                                    "PARAM_%s_%s" % (_st, _f))))
+    lines.append("#define LGPU_PARAM_TES_TESS_LEVEL_W %uu"
+                 % lgpu_isa.PARAM_TES_TESS_LEVEL_W)
     lines.append("")
     lines.append("/* FS constant-buffer bases (S5; pinned as PARAM_FS_CONST_BASE_W")
     lines.append(" * in isa/lgpu_isa.py, spec section 9 map, D-ISA-14): FS load_ubo")

@@ -95,12 +95,16 @@ CSR_GRAPHICS = {
     0x8DB: "lgpu.samplemaskin",  # FS: sample mask in (per-pixel coverage bitmask)
     0x8DE: "lgpu.drawid",        # VS: draw ID within the multi-draw (gl_DrawID)
     0x8DF: "lgpu.firstvertex",   # VS: first vertex of the draw (gl_FirstVertex / DrawParameters base vertex; capability tranche DGC check_draw_params)
+    0x8E3: "lgpu.tesscoord.x",   # TES: domain-point u coordinate, f32 bits (stage execution landing 1)
+    0x8E4: "lgpu.tesscoord.y",   # TES: domain-point v coordinate, f32 bits
+    0x8E5: "lgpu.tesscoord.z",   # TES: barycentric w = 1-u-v for triangle domains, else 0, f32 bits
+    0x8E6: "lgpu.patchverticesin",  # TES/TCS: input patch vertex count (gl_PatchVerticesIn)
 }
 
 # Configuration — uniform, read-only.
 CSR_CONFIG = {
     0x8E0: "lgpu.warpwidth",  # 32; exposed, not hidden (PTX WARP_SZ precedent)
-    0x8E1: "lgpu.stage",      # stage enum: 0 VS, 1 FS, 2 CS (others reserved)
+    0x8E1: "lgpu.stage",      # stage enum: 0 VS, 1 FS, 2 CS, 3 TES, 4 TCS, 5 GS, 6 MESH, 7 TASK
     0x8E2: "lgpu.slmsize",    # SLM bytes available to this workgroup
 }
 
@@ -130,10 +134,20 @@ for _group in (CSR_IDENTITY_PER_LANE, CSR_IDENTITY_UNIFORM,
     CSRS.update(_group)
 del _group
 
-# Shader stage enum (lgpu.stage).
+# Shader stage enum (lgpu.stage). TES/TCS/GS/MESH/TASK pinned by
+# stage execution landing 1 (2026-12-26, diag-stages.md section 1):
+# TES executes on the sim from that landing; the other four values
+# are pinned now so each later landing only adds execution, never
+# renumbers. A stage value names the launch's stage; it does not by
+# itself claim the stage executes on the sim.
 STAGE_VS = 0
 STAGE_FS = 1
 STAGE_CS = 2
+STAGE_TES = 3
+STAGE_TCS = 4
+STAGE_GS = 5
+STAGE_MESH = 6
+STAGE_TASK = 7
 
 # ---------------------------------------------------------------------------
 # Xlgpu instruction groups (spec section 5)
@@ -2006,6 +2020,56 @@ def param_vs_count_word(index):
     if index < PARAM_BASE_TEX_SLOTS:
         return PARAM_VS_FIRST_COUNT_W + index
     return PARAM_VS_EXT_COUNT_W + (index - PARAM_BASE_TEX_SLOTS)
+
+
+# ---------------------------------------------------------------------------
+# Param-block areas for the remaining graphics stages (TES/TCS/GS/
+# MESH/TASK; spec section 9 amendment, stage execution landing 1,
+# 2026-12-26, diag-stages.md section 1.3): each stage's block reuses
+# the CS/VS 484-word layout word-for-word under its own constants --
+# SSBO bases [0,32), const bases [32,48), handle area [48,84),
+# robust-access size areas [84,132), dynamic count area [132,164),
+# extended handle area [164,324), extended count area [324,484) --
+# so buffer/tex publication and the translator's buffer helpers
+# reuse the CS/VS code unchanged, and established offsets never
+# shift. The one param-tail exception is TES: the patch's tessellation
+# levels append past the shared block (outer [484,488), inner
+# [488,490), f32 each), the values the host tessellator consumed for
+# this patch (TCS-written, or the draw defaults when no TCS wrote
+# them); gl_TessLevelOuter/Inner in TES read exactly these words.
+# Launch state beyond the param block rides a1/a2/a3 + CSRs + shim
+# state records (memory carriage; no new ISA op for emit/launch).
+# ---------------------------------------------------------------------------
+
+def _stage_param_aliases():
+    out = {}
+    for stage in ("TES", "TCS", "GS", "MESH", "TASK"):
+        out["PARAM_%s_SSBO_BASE_W" % stage] = PARAM_CS_SSBO_BASE_W
+        out["PARAM_%s_CONST_BASE_W" % stage] = PARAM_CS_CONST_BASE_W
+        out["PARAM_%s_IMG_TABLE_BASE_W" % stage] = \
+            PARAM_CS_IMG_TABLE_BASE_W
+        out["PARAM_%s_IMG_TABLE_BYTES_W" % stage] = \
+            PARAM_CS_IMG_TABLE_BYTES_W
+        out["PARAM_%s_SAMP_TABLE_BASE_W" % stage] = \
+            PARAM_CS_SAMP_TABLE_BASE_W
+        out["PARAM_%s_SAMP_TABLE_BYTES_W" % stage] = \
+            PARAM_CS_SAMP_TABLE_BYTES_W
+        out["PARAM_%s_FIRST_HANDLE_W" % stage] = PARAM_CS_FIRST_HANDLE_W
+        out["PARAM_%s_CONST_SIZE_W" % stage] = PARAM_CS_CONST_SIZE_W
+        out["PARAM_%s_SSBO_SIZE_W" % stage] = PARAM_CS_SSBO_SIZE_W
+        out["PARAM_%s_FIRST_COUNT_W" % stage] = PARAM_CS_FIRST_COUNT_W
+        out["PARAM_%s_EXT_HANDLE_W" % stage] = PARAM_CS_EXT_HANDLE_W
+        out["PARAM_%s_EXT_COUNT_W" % stage] = PARAM_CS_EXT_COUNT_W
+        out["PARAM_%s_WORDS" % stage] = PARAM_CS_WORDS
+    return out
+
+
+globals().update(_stage_param_aliases())
+del _stage_param_aliases
+
+# TES tessellation-level tail (see the block comment above).
+PARAM_TES_TESS_LEVEL_W = 484  # + 0..3 outer, + 4..5 inner: f32 levels
+PARAM_TES_WORDS = 490
 
 
 # ---------------------------------------------------------------------------

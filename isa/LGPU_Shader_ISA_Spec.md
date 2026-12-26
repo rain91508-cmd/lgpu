@@ -189,12 +189,14 @@ Addresses below are v0.1 assignments.
 | 0x8D9 | `lgpu.viewindex` | VS/FS | Multiview view index of the draw |
 | 0x8DE | `lgpu.drawid` | VS | Draw ID within the multi-draw (gl_DrawID; 0 for a single draw) |
 | 0x8DF | `lgpu.firstvertex` | VS | First vertex of the draw (gl_FirstVertex; the draw's vertex_id_offset, capability tranche) |
+| 0x8E3–0x8E5 | `lgpu.tesscoord.x/y/z` | TES | Domain-point coordinates as f32 bit patterns (gl_TessCoord); z is the barycentric `1-u-v` for triangle domains, else 0 (stage execution landing 1) |
+| 0x8E6 | `lgpu.patchverticesin` | TES/TCS | Input patch vertex count (gl_PatchVerticesIn) |
 
 **Configuration — uniform, read-only:**
 | CSR | Name | Value |
 |---|---|---|
 | 0x8E0 | `lgpu.warpwidth` | 32 (the warp width; exposed, not hidden — PTX `WARP_SZ` precedent) |
-| 0x8E1 | `lgpu.stage` | Shader stage enum: 0 VS, 1 FS, 2 CS (others reserved) |
+| 0x8E1 | `lgpu.stage` | Shader stage enum: 0 VS, 1 FS, 2 CS, 3 TES, 4 TCS, 5 GS, 6 MESH, 7 TASK (TES/TCS/GS/MESH/TASK pinned at stage execution landing 1; a value names the launch stage, execution lands per stage) |
 | 0x8E2 | `lgpu.slmsize` | SLM size in bytes available to this workgroup |
 
 No writable Xlgpu CSRs exist in v1. FP control is the standard `fcsr`.
@@ -578,6 +580,18 @@ undefined):
 | CS | param block ptr | workgroup linear ID | — | — | per-lane stack top |
 | VS | param block ptr | vertex input (attribute) buffer ptr | per-vertex output slot base | output slot stride (bytes) | per-lane stack top |
 | FS | param block ptr | — | — | — | per-lane stack top |
+| TES | param block ptr | patch input array ptr (`[32][slots][4]` f32, shared by all lanes; patch inputs at vertex row 0) | per-lane output record base | output slot stride (bytes) | per-lane stack top |
+
+TES lanes are tessellation domain points (batches of 32); the
+tessellator is host fixed-function. TES outputs are ordinary stores
+to the per-lane output slot record (§5.4 precedent — no export
+instruction); emit/end-primitive, set-count and launch for the later
+stages are likewise shim memory carriage, not new ISA ops. The
+TES/TCS/GS/MESH/TASK param blocks reuse the CS/VS 484-word layout
+word-for-word under per-stage constants (`PARAM_<stage>_*` in
+`lgpu_isa.py`); the one tail exception is TES, whose block appends
+the patch tessellation levels at words 484–489 (outer 4, inner 2,
+f32 — the levels the host tessellator consumed for this patch).
 
 The **param block** is a driver-built, read-only memory object
 (uniforms, descriptor handles, push constants); its layout is a
