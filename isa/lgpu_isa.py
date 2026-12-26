@@ -1817,9 +1817,20 @@ DESC_TILING_LINEAR = 0
 # according to the slot's kind). A tex instruction names two slots
 # (image and sampler) and reads both handles from their words.
 # The translator caps a program at PARAM_MAX_TEX_SLOTS slots and
-# declines the variant beyond that, so handles occupy at most
-# words 4..35 -- exactly the space ahead of the FS constant-buffer
-# bases at word 36 (see the FS map at PARAM_FS_CONST_BASE_W).
+# declines the variant beyond that. Slots 0..31 (the base area)
+# occupy handle words 4..35 -- exactly the space ahead of the FS
+# constant-buffer bases at word 36 (see the FS map at
+# PARAM_FS_CONST_BASE_W). Section 9 amendment (2026-12-25,
+# entrants L4): slots 32..PARAM_MAX_TEX_SLOTS-1 (the extended
+# area) append past each stage block's previous end -- FS handle
+# words PARAM_FS_EXT_HANDLE_W.. and count words
+# PARAM_FS_EXT_COUNT_W.., CS/VS likewise under their constants --
+# so every pre-amendment offset is preserved and a program using
+# at most 32 slots translates byte-identically. The cap is sized
+# from the measured decline population (descriptorset_random +
+# descriptor_buffer/mutable + sparse_filling input attachments:
+# max slots needed per stage recorded in the L4 landing record);
+# the count words follow the same base/extended split.
 # ---------------------------------------------------------------------------
 
 PARAM_IMG_TABLE_BASE_W = 0    # u32: image descriptor table base VA
@@ -1827,7 +1838,8 @@ PARAM_IMG_TABLE_BYTES_W = 1   # u32: image descriptor table size, bytes
 PARAM_SAMP_TABLE_BASE_W = 2   # u32: sampler descriptor table base VA
 PARAM_SAMP_TABLE_BYTES_W = 3  # u32: sampler descriptor table size, bytes
 PARAM_FIRST_HANDLE_W = 4
-PARAM_MAX_TEX_SLOTS = 32   # handle words 4..35 (4 + 32 = 36)
+PARAM_BASE_TEX_SLOTS = 32  # base-area slots (handle words 4..35)
+PARAM_MAX_TEX_SLOTS = 192  # total slots incl. extended area (L4)
 
 
 # ---------------------------------------------------------------------------
@@ -1864,7 +1876,7 @@ PARAM_CS_IMG_TABLE_BASE_W = 48    # u32: image descriptor table base VA
 PARAM_CS_IMG_TABLE_BYTES_W = 49   # u32: image descriptor table size, bytes
 PARAM_CS_SAMP_TABLE_BASE_W = 50   # u32: sampler descriptor table base VA
 PARAM_CS_SAMP_TABLE_BYTES_W = 51  # u32: sampler descriptor table size, bytes
-PARAM_CS_FIRST_HANDLE_W = 52      # + slot (0..31): tex-slot handle words
+PARAM_CS_FIRST_HANDLE_W = 52      # + slot (0..31): base handle words
 
 # Robust-access size areas (appended 2026-12-18, diverged61 fix):
 # the bound a native backend checks an unflagged (robust) buffer
@@ -1891,21 +1903,48 @@ PARAM_CS_SSBO_SIZE_W = 100   # + binding (0..31): u32 SSBO num_elements
 # and only for a launch-resolved slot. FS words 106..137 and
 # VS words 132..163 are the same area under stage constants.
 PARAM_CS_FIRST_COUNT_W = 132  # + slot (0..31): dynamic element count
-PARAM_CS_WORDS = 164
+# Extended tex-slot area (L4, 2026-12-25): slots 32..191 append
+# past the previous block end (164): handle words 164..323,
+# then count words 324..483.
+PARAM_CS_EXT_HANDLE_W = 164  # + (slot - 32): extended handle words
+PARAM_CS_EXT_COUNT_W = 324  # + (slot - 32): extended count words
+PARAM_CS_WORDS = 484
 
 
 def param_handle_word(index):
-    """Param word carrying tex slot `index`'s handle."""
+    """FS param word carrying tex slot `index`'s handle."""
     if not 0 <= index < PARAM_MAX_TEX_SLOTS:
         raise ValueError("tex slot index out of range: %r" % (index,))
-    return PARAM_FIRST_HANDLE_W + index
+    if index < PARAM_BASE_TEX_SLOTS:
+        return PARAM_FIRST_HANDLE_W + index
+    return PARAM_FS_EXT_HANDLE_W + (index - PARAM_BASE_TEX_SLOTS)
+
+
+def param_fs_count_word(index):
+    """FS param word carrying tex slot `index`'s dynamic count."""
+    if not 0 <= index < PARAM_MAX_TEX_SLOTS:
+        raise ValueError("tex slot index out of range: %r" % (index,))
+    if index < PARAM_BASE_TEX_SLOTS:
+        return PARAM_FS_FIRST_COUNT_W + index
+    return PARAM_FS_EXT_COUNT_W + (index - PARAM_BASE_TEX_SLOTS)
 
 
 def param_cs_handle_word(index):
     """CS param word carrying tex slot `index`'s handle."""
     if not 0 <= index < PARAM_MAX_TEX_SLOTS:
         raise ValueError("tex slot index out of range: %r" % (index,))
-    return PARAM_CS_FIRST_HANDLE_W + index
+    if index < PARAM_BASE_TEX_SLOTS:
+        return PARAM_CS_FIRST_HANDLE_W + index
+    return PARAM_CS_EXT_HANDLE_W + (index - PARAM_BASE_TEX_SLOTS)
+
+
+def param_cs_count_word(index):
+    """CS param word carrying tex slot `index`'s dynamic count."""
+    if not 0 <= index < PARAM_MAX_TEX_SLOTS:
+        raise ValueError("tex slot index out of range: %r" % (index,))
+    if index < PARAM_BASE_TEX_SLOTS:
+        return PARAM_CS_FIRST_COUNT_W + index
+    return PARAM_CS_EXT_COUNT_W + (index - PARAM_BASE_TEX_SLOTS)
 
 
 # ---------------------------------------------------------------------------
@@ -1940,18 +1979,32 @@ PARAM_VS_IMG_TABLE_BASE_W = 48    # u32: image descriptor table base VA
 PARAM_VS_IMG_TABLE_BYTES_W = 49   # u32: image descriptor table size, bytes
 PARAM_VS_SAMP_TABLE_BASE_W = 50   # u32: sampler descriptor table base VA
 PARAM_VS_SAMP_TABLE_BYTES_W = 51  # u32: sampler descriptor table size, bytes
-PARAM_VS_FIRST_HANDLE_W = 52      # + slot (0..31): tex-slot handle words
+PARAM_VS_FIRST_HANDLE_W = 52      # + slot (0..31): base handle words
 PARAM_VS_CONST_SIZE_W = 84   # + binding (0..15): u32 const num_elements
 PARAM_VS_SSBO_SIZE_W = 100   # + binding (0..31): u32 SSBO num_elements
 PARAM_VS_FIRST_COUNT_W = 132  # + slot (0..31): dynamic count (2026-12-24)
-PARAM_VS_WORDS = 164
+# Extended tex-slot area (L4, 2026-12-25): as CS, past word 164.
+PARAM_VS_EXT_HANDLE_W = 164  # + (slot - 32): extended handle words
+PARAM_VS_EXT_COUNT_W = 324  # + (slot - 32): extended count words
+PARAM_VS_WORDS = 484
 
 
 def param_vs_handle_word(index):
     """VS param word carrying tex slot `index`'s handle."""
     if not 0 <= index < PARAM_MAX_TEX_SLOTS:
         raise ValueError("tex slot index out of range: %r" % (index,))
-    return PARAM_VS_FIRST_HANDLE_W + index
+    if index < PARAM_BASE_TEX_SLOTS:
+        return PARAM_VS_FIRST_HANDLE_W + index
+    return PARAM_VS_EXT_HANDLE_W + (index - PARAM_BASE_TEX_SLOTS)
+
+
+def param_vs_count_word(index):
+    """VS param word carrying tex slot `index`'s dynamic count."""
+    if not 0 <= index < PARAM_MAX_TEX_SLOTS:
+        raise ValueError("tex slot index out of range: %r" % (index,))
+    if index < PARAM_BASE_TEX_SLOTS:
+        return PARAM_VS_FIRST_COUNT_W + index
+    return PARAM_VS_EXT_COUNT_W + (index - PARAM_BASE_TEX_SLOTS)
 
 
 # ---------------------------------------------------------------------------
@@ -2014,6 +2067,11 @@ PARAM_FS_NR_SSBO_BASES = 16   # words 52..67
 PARAM_FS_CONST_SIZE_W = 74   # + binding (0..15): u32 const num_elements
 PARAM_FS_SSBO_SIZE_W = 90    # + binding (0..15): u32 SSBO num_elements
 PARAM_FS_FIRST_COUNT_W = 106  # + slot (0..31): dynamic count (2026-12-24)
-PARAM_FS_WORDS = 138
+# Extended tex-slot area (L4, 2026-12-25): slots 32..191 append
+# past the previous block end (138): handle words 138..297,
+# then count words 298..457.
+PARAM_FS_EXT_HANDLE_W = 138  # + (slot - 32): extended handle words
+PARAM_FS_EXT_COUNT_W = 298  # + (slot - 32): extended count words
+PARAM_FS_WORDS = 458
 PARAM_FS_POS_COEF_F32S = ["z_a0", "z_dadx", "z_dady",
                           "w_a0", "w_dadx", "w_dady"]

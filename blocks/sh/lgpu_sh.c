@@ -368,7 +368,7 @@ static int run_fs(const struct lgpu_sh_req *q,
   // S9 param block (32-bit words, Landing 1 re-pack): zeroed const
   // bases (the triangle FS reads none), position z/w plane
   // coefficients at word 68.
-  static uint32_t params[80];
+  static uint32_t params[LGPU_PARAM_FS_WORDS];
   memset(params, 0, sizeof(params));
   float *pos = (float *)&params[LGPU_PARAM_FS_POS_W];
   for (int i = 0; i < 6; i++) pos[i] = q->pos_a0[i];
@@ -507,7 +507,7 @@ struct sh3_slot {
   const struct lgpu_draw_state *ds;  // FS only
   struct lp_lgpu_warp_state w;
   struct sh_csr csr;
-  uint32_t params[80];
+  uint32_t params[LGPU_PARAM_FS_WORDS];
   uint8_t *stack;              // this slot's 32-lane stack arena
   int parked;                  // last slice returned TEXWAIT
   int wake;                    // a response landed since the park
