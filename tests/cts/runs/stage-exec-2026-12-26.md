@@ -301,3 +301,160 @@ Exactly what ran:
   verification, a small follow-up.
 - Full-set judgment deferred to CI recount on user word; no CI
   run for this landing.
+
+# Stage execution — landing 3: GS (2026-12-26)
+
+Design: diag-stages.md section 4. Sequence TES → TCS → GS → mesh →
+task; this landing is GS only, on the landing-1/2 infrastructure.
+Tips at start: mesa-lgpu `lgpu-sim` 37205be, lgpu `master`
+0806de0. Push on commit, no CI (user rule 2026-12-24).
+
+## What executes on the sim now
+
+GS (geometry) executes on the sim for every variant the install
+gate admits and the translator translates: one warp per draw-stage
+JIT call, lanes are the input primitives (at most 4, the native
+SoA vector length; the draw code flushes at 4 primitives and runs
+one call per GS invocation, so instancing is the caller's loop and
+`gl_InvocationID` is uniform per call). Multiple vertex streams,
+adjacency inputs, compact/dynamic IO, clip/cull-distance, layer,
+viewport-index and point-size output slots (ordinary record data
+the post-GS stage consumes), transform-feedback stream output,
+and emit-nothing (zero-stream, side-effect-only) shaders all
+execute. The VS feeding a GS may still run native (its gate
+refuses `has_gs_or_tes`; widening that is a separate priced item),
+so a GS pipeline is not yet sim-executed end to end. Mesh/task
+remain native llvmpipe inside PASS-ON-LGPU, as before.
+
+Defect-13: the GS slice is retired — all 36
+`glsl.atomic_operations.*_geometry_reference` cases Pass in the
+sim arm with GS translated (36 translations) and 0 declines, no
+gate refusals. Defect-13 remainder 108 → 72 (36 each in
+mesh/task), to retire at their landings.
+
+## Mechanism
+
+- Launch ABI (ISA spec §9, GS row added): a0 param block (the
+  484-word GS alias block pinned at landing 1, no tail), a1
+  per-lane input array `[6][slots][4]` (adjacency rows included),
+  a2 per-lane current-vertex output record `[slots][4]`, a3
+  per-lane emit state record (header, per-stream counters,
+  primitive-length log; the header names the emit log
+  `[4 streams][primitive_boundary][slots][4]`), sp per-lane
+  stack top. No new ISA op, no new CSR, no `lgpu_enc.h` change:
+  stage enum GS=5 was pinned at landing 1; the interpreter
+  needed no change.
+- Translator (`lp_lgpu_nir.c`): GS joins the record-graphics
+  class; per-vertex inputs and the current-vertex record use
+  the patch channel-linear addressing form (compact variables
+  and dynamic vertex/io indices are address arithmetic, 32/64-bit
+  IO included), own-output readback reads the record.
+  `emit_vertex`/`end_primitive` are branchless memory carriage
+  on the a3 state record with the native gallivm clamp
+  semantics exactly: a stream at or past the shader's stream
+  count is a no-op, emit past `max_output_vertices` per stream
+  copies into the sink slot without advancing the counters,
+  end-primitive with no current vertices records nothing.
+  `gl_InvocationID` loads the state record's invocation word,
+  `gl_PrimitiveID` is the per-lane primid CSR, instance/view
+  index are CSRs; scratch is admitted (frame alloca, shim stack
+  arena). Subgroup collectives decline (native GS SoA grouping
+  is chunks of 4 primitives, not the ISA 8-lane subgroup), as do
+  derivatives, ray query, demote/interlock, shared memory and
+  the unserved system values.
+- Shim (`lp_lgpu_stages.c`, draw wiring in `draw_llvm.c` /
+  `draw_gs.c` mirroring TES/TCS): install gate in front of
+  translation, identity slot maps for claimed slots, SoA inputs
+  repacked to per-lane AoS (unclaimed slots zero), records and
+  state zero-initialized per call. After the warp the shim
+  applies the implicit final end-primitive per stream (native
+  gallivm's epilogue records a trailing primitive the shader
+  emitted into but never ended — the one divergence found in
+  verification, 55 geometry-family fails before the fix, 0
+  after), scatters each lane/stream's emit log into the native
+  per-stream `vertex_header` region at `lane*primitive_boundary`
+  (clipmask 0, edgeflag 1, vertex_id 0xffff, claimed data slots
+  through the install map, COLOR clamped when the variant key
+  asks), and fills the native emitted-vertex/primitive counts
+  and primitive-length arrays in their native layout, so
+  fetch-outputs compaction, transform feedback and post-GS
+  clipping consume exactly what native produced. The emit clamp
+  cap is the NIR `vertices_out` (the value native gallivm
+  clamps against), carried as an install fact beside the
+  primitive boundary. Publish/region refusal falls back to the
+  retained native JIT only when defect-8-safe, else zero emitted
+  counts; a warp fault zeroes the emitted counts. Gate refusals
+  keep the native JIT and emit the `LGPU-GATE` census line (not
+  counted as declines): no-nir, vector-length,
+  max-output-vertices (> 1024, or `vertices_out` past it),
+  vertex-streams (> 4), io-slot-cap (> 64 slots), io-width,
+  io-deref-cast, shared-memory, subgroup, derivative, ray-query,
+  demote-interlock, interp, tess-sysval, sysval,
+  stage-intrinsic, stream-id.
+
+## Verification (local, sampled under host load)
+
+Exactly what ran:
+
+- Directed GS defect-13 slice: 36/36 Pass sim, GS translated
+  36, declined 0, gate refusals 0 (ref 36/36 Pass).
+- Geometry family, whole `dEQP-VK.geometry.*` (199): verdicts
+  identical ref/sim (191 Pass / 8 NotSupported), declined 0,
+  GS translated 190 instances, gate refusals 0.
+- Strict-group GS shapes: stride sample 800 of 28,153
+  glsl./pipeline./draw./query_pool./shader_object. cases with
+  geometry in the name: verdicts identical (754 Pass / 46
+  NotSupported), declined 0, GS translated 740, gate refusals
+  0. No new decline in a strict group in any run above; strict
+  groups stay 27.
+- Transform-feedback GS shapes: stride sample 400 of 98,836
+  transform_feedback cases with geometry in the name: 400/400
+  Pass both arms, GS translated 400, declined 0, gate
+  refusals 0 — stream output through GS executes and the
+  scatter layout matches native.
+- Regress 6,407 sim: 6,407 Pass, declined 0.
+- Sample differentials (stride-1,000 subsets, ref+sim):
+  tranche-1 identical verdicts (623 Pass / 377 NotSupported;
+  8 declined, all pre-existing shapes; GS translated 43);
+  mechanism 2 deterministic Pass→Fail, both the known
+  pre-existing `robustness.buffer_access.*.oob_uniform_read`
+  pair from landing 1 (GS translated 67, declined 0);
+  capability subset 882/1,000 verdicts completed before the
+  remaining chunks stuck on the known deferred RT
+  serialization/watertightness/aabbs device-address shapes
+  (admit-capability deferred item 1), declined 1 (CS xlate, as
+  landing 2), GS translated 370, gate refusals 0; completed
+  verdicts identical to the landing-1 capability ref except
+  `ray_query.builtin.rayqueryterminate.tesc.aabbs` Pass→Fail,
+  verified Fail at the starting tip with this landing stashed
+  (no GS shader in the case), so pre-existing, not introduced
+  here. Full samples deferred to recount.
+- Goldens ×6 byte-exact, native and sim: triangle c04b34ff,
+  texquad 0904bd97, Mandelbulb 800x600 e05bda4d, SAXPY 9b86fc53,
+  reduce 62778836, rtquery dd9cc4b6 (rtquery via the block
+  chain render below).
+- Block chain `run_m5.sh` solo from cold: ALL M5 GATE RUNS
+  PASSED (m4-runs/m5-runs moved aside, `make clean` first).
+
+## What remains native, and the priced remainder
+
+- Mesh (L), task (M) per diag-stages.md; defect-13 remainder
+  72 retires 36 per landing. The stage enum, param aliases,
+  gate census, publish/arena/fallback machinery and slot-map
+  carriage are already in place for them.
+- VS feeding GS native (gate `has_gs_or_tes`): separate
+  widening item, not priced here. Whole-pipeline execution is
+  not claimed while that gate stands.
+- GS gate-refused shapes stay native with census, unobserved
+  in the directed/family/strict/TF populations above (0
+  refusals there): subgroup collectives (admitting them needs
+  a ruling on subgroup width vs the native SoA chunking), IO
+  beyond 64 slots (max-IO shapes; widening is slot-map/array
+  sizing), `max_output_vertices` beyond 1024 (emit-log sizing),
+  ray-query GS (FS-only translator subset). Each is a small
+  follow-up if a population prices it; none is priced into
+  this landing.
+- TES compact IO and the TCS gate-refused shapes remain as
+  recorded at landings 1–2.
+- Full-set judgment deferred to CI recount on user word; no CI
+  run for this landing.

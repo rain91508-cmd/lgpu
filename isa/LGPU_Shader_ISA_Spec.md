@@ -582,15 +582,29 @@ undefined):
 | FS | param block ptr | — | — | — | per-lane stack top |
 | TES | param block ptr | patch input array ptr (`[32][slots][4]` f32, shared by all lanes; patch inputs at vertex row 0) | per-lane output record base | output slot stride (bytes) | per-lane stack top |
 | TCS | param block ptr | patch input array ptr (`[32][slots][4]` f32, shared by all lanes; patch inputs at vertex row 0) | shared output array ptr (`[32][slots][4]` f32; patch outputs, tessellation levels included, at vertex row 0) | output slot stride (bytes) | per-lane stack top |
+| GS | param block ptr | per-lane input array ptr (`[6][slots][4]` f32; adjacency rows included) | per-lane current-vertex output record ptr (`[slots][4]` f32) | per-lane emit state record ptr (header, per-stream counters, primitive-length log; names the emit log) | per-lane stack top |
 
 TES lanes are tessellation domain points (batches of 32); TCS lanes
 are the patch invocations (one warp per patch, `vertices_out`
 lanes, so `lgpu.laneid` is `gl_InvocationID` and a `bar.wg` arrival
 is trivially complete — every invocation is a lane of the one warp,
-and shared memory is the patch's SLM buffer). The tessellator is
-host fixed-function. TES/TCS outputs are ordinary stores to the
+and shared memory is the patch's SLM buffer); GS lanes are the
+input primitives of one draw-stage call (at most 4, one call per
+GS invocation, so `gl_InvocationID` is uniform per call and rides
+the a3 state record's invocation word; `gl_PrimitiveID` is the
+per-lane `lgpu.primid` CSR). The tessellator is
+host fixed-function. TES/TCS/GS outputs are ordinary stores to the
 output record/array (§5.4 precedent — no export instruction);
-emit/end-primitive, set-count and launch for the later stages are
+GS emit/end-primitive are shim memory carriage on the a3 state
+record (emit copies the current-vertex record into the per-lane
+emit log `[4 streams][primitive_boundary][slots][4]`, with the
+native clamp semantics: a stream past the shader's stream count
+is a no-op, emit past `max_output_vertices` per stream lands in
+the sink slot without advancing the counters, end-primitive with
+no current vertices records nothing, and the shim applies the
+implicit final end-primitive per stream at shader end before
+scattering the log into the native per-stream vertex regions);
+set-count and launch for the later stages are
 likewise shim memory carriage, not new ISA ops. Patch IO addressing
 is channel-linear (`base*4 + component + io_offset`, the offset in
 channel units), which carries compact variables — the TCS
