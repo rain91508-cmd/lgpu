@@ -164,3 +164,140 @@ change; a future regenerate reverts the sed.
   compact IO is a small follow-up if a population prices it.
 - Full-set judgment deferred to CI recount on user word; no CI
   run for this landing.
+
+# Stage execution — landing 2: TCS (2026-12-26)
+
+Design: diag-stages.md section 3. Sequence TES → TCS → GS → mesh →
+task; this landing is TCS only, on the landing-1 infrastructure.
+Tips at start: mesa-lgpu `lgpu-sim` 52d449e, lgpu `master`
+364eb18. Push on commit, no CI (user rule 2026-12-24).
+
+## What executes on the sim now
+
+TCS (tessellation control) executes on the sim for every variant
+the install gate admits and the translator translates: one warp
+per patch, lanes are the patch invocations (`vertices_out` ≤ 32,
+`lgpu.laneid` is `gl_InvocationID`), so the whole patch is one
+warp and `bar.wg` arrival is trivially complete. The tessellator
+stays host fixed-function; the VS feeding a TCS/TES may still run
+native (its gate refuses `has_gs_or_tes`; widening that is a
+separate priced item), so tessellation as a whole is not yet
+sim-executed end to end. GS/mesh/task remain native llvmpipe
+inside PASS-ON-LGPU, as before.
+
+Defect-13: the TCS slice is retired — all 36
+`glsl.atomic_operations.*_tess_ctrl_reference` cases Pass in the
+sim arm with TCS translated (36 translations) and 0 declines, no
+gate refusals. Defect-13 remainder 144 → 108 (36 each in
+geometry/mesh/task), to retire at their landings.
+
+## Mechanism
+
+- Launch ABI (ISA spec §9, TCS row added): a0 param block (the
+  484-word TCS alias block pinned at landing 1, no tail), a1
+  patch input array `[32][slots][4]` shared by all lanes (patch
+  inputs at vertex row 0), a2 shared output array
+  `[32][slots][4]` (patch outputs — tessellation levels included
+  — at row 0), a3 output slot stride bytes, sp per-lane stack
+  top. No new ISA op, no new CSR, no `lgpu_enc.h` change: stage
+  enum TCS=4 and `lgpu.patchverticesin` were pinned at landing 1;
+  the interpreter needed no change.
+- Translator (`lp_lgpu_nir.c`): TCS joins the patch class for IO
+  and the workgroup-like surface for shared memory, shared
+  atomics, barrier and scratch, but not the workgroup system
+  values (those decline). Patch IO addressing is now
+  channel-linear (`base*4 + component + io_offset`, offset in
+  channel units) for both patch stages: this admits compact
+  variables — the TCS tessellation levels are a compact
+  `float[4]` patch output whose elements are channels of one
+  slot — plus dynamic vertex/io indices as address arithmetic
+  over the arrays, and 32/64-bit IO. TES gate policy is
+  unchanged (compact/dynamic TES shapes still refused by census;
+  admitted TES shapes address identically). Per-vertex
+  input/output and patch input/output lower to loads/stores on
+  the shared arrays, so cross-invocation output reads see the
+  shared array in program order. `load_invocation_id` is the
+  lane-id CSR. Subgroup collectives decline at both patch
+  stages (native TCS groups invocations in SoA chunks of 4, not
+  the ISA 8-lane subgroup; admitting ISA subgroup semantics
+  could diverge from the native arm), as do derivatives and the
+  tess-level system-value intrinsics (at TCS the levels are
+  patch output slots; the `_default` forms name draw defaults
+  the TCS JIT signature does not carry).
+- Shim (`lp_lgpu_stages.c`, draw wiring in `draw_llvm.c` /
+  `draw_tess.c` mirroring TES): install gate in front of
+  translation, identity slot maps for claimed input/output
+  slots, claimed inputs repacked (unclaimed zero), translator
+  output array zero-initialized per patch and claimed slots
+  scattered back for `vertices_out` rows (unclaimed slots and
+  rows past `vertices_out` untouched). One defined-behavior
+  difference from native: a claimed slot the shader never writes
+  scatters zero here, where the native output array is reused
+  across patches and would expose stale contents. Shared memory
+  is a 64 KiB TLS SLM buffer, zeroed per patch when the shader
+  declares shared size. Publish/region overflow falls back to
+  the retained native JIT only when defect-8-safe, else claimed
+  outputs are zeroed; a warp fault zeroes claimed outputs.
+  Gate refusals keep the native JIT and emit the `LGPU-GATE`
+  census line (not counted as declines): no-nir, vertices-out,
+  io-slot-cap (inputs > 48 or outputs > 64 slots), io-width,
+  io-deref-cast, shared-size (> 64 KiB), subgroup, derivative,
+  ray-query, demote-interlock, interp, tess-level-sysval,
+  sysval, stage-intrinsic. Compact IO, dynamic indices, shared
+  memory/atomics, barrier and clip/cull-distance output slots
+  are admitted, not refused.
+
+## Verification (local, sampled under host load)
+
+Exactly what ran:
+
+- Directed TCS defect-13 slice: 36/36 Pass sim, TCS translated
+  36, declined 0, gate refusals 0 (ref 36/36 Pass).
+- Tessellation family, whole `dEQP-VK.tessellation.*` (1,103):
+  verdicts identical ref/sim (863 Pass / 240 NotSupported),
+  declined 0, TCS translated 8,679 instances (TES 8,670), gate
+  census only the landing-1 TES `compact-io` 9; TCS gate
+  refusals 0 in the whole family.
+- Strict-group TCS shapes: the landing-1 stride sample 800 of
+  16,737: verdicts identical (794 Pass / 6 NotSupported),
+  declined 0, TCS translated 755, gate refusals 0. No new
+  decline in a strict group in any run above; strict groups
+  stay 27.
+- Regress 6,407 sim: 6,407 Pass, declined 0.
+- Sample differentials (stride-1,000 subsets, ref+sim):
+  tranche-1 identical verdicts (623 Pass / 377 NotSupported;
+  8 declined, all pre-existing shapes; TCS translated 150);
+  mechanism 2 deterministic Pass→Fail, both the known
+  pre-existing `robustness.buffer_access.*.oob_uniform_read`
+  pair from landing 1 (TCS translated 74, declined 0);
+  capability subset 897/1,000 verdicts completed before host load forced a stop (remaining chunks stuck on the known deferred RT serialization/watertightness/aabbs device-address shapes, admit-capability deferred item 1), completed verdicts identical to the landing-1 capability ref, declined 1 (CS xlate), TCS translated 167, gate refusals 0. Full samples deferred to recount.
+- Goldens ×6 byte-exact, native and sim: triangle c04b34ff,
+  texquad 0904bd97, Mandelbulb 800x600 e05bda4d, SAXPY 9b86fc53,
+  reduce 62778836, rtquery dd9cc4b6 (rtquery via the block
+  chain render below).
+- Block chain `run_m5.sh` solo from cold: ALL M5 GATE RUNS PASSED (m4-runs/m5-runs moved aside, `make clean` first).
+
+## What remains native, and the priced remainder
+
+- GS (M–L), mesh (L), task (M) per diag-stages.md; defect-13
+  remainder 108 retires 36 per landing. The stage enum, param
+  aliases, gate census, publish/arena/fallback machinery and
+  slot-map carriage are already in place for them.
+- VS feeding TCS/TES native (gate `has_gs_or_tes`): separate
+  widening item, not priced here. The tessellator itself is
+  host fixed-function and stays so.
+- TCS gate-refused shapes stay native with census, unobserved
+  in the directed/family/strict populations above (0 refusals
+  there): subgroup collectives (admitting them needs a ruling
+  on subgroup width vs the native SoA chunking), tess-level
+  system-value/default forms (needs draw-default carriage into
+  the shim), IO beyond 48 input / 64 output slots (max-IO
+  shapes; widening is slot-map/array sizing), shared size over
+  64 KiB. Each is a small follow-up if a population prices it;
+  none is priced into this landing.
+- TES compact IO remains gate-refused (9 instances in the
+  family) even though the translator addressing now carries
+  compact forms; admitting it is a gate-policy flip plus
+  verification, a small follow-up.
+- Full-set judgment deferred to CI recount on user word; no CI
+  run for this landing.
