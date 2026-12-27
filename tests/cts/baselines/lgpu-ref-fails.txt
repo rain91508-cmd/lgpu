@@ -98,3 +98,23 @@ dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.s8_uin
 dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.s8_uint_samples_4_loop_Y_sample_1,Fail
 dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.m10_feedback_loop.s8_uint_samples_4_loop_Y_sample_1_general_layout,Fail
 dEQP-VK.shader_object.misc.state.pipeline.vert_tess_geom_frag.depth.clip_control,Pass
+
+#
+# Added from the CI recount of 2026-12-27
+# (https://github.com/rain91508-cmd/lgpu/actions/runs/52101911342
+# + shard-8 recovery run 52139271512; mesa_ref
+# f1ae9d5e3242ecd012ed0b706d59f429d51d5229, lgpu a443241;
+# see docs/records/ci-recount-2026-12-27.md):
+# the 2 reference-arm results Mesa's curation did not
+# predict, both Pass where Fail is predicted, both
+# Pass in the sim arm as well (PASS-ON-LGPU):
+# sparse_resources.image_block_shapes.2d.
+# b8g8r8g8_422_unorm.samples_1 and
+# tessellation.tesscoord.triangles_fractional_even_
+# spacing_execution_mode_in_tesc. Reference-side
+# results, not LGPU sim divergences; recorded so the
+# expectation is explicit and any change surfaces
+# under the diff. See
+# docs/records/ci-recount-2026-12-27.md.
+dEQP-VK.sparse_resources.image_block_shapes.2d.b8g8r8g8_422_unorm.samples_1,Pass
+dEQP-VK.tessellation.tesscoord.triangles_fractional_even_spacing_execution_mode_in_tesc,Pass
