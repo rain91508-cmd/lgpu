@@ -20,3 +20,4 @@ from the deferred-batch record (2026-12-27).
 | Q11 | B | open | D-ISA-1..14 extraction into docs/adr/ (content work) | |
 | Q12 | B | open | dictionary seeding + spec content conformance (STE100, fact-once) | |
 | Q13 | B | open | per-lane stacks transposed SoA interleave (HW shape TODO) | |
+| Q14 | B | landed | diverged-79 from Dec-27 recount (dgc 74 + RTP build 3 registry poisoning, sparse r64ui 2 tile dims): directed 79/79 Pass executed declined 0 incl. CI chunk context, mesa ffe1ec4 | diverged79-2026-12-27.md |
