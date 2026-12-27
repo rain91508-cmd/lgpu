@@ -1246,6 +1246,10 @@ static int sh3_service(void) {
         case LP_LGPU_PARK_FULL:  stat_inc(12); break;
         default: break;
       }
+    } else if (rc == LP_LGPU_RUN_YIELD) {
+      // Slice quantum expired: resume on the next scheduler pass.
+      s->parked = 0;
+      s->wake = 1;
     } else if (rc == LP_LGPU_RUN_BARRIER) {
       // bar.wg in a one-warp dispatch is released by construction
       // (the workgroup is this warp); the slice API returns it as
@@ -1465,7 +1469,11 @@ static void sh4_run_workgroup(const struct lgpu_sh4_req *q) {
       int rc = lp_lgpu_warp_run_slice(w, prog, b->cs_words);
       cs_stat_inc(offsetof(struct lgpu_cs_stat, slices));
       progress = 1;
-      if (rc == LP_LGPU_RUN_BARRIER) {
+      if (rc == LP_LGPU_RUN_YIELD) {
+        // Slice quantum expired (e.g. spinning on a device-scope
+        // counter): no arrival; sibling warps get their slices in
+        // this rotation and this warp resumes next pass.
+      } else if (rc == LP_LGPU_RUN_BARRIER) {
         arrivals[wi]++;
       } else if (rc == LP_LGPU_RUN_DONE) {
         n_done++;

@@ -79,9 +79,23 @@
 /* Hang guard, not a contract: the S5 fractal FS runs up to ~200k
  * warp steps per stamp in the worst (long-march) case, times the
  * serialization of divergent sides, so the S1-era 1M bound faults
- * legitimate stamps. 32M steps is still a hard stop for a truly
- * stuck warp. */
+ * legitimate stamps. The bound counts steps since the warp's last
+ * bar.wg arrival, not cumulative dispatch steps: a persistent
+ * global-sync kernel (the BVH PLOC build: one dispatch, ~100+
+ * phases, idle workgroups spinning in fetch_task while the phase
+ * owner works) legitimately executes far more than 32M cumulative
+ * warp steps, most of them waiting. Barrier arrival is the
+ * progress witness the guard can see; a warp stuck between
+ * barriers -- including one spinning on a device-scope counter
+ * whose producer never arrives -- still faults at 32M. */
 #define MAX_WARP_STEPS 32000000u
+/* Slice quantum: a warp spinning on a device-scope counter (the
+ * BVH build kernels' global-sync phases) must not monopolise its
+ * scheduler slot or starve sibling warps of its workgroup.
+ * Returning to the scheduler at this interval lets siblings run.
+ * This is a scheduling bound only; MAX_WARP_STEPS remains the
+ * hang guard. */
+#define WARP_SLICE_STEPS 65536u
 /* The mask/PC-stack frame type lives in the header: warp_state
  * embeds the saved stack for bar.wg suspension (S4). Depth equals
  * the warp width (D-ISA-9): every nesting level's restore mask is
@@ -1458,6 +1472,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
    struct lp_lgpu_mask_frame stack[MASK_STACK_MAX];
    int sp;
    unsigned steps;
+   unsigned slice_steps = 0;
 
    if (!w->exec_started) {
       /* First slice: fresh execution from the launch state. */
@@ -1485,6 +1500,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
       memset(w->smask_written, 0, sizeof(w->smask_written));
       w->fault_pc = 0;
       w->fault_word = 0;
+      w->fault_reason = LP_LGPU_FAULT_REASON_INSTRUCTION;
       w->exec_started = true;
       w->exec_done = false;
    } else {
@@ -1517,6 +1533,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
          if (arrived < 0) {
             w->fault_pc = pc;
             w->fault_word = prog[pc / 4];
+            w->fault_reason = LP_LGPU_FAULT_REASON_MASK_STACK;
             SAVE_EXEC();
             w->exec_done = true;
             return -1;
@@ -1551,9 +1568,14 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
       if (++steps > MAX_WARP_STEPS) {
          w->fault_pc = pc;
          w->fault_word = prog[pc / 4];
+         w->fault_reason = LP_LGPU_FAULT_REASON_STEP_CAP;
          SAVE_EXEC();
          w->exec_done = true;
          return -1;
+      }
+      if (++slice_steps >= WARP_SLICE_STEPS) {
+         SAVE_EXEC();
+         return LP_LGPU_RUN_YIELD;
       }
 
       const uint32_t insn = prog[pc / 4];
@@ -2407,6 +2429,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
              * every write an arrived warp made is visible to all
              * warps after release. */
             pc = next_pc;
+            steps = 0;
             SAVE_EXEC();
             return LP_LGPU_RUN_BARRIER;
          } else if (f7 == LGPU_MASK_FUNCT7) {
@@ -2938,7 +2961,7 @@ lp_lgpu_warp_run(struct lp_lgpu_warp_state *w,
    int rc;
    do {
       rc = lp_lgpu_warp_run_slice(w, prog, prog_words);
-   } while (rc == LP_LGPU_RUN_BARRIER);
+   } while (rc == LP_LGPU_RUN_BARRIER || rc == LP_LGPU_RUN_YIELD);
    return rc;
 }
 

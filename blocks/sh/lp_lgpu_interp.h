@@ -412,6 +412,9 @@ struct lp_lgpu_warp_state {
    uint32_t fault_word;
    uint32_t fault_addr;
    unsigned fault_access;
+   /* Why an interpreter (non-memory) fault fired:
+    * LP_LGPU_FAULT_REASON_*. */
+   unsigned fault_reason;
 };
 
 /* Run codes for lp_lgpu_warp_run_slice. */
@@ -419,6 +422,13 @@ struct lp_lgpu_warp_state {
 #define LP_LGPU_RUN_BARRIER 1   /* warp suspended at bar.wg         */
 #define LP_LGPU_RUN_TEXWAIT 2   /* warp parked on the tex scoreboard
                                  * or a full outstanding queue (M3) */
+#define LP_LGPU_RUN_YIELD   3   /* slice quantum expired; resume the
+                                 * warp in scheduler rotation */
+
+/* Interpreter fault reasons (fault_reason). */
+#define LP_LGPU_FAULT_REASON_INSTRUCTION 0
+#define LP_LGPU_FAULT_REASON_STEP_CAP    1
+#define LP_LGPU_FAULT_REASON_MASK_STACK  2
 
 /* Park causes for LP_LGPU_RUN_TEXWAIT (exec_park_cause). */
 #define LP_LGPU_PARK_NONE  0
@@ -433,7 +443,9 @@ struct lp_lgpu_warp_state {
  * barrier once the workgroup scheduler releases it),
  * LP_LGPU_RUN_TEXWAIT when the warp parked on the tex scoreboard
  * or a full outstanding queue (exec_park_cause says which; call
- * again once the shell has installed responses), or -1 on fault,
+ * again once the shell has installed responses),
+ * LP_LGPU_RUN_YIELD when the slice quantum expired (call again in
+ * scheduler rotation; no state change is needed), or -1 on fault,
  * with fault_pc / fault_word set. The first call starts
  * from the launch state in the fields above; later calls resume.
  * A warp is finished when exec_done is set. The caller owns the
