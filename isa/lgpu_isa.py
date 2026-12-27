@@ -258,7 +258,7 @@ INSTRUCTION_GROUPS = {
 # The Stage 4 RTU's `trace` opcode (custom-1 space) was reserved
 # here through the sim phase; it is pinned at block-validation
 # milestone M5 (see the trace group in the encoding section below
-# and erratum E-M5-1 in docs/Shader_ISA_Bringup_Plan.md).
+# and erratum E-M5-1 in docs/plans/Shader_ISA_Bringup_Plan.md).
 RESERVED_OPCODES = []
 
 # ---------------------------------------------------------------------------
@@ -531,7 +531,7 @@ def enc_smaskwrite(rs1, fbase):
 # state, not a channel. Range 0..255 (64 input slots x 4 components).
 # This pinning supersedes spec section 5.4's pre-pinning wording
 # "attribute index (imm, 0-31)"; see the D4 erratum E-S2-1 in
-# docs/Shader_ISA_Bringup_Plan.md.
+# docs/plans/Shader_ISA_Bringup_Plan.md.
 INTERP_FUNCT7 = 0x01
 
 # interp mode bits (spec section 5.4). mode = 0 is the default:
@@ -575,7 +575,7 @@ def enc_interp(attr, mode, fdst):
 
 # sync group (custom-0): synchronization and ordering (spec section
 # 5.5). Pinned at Mesa-sim milestone S4 (2026-11-28); see the erratum
-# E-S4-1 in docs/Shader_ISA_Bringup_Plan.md. Spec section 8 reserves
+# E-S4-1 in docs/plans/Shader_ISA_Bringup_Plan.md. Spec section 8 reserves
 # custom-0 funct7=0x01 for syncwarp / bar.wg (funct3 distinguishes)
 # and funct7=0x10-0x12 for fence.acq / fence.rel / fence.acqrel
 # (funct3 = scope); the funct3 assignments below are the pinning.
@@ -637,7 +637,7 @@ def _r(opcode, funct7, funct3, rd, rs1, rs2):
 # mask group (custom-0, funct7 = 0x02): activemask / ballot / vote.*
 # / groupmask (spec section 5.1). Pinned at block milestone M5
 # (2026-11-30); see the erratum E-M5-3 in
-# docs/Shader_ISA_Bringup_Plan.md. R-type layout: rs2 = 0; funct3
+# docs/plans/Shader_ISA_Bringup_Plan.md. R-type layout: rs2 = 0; funct3
 # selects the op. Ballot/vote participants are the groupmask lanes
 # (below), not the raw execution mask: a compiler-created divergent
 # branch (a select the backend expanded, with no setrecon naming
@@ -736,7 +736,7 @@ def enc_shfl_bfly(rd, rs1, rs2, fclass=False):
 
 # tex group (custom-1, send class): texture and image access (spec
 # section 5.3). Pinned at Mesa-sim milestone S3 (2026-11-28); see the
-# erratum E-S3-1 in docs/Shader_ISA_Bringup_Plan.md. The pre-pinning
+# erratum E-S3-1 in docs/plans/Shader_ISA_Bringup_Plan.md. The pre-pinning
 # spec sketch named separate fd/fs1/fs2 registers; the pinned form
 # below supersedes it.
 #
@@ -745,7 +745,7 @@ def enc_shfl_bfly(rd, rs1, rs2, fclass=False):
 # cannot alias interp (0x01), gfxio (0x02), or trace (funct7 0x7F,
 # low5 = 0x1F).
 #
-# Landing 2 (SPR redesign, docs/LGPU_SPR_RV32_Design.md section
+# Landing 2 (SPR redesign, docs/spec/top/LGPU_SPR_RV32_Design.md section
 # 2.1): the operand model is SPR banks, not the x-register group.
 # The R-format shape is unchanged; the fields are reinterpreted:
 #
@@ -770,7 +770,7 @@ def enc_shfl_bfly(rd, rs1, rs2, fclass=False):
 #                  op creates no outstanding state.
 #
 # Slot layouts inside the banks are the ruled conventions of
-# docs/LGPU_SPR_Slot_Table.md (packed by presence, canonical
+# docs/spec/top/LGPU_SPR_Slot_Table.md (packed by presence, canonical
 # order), not encoding properties.
 #
 # aux: for the forms whose aux is otherwise free (sample,
@@ -1458,7 +1458,7 @@ def decode_dquery(word):
 # trace group (custom-1, send class): ray queries against the RTU
 # (spec section 5.3; section 8 reserved custom-1 funct7 = 0x7F for
 # it). Pinned at block-validation milestone M5 (2026-11-29); see
-# erratum E-M5-1 in docs/Shader_ISA_Bringup_Plan.md. The form
+# erratum E-M5-1 in docs/plans/Shader_ISA_Bringup_Plan.md. The form
 # mirrors the tex group: an in-place x-register group, a handle in
 # an x-register operand, asynchronous completion under the
 # hardware scoreboard interlock (spec section 1.6 / 5.3).
@@ -1573,7 +1573,7 @@ def decode_trace(word):
 
 # SFU group (custom-0): special-function approximations (spec section
 # 5 / section 8). Pinned at Mesa-sim milestone S5 (2026-11-29); see
-# the erratum E-S5-2 in docs/Shader_ISA_Bringup_Plan.md. Spec section
+# the erratum E-S5-2 in docs/plans/Shader_ISA_Bringup_Plan.md. Spec section
 # 8 reserves custom-0 funct7 0x20-0x26 for the SFU ops in the order
 # listed there ("f-reg R-type"); the pinning fixes the remaining
 # fields: funct3 = 0, rs2 = 0.
@@ -1586,7 +1586,7 @@ def decode_trace(word):
 #   [6:0]    opcode = custom-0 (0x0B)
 #
 # Precision is contractual per D-ISA-12; the one algorithm per op
-# that CL/RTL must reproduce bit-for-bit is docs/SFU_Algorithms.md,
+# that CL/RTL must reproduce bit-for-bit is docs/spec/top/SFU_Algorithms.md,
 # implemented in tools/sfu_ref.py.
 SFU_RCP_FUNCT7 = 0x20
 SFU_RSQRT_FUNCT7 = 0x21
@@ -1935,7 +1935,7 @@ PARAM_CS_FIRST_HANDLE_W = 52      # + slot (0..31): base handle words
 # record's units (const buffers: 32-bit units; SSBOs: bytes).
 # Unbound slots publish 0, so every robust access to them reads 0 /
 # is dropped, exactly as natively.  See
-# tests/cts/runs/diverged61-2026-12-18.md.
+# docs/records/diverged61-2026-12-18.md.
 PARAM_CS_CONST_SIZE_W = 84   # + binding (0..15): u32 const num_elements
 PARAM_CS_SSBO_SIZE_W = 100   # + binding (0..31): u32 SSBO num_elements
 
@@ -2125,7 +2125,7 @@ PARAM_FS_NR_CONST_BASES = 16  # words 36..51; 52..67: FS SSBO bases (M5)
 # Param-block FS position area (FS; spec section 9: the param block
 # layout is a software contract, pinned here at Mesa-sim S5,
 # 2026-11-29; see the erratum E-S5-1 in
-# docs/Shader_ISA_Bringup_Plan.md)
+# docs/plans/Shader_ISA_Bringup_Plan.md)
 #
 # The areas above bound the FS param block: words 0..3 are the
 # descriptor tables, 4..35 are tex-slot handles (at most 32 slots),
@@ -2151,7 +2151,7 @@ PARAM_FS_POS_W = 68  # six f32 at byte offset 272: see the layout above
 # The area was reserved (published as zero) through S5; pinned at
 # block-validation milestone M5 (2026-11-29), when the first
 # SSBO-reading FS (rtquery's vertex fetch) reached the pipeline.
-# See erratum E-M5-2 in docs/Shader_ISA_Bringup_Plan.md.
+# See erratum E-M5-2 in docs/plans/Shader_ISA_Bringup_Plan.md.
 # ---------------------------------------------------------------------------
 
 PARAM_FS_SSBO_BASE_W = 52    # + binding (0..15): u32 SSBO base VA

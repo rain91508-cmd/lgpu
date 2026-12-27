@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """gen_enc_h.py — generate lgpu_enc.h from isa/lgpu_isa.py.
 
-The Mesa LGPU sim plan (docs/Mesa_LGPU_Sim_Plan.md section 2) wants
+The Mesa LGPU sim plan (docs/plans/Mesa_LGPU_Sim_Plan.md section 2) wants
 one generated C header, lgpu_enc.h, consumed by both the LLVM
 lowering pass and the C warp interpreter, with isa/lgpu_isa.py as
 the single source of truth for the encodings. This script emits

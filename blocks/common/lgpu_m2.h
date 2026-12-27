@@ -1,6 +1,6 @@
 // lgpu_m2.h — M2 pinned formats for the LGPU block-validation phase.
 //
-// Governing doc: docs/LGPU_Block_Validation_Plan.md §5 (formats owned
+// Governing doc: docs/plans/LGPU_Block_Validation_Plan.md §5 (formats owned
 // by M2: fragment records completed, tex request/response behind its
 // final format) and §6 M2. Builds on lgpu_block.h (M0) and
 // lgpu_m1.h (M1) — those headers are untouched; everything here is

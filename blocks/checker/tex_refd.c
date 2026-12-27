@@ -14,7 +14,7 @@
 // it encodes the S3 extlib's float semantics (byte/255 division,
 // float fma lerp), while gallivm's sampler is a fixed-point s8
 // design (s8.8 coordinates, byte-domain lerp, reciprocal unorm
-// conversion) — see docs/reports/Block_M2_report.md, finding F-TEX.
+// conversion) — see docs/records/Block_M2_report.md, finding F-TEX.
 // The float-oracle agreement count is reported by the checker
 // separately; the block-vs-service comparison is the gate.
 //

@@ -601,7 +601,7 @@ static void sh3_spr_jit_rows(struct lp_lgpu_warp_state *w, unsigned l,
 // helper lanes ride along as participating-with-dead-flag, as in
 // S3), plus the M3 LOAD/STORE forms (lgpu_m3.h). Landing 2: the
 // operands are read from the op's SPR source bank at the
-// slot-table positions (docs/LGPU_SPR_Slot_Table.md) and the
+// slot-table positions (docs/spec/top/LGPU_SPR_Slot_Table.md) and the
 // record's coord rows are derived from them per descriptor
 // target; dquery requests carry only the handle and the lod
 // operand (level field).

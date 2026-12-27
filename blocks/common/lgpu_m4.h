@@ -1,6 +1,6 @@
 // lgpu_m4.h — M4 pinned formats for the LGPU block-validation phase.
 //
-// Governing doc: docs/LGPU_Block_Validation_Plan.md §5 (formats
+// Governing doc: docs/plans/LGPU_Block_Validation_Plan.md §5 (formats
 // owned by M4: the DMA job descriptor's full form, the CS dispatch
 // token) and §6 M4. Builds on lgpu_block.h (M0), lgpu_m1.h,
 // lgpu_m2.h, lgpu_m3.h — those headers are untouched; everything

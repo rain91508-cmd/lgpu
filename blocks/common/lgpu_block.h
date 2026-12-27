@@ -1,6 +1,6 @@
 // lgpu_block.h — M0 pinned formats for the LGPU block-validation phase.
 //
-// Governing doc: docs/LGPU_Block_Validation_Plan.md §3 (shared
+// Governing doc: docs/plans/LGPU_Block_Validation_Plan.md §3 (shared
 // infrastructure), §5 (interface formats). This header is the single
 // source for the M0 formats: the two memory spaces, the register
 // file, the CT mailbox, and the DMA job descriptor. Host-native code

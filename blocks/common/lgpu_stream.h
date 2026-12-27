@@ -1,5 +1,5 @@
 /* lgpu_stream.h — fabric stream tunnels: shared definitions
- * (fabric stage 1; docs/LGPU_Fabric_Communication_Spec.md §3).
+ * (fabric stage 1; docs/spec/top/LGPU_Fabric_Communication_Spec.md §3).
  *
  * A channel type is fixed by the architecture — a typed,
  * fixed-format connection, basically a fixed-type function call:

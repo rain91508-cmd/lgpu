@@ -1,6 +1,6 @@
 """sfu_ref.py -- bit-exact Python reference for the LGPU SFU algorithms.
 
-This is the executable form of docs/SFU_Algorithms.md: the ONE
+This is the executable form of docs/spec/top/SFU_Algorithms.md: the ONE
 algorithm per SFU op that the FL model implements and CL/RTL must
 reproduce bit-for-bit (D-ISA-12). Every function takes and returns
 an f32 bit pattern (int). Every arithmetic step is an f32 operation
@@ -144,7 +144,7 @@ def _bits_of_float_const(fr):
 
 # Coefficient tables: f32 bit patterns of the minimax polynomials
 # fitted at 60-digit precision (Chebyshev interpolation, near-minimax)
-# and rounded to f32; see docs/SFU_Algorithms.md for decimal values.
+# and rounded to f32; see docs/spec/top/SFU_Algorithms.md for decimal values.
 EXP2_COEFS = [0x3F800000, 0x3F317219, 0x3E75FDF0, 0x3D635716,
               0x3C1D94F2, 0x3AAFC47F, 0x3922363F]          # degree 6, f in [-1/2, 1/2]
 LOG2_COEFS = [0x4038AA3B, 0x3F76384F, 0x3F13BB62, 0x3ED30CFD,

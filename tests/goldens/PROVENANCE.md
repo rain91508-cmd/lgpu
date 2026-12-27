@@ -21,7 +21,7 @@ LGPU fork build (`/Local/chenpeng/mesa-lgpu-build/prefix`) with
 `LGPU_REF_SFU=1` and `LGPU_SIM` unset, cold shader cache
 (`MESA_SHADER_CACHE_DIR` pointed at a fresh directory — the disk
 cache is not keyed by the LGPU mode switches), per
-`docs/LGPU_Reference_Build.md`. It is byte-identical to the S5 sim
+`docs/plans/LGPU_Reference_Build.md`. It is byte-identical to the S5 sim
 render (same md5) and differs from the stock `fractal.png` on
 exactly the sanctioned SFU delta: 1,524 / 480,000 pixels, max
 per-channel delta 81 (verified with `tools/pngcmp.py` at install
@@ -69,7 +69,7 @@ ray query traverses a Lavapipe-built BVH (2 BLAS, 4 TLAS instances)
 for a primary closest-hit query and a shadow any-hit query per
 pixel. Two consecutive runs are byte-identical (md5 above);
 10,925 distinct colors. Selection rationale, build recipe, and
-the block mapping are in `docs/RT_Demo_Selection.md`. The compiled
+the block mapping are in `docs/plans/RT_Demo_Selection.md`. The compiled
 shader binaries (`rtquery_vert.spv`, `rtquery_frag.spv`) are
 committed with the workload so the golden is reproducible
 bit-for-bit.

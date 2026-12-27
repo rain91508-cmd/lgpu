@@ -1,6 +1,6 @@
 // lgpu_m1.h — M1 pinned formats for the LGPU block-validation phase.
 //
-// Governing doc: docs/LGPU_Block_Validation_Plan.md §5 (formats owned
+// Governing doc: docs/plans/LGPU_Block_Validation_Plan.md §5 (formats owned
 // by M1: dispatch tokens, fragment records) and §6 M1. Builds on the
 // M0 formats in lgpu_block.h (spaces, register file, CT mailbox, DMA
 // jobs) — this header adds the M1 GPU-space layout, the shader bundle

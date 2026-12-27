@@ -495,7 +495,7 @@ fcvt_round(double v, unsigned rm)
 /* ------------------------------------------------------------------ */
 /* ------------------------------------------------------------------ */
 /* SFU (S5): the D-ISA-12 contract algorithms, mirroring             */
-/* docs/SFU_Algorithms.md / tools/sfu_ref.py op-for-op (every step   */
+/* docs/spec/top/SFU_Algorithms.md / tools/sfu_ref.py op-for-op (every step   */
 /* one f32 operation, RNE; fmaf single-rounded). One self-contained  */
 /* block of float-in / float-out helpers using only fmaf, float ops  */
 /* and bit tricks, so the Spike extlib can mirror them exactly.      */
