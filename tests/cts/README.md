@@ -1,7 +1,7 @@
 # tests/cts — LGPU↔Lavapipe alignment suite (Phase 1)
 
-Phase 1 of the alignment program (see `docs/LGPU_CTS_Phase1.md`
-for the design and `docs/studies/LGPU_Test_Suite_Research.md` for
+Phase 1 of the alignment program (see `docs/plans/LGPU_CTS_Phase1.md`
+for the design and `docs/records/LGPU_Test_Suite_Research.md` for
 the research it stands on). In one paragraph: VK-GL-CTS's
 `deqp-vk` runs against the Mesa fork's Lavapipe ICD in two arms —
 **reference** (`LGPU_REF_SFU=1`, `LGPU_SIM` off: stock Lavapipe
@@ -116,4 +116,4 @@ for. Local runs are smoke-scale.
   classifies every mustpass case, enumerates the DIVERGED and
   PASS-VIA-FALLBACK (declined) cases in full, and accounts for
   everything not run by reason. A full run's ledger is checked
-  into `docs/` (see `docs/LGPU_CTS_Phase1.md`).
+  into `docs/` (see `docs/plans/LGPU_CTS_Phase1.md`).

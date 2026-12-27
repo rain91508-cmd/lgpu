@@ -1,7 +1,7 @@
 # blocks/ — LGPU block-validation phase
 
 Every block of the HW diagram as its own C/C++ program, wired
-only through the interfaces of `docs/LGPU_Block_Validation_Plan.md`.
+only through the interfaces of `docs/plans/LGPU_Block_Validation_Plan.md`.
 Layout:
 
 - `common/` — pinned inter-block formats (spaces, register file,
@@ -31,4 +31,4 @@ Layout:
 Build: `make` at this level. Run the M0 gate: `harness/run_m0.sh`.
 Run the M1 gate (triangle through the full block pipeline plus
 the Spike checker): `harness/run_m1.sh` — see
-`docs/reports/Block_M1_report.md`.
+`docs/records/Block_M1_report.md`.

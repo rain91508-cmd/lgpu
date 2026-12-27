@@ -1,5 +1,5 @@
 /* lgpu_watch.h — fabric watch unit: shared definitions
- * (fabric stage 2; docs/LGPU_Fabric_Communication_Spec.md §2).
+ * (fabric stage 2; docs/spec/top/LGPU_Fabric_Communication_Spec.md §2).
  *
  * The watch unit is a block resident in the bus fabric. It
  * snoops every write transaction issued on the GPU-side bus —

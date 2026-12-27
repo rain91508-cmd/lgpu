@@ -1,5 +1,5 @@
 /* lgpu_bus.h — the unified bus-access API for the LGPU block
- * model, v2 (see docs/LGPU_Bus_Interface.md).
+ * model, v2 (see docs/spec/top/LGPU_Bus_Interface.md).
  *
  * Every access a hardware block process makes to modeled memory —
  * the host space, the GPU space, or the MMIO register page — goes
@@ -40,7 +40,7 @@
  *     the shader program pointer for the interpreter's fetch. No
  *     other use is permitted.
  *   - lgpu_bus_stream_*() is the fabric stream-tunnel API
- *     (fabric stage 1, docs/LGPU_Fabric_Communication_Spec.md
+ *     (fabric stage 1, docs/spec/top/LGPU_Fabric_Communication_Spec.md
  *     §3): fixed-type FIFO channels between block instances,
  *     bound by the firmware through the binding table
  *     (lgpu_stream.h). Tunnel records move through the
@@ -732,7 +732,7 @@ static inline uint8_t *lgpu_bus_window(int space, uint64_t off,
 
 #ifdef LGPU_BUS_GLOBALS
 /* ------------------------------------------------ stream layer
- * Fabric stream tunnels (docs/LGPU_Fabric_Communication_Spec.md
+ * Fabric stream tunnels (docs/spec/top/LGPU_Fabric_Communication_Spec.md
  * §3; shared definitions in lgpu_stream.h).
  *
  * The fabric backing is a file next to the GPU backing
@@ -871,7 +871,7 @@ void lgpu_stream_sync(void) {
 
 #ifdef LGPU_BUS_GLOBALS
 /* ------------------------------------------------ watch layer
- * Fabric watch unit (docs/LGPU_Fabric_Communication_Spec.md
+ * Fabric watch unit (docs/spec/top/LGPU_Fabric_Communication_Spec.md
  * §2; shared definitions in lgpu_watch.h).
  *
  * The watch table in GPU space (LGPU_GPU_OFF_WATCHTAB) is the

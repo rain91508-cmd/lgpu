@@ -1,7 +1,7 @@
 """sfu_validate.py -- measured error validation for the SFU algorithms.
 
 Validates tools/sfu_ref.py (the exact reference of
-docs/SFU_Algorithms.md) against high-precision true values
+docs/spec/top/SFU_Algorithms.md) against high-precision true values
 (mpmath), per the D-ISA-12 contract:
 
   rcp / rsqrt / sqrt.approx : <= 2 ULP, exhaustive over all finite

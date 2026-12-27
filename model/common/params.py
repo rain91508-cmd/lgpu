@@ -6,7 +6,7 @@ configuration); scaling a design point means overriding fields here,
 never editing a model. Per-slice quantities must scale with SLICES
 (base spec scaling rules: DRAM bandwidth and L2 grow per slice).
 
-Source: docs/Base_Model_Spec_LAVA-GPU.md.
+Source: docs/spec/top/Base_Model_Spec_LAVA-GPU.md.
 """
 
 from dataclasses import asdict, dataclass

@@ -84,7 +84,7 @@ static void ring_push(uint64_t ring_off, const void *entry, uint32_t sz) {
 }
 
 // ------------------------------------------------- stream tunnels
-/* Fabric stage 1 (docs/LGPU_Fabric_Communication_Spec.md §3.3):
+/* Fabric stage 1 (docs/spec/top/LGPU_Fabric_Communication_Spec.md §3.3):
  * EXEC owns tunnel configuration. At boot, before BOOT_ACK
  * releases the block processes, program the boot binding set —
  * this model has one instance of each block type, so every
@@ -114,7 +114,7 @@ static void program_boot_tunnels(void) {
 }
 
 // ---------------------------------------------------- watch unit
-/* Fabric stage 2 (docs/LGPU_Fabric_Communication_Spec.md §2.3):
+/* Fabric stage 2 (docs/spec/top/LGPU_Fabric_Communication_Spec.md §2.3):
  * EXEC owns watch allocation, as it owns tunnel configuration.
  * The boot assignment below covers the design's standing
  * watched waits (§2.7): the firmware-posted ring heads (tripped
