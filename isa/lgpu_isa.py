@@ -322,6 +322,19 @@ SETRECON_CONTINUE_FUNCT7 = 0x0A
 SETRECON_BREAK_FAR_FUNCT7 = 0x0B
 SETRECON_CONTINUE_FAR_FUNCT7 = 0x0C
 
+# setrecon.xfar / .break.xfar / .continue.xfar (custom-0): third
+# reach tier, D-ISA-14 amendment pinned 2026-12-27. Same split
+# 18-bit layout as .far, but the field is a signed WORD offset
+# (byte offset >> 2): range -524288..524284, step 4. The .far
+# family already requires 4-byte-aligned targets (translator
+# fixup, -c codegen, prog[pc/4] fetch), so scaling loses nothing.
+# Encoders choose near, then .far, then .xfar; every previously
+# encodable program is bit-identical, and old decoders fault
+# cleanly on the new funct7 values rather than misdecoding.
+SETRECON_XFAR_FUNCT7 = 0x0D
+SETRECON_BREAK_XFAR_FUNCT7 = 0x0E
+SETRECON_CONTINUE_XFAR_FUNCT7 = 0x0F
+
 # kill / endpgm (custom-0): R-type layout, rs1/rs2/rd = 0.
 # funct7 = 0x03, funct3 selects: 0 = kill, 1 = endpgm.
 MASKCTL_FUNCT7 = 0x03
@@ -396,11 +409,21 @@ def enc_setrecon_far(offset):
             | (((imm18 >> 13) & 0x1F) << 7) | OP_CUSTOM0)
 
 
+def enc_setrecon_xfar(offset):
+    """setrecon.xfar offset: signed byte offset, -524288..524284,
+    a multiple of 4; stored scaled by 4 (word offset)."""
+    if offset % 4 or not -524288 <= offset <= 524284:
+        raise ValueError("setrecon.xfar offset out of range: %r" % (offset,))
+    imm18 = (offset >> 2) & 0x3FFFF
+    return ((SETRECON_XFAR_FUNCT7 << 25) | ((imm18 & 0x1FFF) << 12)
+            | (((imm18 >> 13) & 0x1F) << 7) | OP_CUSTOM0)
+
+
 def decode_setrecon(word):
     """Decode a setrecon / setrecon.far word. Returns a dict with
     mnemonic and the signed byte offset, or None if the word is not
     a setrecon form (custom-0 with funct7 0x00/0x04 merge,
-    0x09/0x0B break, 0x0A/0x0C continue)."""
+    0x09/0x0B/0x0E break, 0x0A/0x0C/0x0F continue)."""
     if (word & 0x7F) != OP_CUSTOM0:
         return None
     funct7 = (word >> 25) & 0x7F
@@ -423,6 +446,17 @@ def decode_setrecon(word):
                 if funct7 == SETRECON_BREAK_FUNCT7
                 else "setrecon.continue",
                 "funct7": funct7, "offset": off}
+    if funct7 in (SETRECON_XFAR_FUNCT7, SETRECON_BREAK_XFAR_FUNCT7,
+                  SETRECON_CONTINUE_XFAR_FUNCT7):
+        off = (((word >> 12) & 0x1FFF) | (((word >> 7) & 0x1F) << 13))
+        if off >= 0x20000:
+            off -= 0x40000
+        return {"mnemonic": {SETRECON_XFAR_FUNCT7: "setrecon.xfar",
+                             SETRECON_BREAK_XFAR_FUNCT7:
+                                 "setrecon.break.xfar",
+                             SETRECON_CONTINUE_XFAR_FUNCT7:
+                                 "setrecon.continue.xfar"}[funct7],
+                "funct7": funct7, "offset": off << 2}
     if funct7 in (SETRECON_BREAK_FAR_FUNCT7,
                   SETRECON_CONTINUE_FAR_FUNCT7):
         off = (((word >> 12) & 0x1FFF) | (((word >> 7) & 0x1F) << 13))
