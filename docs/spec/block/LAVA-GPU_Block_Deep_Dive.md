@@ -231,10 +231,18 @@ architecture is this rule applied 22 times.
 - **Data management:** patch data flows **P0** through a patch buffer
   (**P2**, small: a patch is ≤ 32 control points ≈ ≤ 4.6 KB at 8
   attributes; a handful of patches in flight per slice). Generated
-  points stream **P0** into domain-shader dispatches. TG touches no
-  memory of its own.
+  points stream **P0** into domain-shader dispatches. Generated
+  indices stream through a 64-index (128 B) staging FIFO into
+  the per-draw L2 index arena (**P3**, ADR-0017 Q8.2 ruled
+  (a)): append-only, monotonic per draw, sized from
+  factor-derived count sums so append offsets are computable
+  ahead, writes no-allocate/evict-first and never through the
+  texture or slice caches — write-once/read-once sequential,
+  no reuse to capture. TG owns no other memory.
 - **Key structures:** patch record {control-point vertex records,
-  factors[6], patch id, topology/spacing mode}.
+  factors[6], patch id, topology/spacing mode}; staging FIFO
+  (64 indices); arena descriptor {base, cap_indices, policy
+  flags, append offset} per job.
 
 ### PA — Primitive assembly, clip, cull · HW
 - **Lavapipe code:** `draw_pt_post_vs.c` (clipmask testing, clipping,
@@ -247,10 +255,13 @@ architecture is this rule applied 22 times.
   interpolating *all* attributes at new vertices); back-face cull by
   signed area; perspective divide + viewport transform; select the
   provoking vertex for flat attributes.
-- **Data management:** pure **P0** streaming; the only storage is the
+- **Data management:** **P0** streaming; the only storage is the
   clip scratch (a clipped polygon grows to ≤ ~10 vertices — a few KB
-  of FIFO). Output: screen-space primitives (positions + attributes)
-  **P0** to SETUP.
+  of FIFO). Tessellated-draw indices are read from the L2 index
+  arena (**P3** via L2, ADR-0017) sequentially with prefetch on
+  computable append addresses, read-once/drop; binning stays
+  global as in the existing tile flow. Output: screen-space
+  primitives (positions + attributes) **P0** to SETUP.
 - **Key structures:** none persistent — the primitive in flight
   {3–10 vertex records + topology/facing metadata} is the structure.
 
@@ -584,6 +595,8 @@ architecture is this rule applied 22 times.
 | VF → SH-V | P0 | attribute batches at dispatch (vertex cache P2 may short-circuit) |
 | SH-V → PA | P0 | vertex records; clipmask precomputed |
 | TG → SH-V (domain) | P0 | generated points + patch buffer P2 |
+| TG → L2 index arena | P3 | index append via 64-index staging FIFO, monotonic per draw, no-allocate/evict-first (ADR-0017) |
+| L2 index arena → PA | P3 | sequential prefetch read-once/drop; binning global at PA |
 | PA → SETUP | P0 | screen-space primitives |
 | SETUP → arena | P4 via P3 | setup-record append, write-combined in P2 |
 | SETUP → BIN | P0 | tile bbox |

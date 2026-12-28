@@ -12,6 +12,6 @@ and Q13 closed in the queue-leftovers batch
 
 | Id | Class | State | Item | Closing record |
 |---|---|---|---|---|
-| Q8 | A | open | tessellator hardware form — Q8.1 ruled (a) dedicated scalar TG per slice (ADR-0016), landed (TG block + mesa TG carriage); Q8.2 live (index carriage), Q8.3-Q8.5 behind it | tessellator-2026-12-28.md |
+| Q8 | A | open | tessellator hardware form — Q8.1 ruled (a) dedicated scalar TG per slice (ADR-0016) and Q8.2 ruled (a) L2 index arena append (ADR-0017), both landed; Q8.3 answered by the Q8.1 landing (mesa shim replaced); Q8.4 live (rate provisioning), Q8.5 behind it | tessellator-q82-2026-12-28.md |
 | Q9 | A | gated | SPR compiler-scratchpad proposal — only after clearing all lavapipe tests (user gate 2026-12-14) | |
 | Q12 | B | open | STE100 spec rewrite priced ~49.5 h (1,390 errors / 13 files at eb08abb; dictionary seeded 83 + 14 prohibited, done) | audit-q11-q12-2026-12-28.md |

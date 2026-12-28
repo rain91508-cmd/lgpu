@@ -1,13 +1,18 @@
 // lgpu_tg.c -- TG block: dedicated scalar tessellation generator
-// (Q8.1 ruled (a), ADR-0016). One instance per slice in the
+// (Q8.1 ruled (a), ADR-0016; index carriage Q8.2 ruled (a),
+// ADR-0017). One instance per slice in the
 // architecture; the block model launches one (slice id argv[3],
 // default 0).
 //
 // Interfacing per the block rules: the firmware posts per-patch
 // jobs (struct lgpu_tg_req) on the Q_TG ring in GPU memory and
 // rings the TG doorbell; TG consumes the ring, streams domain
-// points (8 B: u, v f32) and indices (2 B u16, patch-local) into
-// the job's GPU-memory buffers in generation order, writes the
+// points (8 B: u, v f32) into the job's GPU-memory buffer in
+// generation order, and appends indices (2 B u16, patch-local)
+// through the 64-index staging FIFO into the per-draw L2 index
+// arena at the job's append offset (sequential writes only,
+// no-allocate/evict-first policy from the arena descriptor),
+// writes the
 // result record, and posts the job seq in its doorbell-status
 // word for the firmware to poll. No direct calls either way.
 //
@@ -50,18 +55,39 @@ static void stat_add(unsigned i, uint64_t d) {
   stat_set(i, stat_get(i) + d);
 }
 
-/* Emit sink: stream into the job's GPU-memory buffers. Capacity
- * is checked per emit; overflow drops the write and flags the
- * job (the counts in the result still report generation). */
+/* Emit sink: points stream into the job's GPU-memory buffer;
+ * indices collect in the staging FIFO and flush sequentially
+ * to the L2 index arena (full FIFO, plus the tail at job
+ * end). Capacity is checked per emit; overflow drops the
+ * write and flags the job (the counts in the result still
+ * report generation, arena_next advances only by what was
+ * written). */
 struct tg_sink {
   uint64_t points_off;
   uint32_t points_cap;
-  uint64_t indices_off;
-  uint32_t indices_cap;
+  uint64_t arena_base;   /* GPU offset of the arena */
+  uint64_t append_off;   /* append offset within arena, indices */
+  uint32_t indices_cap;  /* append window, indices */
   uint32_t n_points;
-  uint32_t n_indices;
+  uint32_t n_indices;    /* generated */
+  uint32_t written;      /* appended to the arena */
+  uint32_t fifo_flushes;
+  uint16_t fifo[LGPU_TG_FIFO_DEPTH];
+  uint32_t fifo_n;
   int overflow;
 };
+
+static void tg_fifo_flush(struct tg_sink *s) {
+  if (s->fifo_n == 0)
+    return;
+  lgpu_bus_write(LGPU_BUS_GPU,
+                 s->arena_base +
+                     (s->append_off + s->written) * LGPU_TG_INDEX_BYTES,
+                 s->fifo, (size_t)s->fifo_n * LGPU_TG_INDEX_BYTES);
+  s->written += s->fifo_n;
+  s->fifo_n = 0;
+  s->fifo_flushes++;
+}
 
 static void tg_emit_point(void *ctx, uint32_t u_bits, uint32_t v_bits) {
   struct tg_sink *s = ctx;
@@ -81,10 +107,9 @@ static void tg_emit_index(void *ctx, uint32_t index) {
   if (s->n_indices >= s->indices_cap) {
     s->overflow = 1;
   } else {
-    uint16_t idx = (uint16_t)index;
-    lgpu_bus_write(LGPU_BUS_GPU,
-                   s->indices_off + (uint64_t)s->n_indices * LGPU_TG_INDEX_BYTES,
-                   &idx, sizeof(idx));
+    s->fifo[s->fifo_n++] = (uint16_t)index;
+    if (s->fifo_n == LGPU_TG_FIFO_DEPTH)
+      tg_fifo_flush(s);
   }
   s->n_indices++;
 }
@@ -97,10 +122,22 @@ static int req_valid(const struct lgpu_tg_req *q) {
   if (q->points_cap > LGPU_TG_MAX_POINTS ||
       q->indices_cap > LGPU_TG_MAX_INDICES)
     return 0;
+  /* Arena descriptor (ADR-0017): the append window
+   * [indices_off, indices_off + indices_cap) must lie inside
+   * the arena, the arena itself inside GPU memory, and the
+   * cache policy must be the no-allocate/evict-first form. */
+  if ((q->arena_flags & LGPU_TG_ARENA_F_KNOWN) != q->arena_flags ||
+      (q->arena_flags & LGPU_TG_ARENA_F_REQUIRED) !=
+          LGPU_TG_ARENA_F_REQUIRED)
+    return 0;
+  if (q->indices_off > q->arena_cap_indices ||
+      q->indices_cap > q->arena_cap_indices - q->indices_off)
+    return 0;
   if (!lgpu_bus_range_ok(LGPU_BUS_GPU, q->points_off,
                          (uint64_t)q->points_cap * LGPU_TG_POINT_BYTES) ||
-      !lgpu_bus_range_ok(LGPU_BUS_GPU, q->indices_off,
-                         (uint64_t)q->indices_cap * LGPU_TG_INDEX_BYTES) ||
+      !lgpu_bus_range_ok(LGPU_BUS_GPU, q->arena_base,
+                         (uint64_t)q->arena_cap_indices *
+                             LGPU_TG_INDEX_BYTES) ||
       !lgpu_bus_range_ok(LGPU_BUS_GPU, q->result_off,
                          sizeof(struct lgpu_tg_result)))
     return 0;
@@ -116,6 +153,9 @@ static void do_job(const struct lgpu_tg_req *q) {
 
   if (!req_valid(q)) {
     res.status = LGPU_TG_STATUS_BAD_REQ;
+    /* Nothing appended: the append point is unchanged. */
+    res.arena_next =
+        q->indices_off <= 0xFFFFFFFFull ? (uint32_t)q->indices_off : 0;
     stat_inc(LGPU_STAT_ERR);
     /* The result record itself may be the bad field; only write
      * it when its own range is sound. */
@@ -125,8 +165,13 @@ static void do_job(const struct lgpu_tg_req *q) {
     return;
   }
 
-  struct tg_sink sink = {q->points_off, q->points_cap, q->indices_off,
-                         q->indices_cap, 0, 0, 0};
+  struct tg_sink sink;
+  memset(&sink, 0, sizeof(sink));
+  sink.points_off = q->points_off;
+  sink.points_cap = q->points_cap;
+  sink.arena_base = q->arena_base;
+  sink.append_off = q->indices_off;
+  sink.indices_cap = q->indices_cap;
   struct lgpu_tg tg;
   lgpu_tg_init(&tg, (enum lgpu_tg_partitioning)q->spacing,
                (enum lgpu_tg_output_prim)q->output_prim, &sink,
@@ -146,8 +191,12 @@ static void do_job(const struct lgpu_tg_req *q) {
     break;
   }
 
+  tg_fifo_flush(&sink); /* tail */
   res.n_points = (uint32_t)tg.m_NumPoints;
   res.n_indices = (uint32_t)tg.m_NumIndices;
+  res.indices_written = sink.written;
+  res.arena_next = (uint32_t)(q->indices_off + sink.written);
+  res.fifo_flushes = sink.fifo_flushes;
   if (tg.m_Error ||
       sink.n_points != res.n_points || sink.n_indices != res.n_indices)
     res.status = LGPU_TG_STATUS_CORE_ERROR;

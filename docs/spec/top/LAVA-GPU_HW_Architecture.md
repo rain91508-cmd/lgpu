@@ -144,12 +144,24 @@ Sub-blocks, in stream order:
   (1 point/cycle class, at/above the SETUP ceiling; trivial-TES
   level-64 corner accepted under the rare-case rule). Sub-KB
   state per slice; worst-case buffers (4,225 points + 24,576
-  indices at level 64) stream, never materialize. Where the
-  index stream waits (L2 arena / on-chip FIFO / PA regeneration)
-  is Q8.2, open.
+  indices at level 64) stream, never materialize. Index
+  carriage is Q8.2 ruled (a) (ADR-0017): indices stream out
+  through a small staging FIFO (64 indices = 128 B, burst
+  absorption only) into a per-draw **L2 index arena**,
+  append-only and monotonic within the draw, writes
+  no-allocate/evict-first and never through the texture or
+  slice caches — the stream is write-once/read-once
+  sequential with no reuse. The arena is sized/reserved from
+  the factor-derived index-count sums before the draw, so
+  each patch's append offset (base + sum of prior counts) is
+  computable ahead.
 - **Primitive assembly / clip / cull (PA):** assembles primitives from
-  the post-shader stream; frustum + guardband clipping with vertex
-  splitting; back-face and small-primitive culling; viewport transform.
+  the post-shader stream; for tessellated draws it reads the
+  index arena sequentially with prefetch on the computable
+  append addresses, read-once and drop (ADR-0017); frustum +
+  guardband clipping with vertex splitting; back-face and
+  small-primitive culling; viewport transform. Binning stays
+  global at PA/SETUP/BIN as in the existing tile flow.
 - **Setup unit (SETUP):** per surviving primitive, computes edge
   equations, depth plane, and per-varying interpolation coefficients
   (a0, dadx, dady, 1/w plane); emits one **setup record** (§6.3) to the

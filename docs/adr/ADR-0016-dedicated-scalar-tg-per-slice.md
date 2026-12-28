@@ -47,11 +47,11 @@ operation from the host reference generator, bit-exact
 against it; the TG block process on the Q_TG ring +
 doorbell/status-poll form; the mesa CTS path's per-patch
 host call replaced by the same core. Index carriage in the
-integrated pipeline (L2 arena vs on-chip FIFO vs PA
-regeneration) is Q8.2, rate width beyond scalar Q8.4, and
-the exactness contract Q8.5 -- all still open behind Q8.2;
-the landed transcription is the Q8.5 recommendation's form,
-not a ruling of it.
+integrated pipeline was Q8.2, since ruled (a) L2 index arena
+append (ADR-0017); rate width beyond scalar is Q8.4 and the
+exactness contract Q8.5, still open. The landed
+transcription is the Q8.5 recommendation's form, not a
+ruling of it.
 
 ## Consequences
 
@@ -80,7 +80,9 @@ Records: tessellator-pricing-2026-12-28.md (the priced
 options and Q8.1-Q8.5), tessellator-2026-12-28.md (the
 landing), queue-leftovers-2026-12-28.md (Q8 priced state).
 ISA spec section 9 TES/TCS carriage text names TG as the
-generator. Queue Q8 stays open for Q8.2-Q8.5.
+generator. ADR-0017 (Q8.2 L2 index arena append) extends
+this decision. Queue Q8 stays open for Q8.4-Q8.5 (Q8.2
+closed by ADR-0017, Q8.3 answered by the Q8.1 landing).
 
 ## Supersession
 
@@ -89,11 +91,11 @@ ADR-0015, queue Q11).
 
 ## Gaps
 
-Q8.2 index carriage, Q8.3 CTS/sim carriage sequencing as a
-ruling (the mesa shim change landed under Q8.1's commission;
-its sequencing question is answered by the landing, not
-separately ruled), Q8.4 rate provisioning beyond scalar,
-Q8.5 exactness contract. Block-pipeline draw integration
+Q8.4 rate provisioning beyond scalar, Q8.5 exactness
+contract. (Q8.2 index carriage closed by ADR-0017; Q8.3
+CTS/sim carriage sequencing answered by the Q8.1 landing --
+the mesa shim change landed under Q8.1's commission, not
+separately ruled.) Block-pipeline draw integration
 (TCS->TG->TES in the block model) waits on TCS/TES SH
 dispatch forms; the TG block and firmware dispatch form
 landed ahead of it.

@@ -21,12 +21,15 @@
 #      terminate-on-first-hit, the quad's two triangles +
 #      diagonal, back-face, range and mask misses) (gate d).
 #   5. directed TG checker (checker/tg_diff.py): the TG block
-#      (ADR-0016, Q8.1) vs the host CHWTessellator oracle,
-#      bit-exact over 672 jobs (3 domains x 4 spacings x 4
-#      output primitives x directed factor sets incl. quad
-#      L=64 4225 points + 24576 indices and culled patches),
-#      through the Q_TG ring / doorbell / status-poll form,
-#      plus BAD_REQ / OVERFLOW protocol checks (gate f).
+#      (ADR-0016 Q8.1, ADR-0017 Q8.2 L2 index arena append)
+#      vs the host CHWTessellator oracle, bit-exact over 672
+#      jobs (3 domains x 4 spacings x 4 output primitives x
+#      directed factor sets incl. quad L=64 4225 points +
+#      24576 indices and culled patches), through the Q_TG
+#      ring / doorbell / status-poll form, plus multi-patch
+#      monotonic arena append + arena_next chain, staging-FIFO
+#      boundaries, PA sequential read-back, and BAD_REQ /
+#      OVERFLOW protocol checks (gate f).
 #   6. regression: the whole M4 suite (run_m4.sh — SAXPY,
 #      reduction, mixed D3, COPY_PITCH, Spike differential, and
 #      the M3 suite: Mandelbulb, async test, SFU differential,

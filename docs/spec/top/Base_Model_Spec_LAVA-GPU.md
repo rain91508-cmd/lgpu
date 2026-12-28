@@ -334,12 +334,19 @@ Each entry: **Maps to** (LAVA-GPU block and location) · **Function** ·
   Scalar FXP 15.16 integer core; no FP datapath.
 - **Interfaces:** patch factors (24 B, from the TCS output record)
   in → generated-point stream (parametric coords) to SH-V/TES,
-  index stream toward PA. Firmware posts per-patch jobs and
-  polls completion (block model: Q_TG ring + doorbell).
+  index stream through a 64-index (128 B) staging FIFO into
+  the per-draw L2 index arena (ADR-0017, Q8.2 ruled (a)).
+  Firmware posts per-patch jobs and polls completion (block
+  model: Q_TG ring + doorbell) and reserves/advances the
+  arena.
 - **Data:** narrow input, wide output (level 64: 4,225 points +
   24,576 indices per patch), dense generation; points stream
-  on-slice, indices are the stream that waits for PA (carriage
-  form Q8.2, open). Sub-KB state; no worst-case materialization.
+  on-slice, indices append monotonically to the L2 arena
+  (sized from factor-derived count sums, append offsets
+  computable ahead, writes no-allocate/evict-first, never
+  tex/slice cache; write-once/read-once sequential, no
+  reuse). Sub-KB state + staging FIFO; no worst-case
+  materialization.
 - **Notes:** identical split to llvmpipe: programmable hull/domain on
   the array, fixed generator in ASIC. The block model carries TG
   as its own process (`blocks/geom/lgpu_tg.c`); the mesa CTS path
@@ -353,9 +360,14 @@ Each entry: **Maps to** (LAVA-GPU block and location) · **Function** ·
   signed area; small-primitive culling; clip→NDC→window transform;
   viewport/scissor selection.
 - **Interfaces:** clip-space vertex stream in → window-space primitives
-  (vertex positions + varyings + primitive id) to SETUP.
-- **Data:** sequential stream processing on slice-local SRAM; no DRAM
-  traffic. Per-primitive scalar work at full primitive rate.
+  (vertex positions + varyings + primitive id) to SETUP. For
+  tessellated draws, the index stream comes from the L2 index
+  arena (ADR-0017): sequential prefetch on computable append
+  addresses, read-once/drop, binning global as in the
+  existing tile flow.
+- **Data:** sequential stream processing on slice-local SRAM; arena
+  index reads are the one sequential L2 stream. Per-primitive
+  scalar work at full primitive rate.
 - **Notes:** llvmpipe runs clip in C code in the draw module; the
   function and its stream pattern are unchanged, only the placement.
 

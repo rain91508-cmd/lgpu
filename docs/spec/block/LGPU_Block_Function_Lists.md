@@ -289,19 +289,29 @@ entries here.
    the TG block (`blocks/geom/lgpu_tg.c`, own process per
    slice form) consumes per-patch jobs on Q_TG (ring +
    doorbell, firmware polls status), runs the scalar FXP
-   15.16 core (`lgpu_tg_core.h`), and streams points
-   (8 B) + indices (2 B u16) into job-addressed GPU-memory
-   buffers with a result record. Exercised by the TG gate
+   15.16 core (`lgpu_tg_core.h`), streams points (8 B) into
+   the job buffer, and appends indices (2 B u16) through
+   the 64-index staging FIFO into the per-draw L2 index
+   arena (ADR-0017, Q8.2 ruled (a): monotonic append,
+   no-allocate/evict-first, arena descriptor + append
+   offset in the job, arena_next/written/flushes in the
+   result record). Exercised by the TG gate
    (`checker/tg_diff.py`, in the M5 chain): bit-exact vs
-   the host generator over 672 jobs. No tessellating draw
-   packet in the block subset yet (SH dispatch is VS/FS);
-   TCS→TG→TES draw integration waits on TCS/TES dispatch
-   forms.
+   the host generator over 672 jobs plus multi-patch arena
+   append, FIFO boundaries, and PA sequential read-back.
+   No tessellating draw packet in the block subset yet (SH
+   dispatch is VS/FS); TCS→TG→TES draw integration waits on
+   TCS/TES dispatch forms.
 
 **PA**
 3. Primitive assembly, indexed and non-indexed; non-indexed
    assembly consumes `vcount − first_vertex` vertices
-   (F-NONINDEXED) (M2).
+   (F-NONINDEXED) (M2). Tessellated-draw indices arrive
+   from the L2 index arena (ADR-0017): PA reads sequentially
+   with prefetch on computable append addresses,
+   read-once/drop, binning global; the reader contract is
+   carried in firmware-helper/checker form until TCS/TES
+   dispatch forms land (no separate PA block).
 4. Clipmask test and trivial reject (M1); general frustum
    clipping — a faithful `do_clip_tri` transcription: planes
    in clip-mask order, draw's exact t-selection, `out + t·(in

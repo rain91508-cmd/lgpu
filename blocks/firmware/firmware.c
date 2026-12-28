@@ -220,17 +220,101 @@ static int wait_block_status(uint32_t blk, uint32_t seq) {
 }
 
 // ------------------------------------------------------------ TG dispatch
-/* TG (ADR-0016): one job per patch on Q_TG, doorbell, then poll
- * the TG status word for the job seq -- the same producer form
- * as GEOM. The block subset has no tessellating draw packet yet
- * (SH dispatch forms are VS/FS; TCS/TES block dispatch is the
- * named boundary in docs/records/tessellator-2026-12-28.md), so
- * no packet path calls this yet; the TG gate checker drives the
- * identical ring/doorbell form. */
+/* TG (ADR-0016; index carriage ADR-0017): one job per patch on
+ * Q_TG, doorbell, then poll the TG status word for the job seq
+ * -- the same producer form as GEOM. Indices append through
+ * TG's staging FIFO into the per-draw L2 index arena: the
+ * firmware reserves the arena from the factor-derived index
+ * count sums before the draw, so each patch's append offset
+ * (base + sum of prior counts) is known ahead and appends are
+ * monotonic within the draw. The block subset has no
+ * tessellating draw packet yet (SH dispatch forms are VS/FS;
+ * TCS/TES block dispatch is the named boundary in
+ * docs/records/tessellator-2026-12-28.md), so no packet path
+ * calls this yet; the TG gate checker drives the identical
+ * ring/doorbell/arena form. */
 static int __attribute__((unused)) tg_dispatch(const struct lgpu_tg_req *q) {
   ring_push(LGPU_GPU_OFF_Q_TG, q, sizeof(*q));
   hal_reg_write(DB(LGPU_BLK_TG), q->seq);
   return wait_block_status(LGPU_BLK_TG, q->seq);
+}
+
+/* Per-draw arena state: base + capacity reserved from the
+ * factor sums, next = monotonic append offset (indices). */
+struct tg_arena {
+  uint64_t base;
+  uint32_t cap_indices;
+  uint32_t next;
+};
+
+static void __attribute__((unused))
+tg_arena_begin(struct tg_arena *a, uint64_t base, uint32_t cap_indices) {
+  a->base = base;
+  a->cap_indices = cap_indices;
+  a->next = 0;
+}
+
+/* Post one patch appending at the arena's next offset. The
+ * caller fills domain/spacing/output/factors/points/result;
+ * this stamps the arena descriptor and the append window
+ * (expected_indices = the factor-derived count), dispatches,
+ * and advances next from the result's arena_next. Returns the
+ * TG status, or -1 on dispatch timeout. */
+static int __attribute__((unused))
+tg_dispatch_arena(struct tg_arena *a, struct lgpu_tg_req *q,
+                  uint32_t expected_indices) {
+  q->indices_off = a->next;
+  q->indices_cap = expected_indices;
+  q->arena_base = a->base;
+  q->arena_cap_indices = a->cap_indices;
+  q->arena_flags = LGPU_TG_ARENA_F_NO_ALLOCATE |
+                   LGPU_TG_ARENA_F_EVICT_FIRST |
+                   LGPU_TG_ARENA_F_READ_ONCE_DROP;
+  if (tg_dispatch(q) != 0) return -1;
+  const struct lgpu_tg_result *res =
+      (const struct lgpu_tg_result *)GPU(q->result_off);
+  a->next = res->arena_next;
+  return (int)res->status;
+}
+
+/* PA-side sequential reader form (ADR-0017): PA consumes the
+ * arena strictly in append order, one staging-FIFO-sized
+ * chunk at a time, read-once/drop; the next chunk's address
+ * is computable ahead (prefetch_off) from the factor-derived
+ * counts, so prefetch never waits on TG. Binning stays global
+ * at PA as in the existing tile flow. This is the consumption
+ * contract in firmware-helper form -- PA itself lives inside
+ * the geometry front-end block; no separate PA block exists
+ * to wire it into until TCS/TES dispatch forms land. */
+struct tg_pa_cursor {
+  uint64_t arena_base;
+  uint32_t off;          /* next index to consume */
+  uint32_t end;          /* append_off + n_indices */
+  uint32_t prefetch_off; /* chunk after the current one */
+};
+
+static void __attribute__((unused))
+tg_pa_cursor_init(struct tg_pa_cursor *c, uint64_t arena_base,
+                  uint32_t append_off, uint32_t n_indices) {
+  c->arena_base = arena_base;
+  c->off = append_off;
+  c->end = append_off + n_indices;
+  c->prefetch_off = append_off + LGPU_TG_FIFO_DEPTH;
+  if (c->prefetch_off > c->end) c->prefetch_off = c->end;
+}
+
+/* Next sequential chunk: GPU offset + index count (0 = done).
+ * Advances the cursor and the prefetch lookahead. */
+static uint32_t __attribute__((unused))
+tg_pa_next_chunk(struct tg_pa_cursor *c, uint64_t *chunk_off) {
+  if (c->off >= c->end) return 0;
+  uint32_t n = c->end - c->off;
+  if (n > LGPU_TG_FIFO_DEPTH) n = LGPU_TG_FIFO_DEPTH;
+  *chunk_off = c->arena_base + (uint64_t)c->off * LGPU_TG_INDEX_BYTES;
+  c->off += n;
+  c->prefetch_off = c->off + LGPU_TG_FIFO_DEPTH;
+  if (c->prefetch_off > c->end) c->prefetch_off = c->end;
+  return n;
 }
 
 // ------------------------------------------------------------ draw run
