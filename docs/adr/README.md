@@ -6,7 +6,8 @@ homes (where the mechanism lives) and dependents (what restates or
 consumes it). A superseding entry replaces the ruled text; the
 superseded entry stays.
 
-ADR-0001 to ADR-0015 were extracted on 2026-12-28 (queue Q11) from
+ADR-0016 (2026-12-28, queue Q8.1) is the first ADR past the
+extracted set. ADR-0001 to ADR-0015 were extracted on 2026-12-28 (queue Q11) from
 the D-ISA-1 to D-ISA-15 bullet list that stood in ISA spec
 section 11. The source identifier stays in each ADR header so old
 references in records and in the Mesa tree resolve by search. New
@@ -29,6 +30,7 @@ references use the ADR identifier.
 | [ADR-0013](ADR-0013-descriptor-handles-resident-tables.md) | Descriptor handles into resident tables | Accepted, handle width amended by ADR-0015 |
 | [ADR-0014](ADR-0014-setrecon-far-and-fs-param-map.md) | Setrecon reach tiers and the FS param-block map | Accepted, amended 2026-12-27 |
 | [ADR-0015](ADR-0015-rv32-base-pivot-address-space.md) | RV32 base pivot and 32-bit address space | Accepted |
+| [ADR-0016](ADR-0016-dedicated-scalar-tg-per-slice.md) | Dedicated scalar tessellation generator (TG) per slice | Accepted |
 
 Supersession chain: ADR-0015 supersedes ADR-0001, restates
 ADR-0011, and amends ADR-0002, ADR-0013, and ADR-0014. ADR-0014

@@ -325,18 +325,25 @@ Each entry: **Maps to** (LAVA-GPU block and location) · **Function** ·
   chip-wide vertex pool.
 
 #### TG — Tessellation generator
-- **Maps to:** the fixed **tessellator** in the slice geometry front-end,
-  between TCS (hull) and TES (domain) execution on the Xe-cores.
+- **Maps to:** the dedicated scalar **tessellator** in the slice
+  geometry front-end, between TCS (hull) and TES (domain)
+  execution on the Xe-cores (ADR-0016, Q8.1 ruled (a)).
 - **Function:** given per-patch tessellation factors, generate the
   subdivision grid (points/lines/triangles) and the parametric
   coordinates for each generated vertex; stream them to TES threads.
-- **Interfaces:** patch records + factors (from TCS output buffer in
-  L2/SRAM) in → generated-vertex stream (parametric coords + patch id)
-  to SH-V/TES.
-- **Data:** tiny volumes, dense generation; patch data read once,
-  generated vertices streamed.
+  Scalar FXP 15.16 integer core; no FP datapath.
+- **Interfaces:** patch factors (24 B, from the TCS output record)
+  in → generated-point stream (parametric coords) to SH-V/TES,
+  index stream toward PA. Firmware posts per-patch jobs and
+  polls completion (block model: Q_TG ring + doorbell).
+- **Data:** narrow input, wide output (level 64: 4,225 points +
+  24,576 indices per patch), dense generation; points stream
+  on-slice, indices are the stream that waits for PA (carriage
+  form Q8.2, open). Sub-KB state; no worst-case materialization.
 - **Notes:** identical split to llvmpipe: programmable hull/domain on
-  the array, fixed generator in ASIC.
+  the array, fixed generator in ASIC. The block model carries TG
+  as its own process (`blocks/geom/lgpu_tg.c`); the mesa CTS path
+  runs the identical core in the draw module.
 
 #### PA — Primitive assembly, clipping, culling, viewport
 - **Maps to:** the back half of the slice **geometry front-end**.

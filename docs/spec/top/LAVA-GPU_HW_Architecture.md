@@ -135,9 +135,18 @@ Sub-blocks, in stream order:
   half float, etc.) to FP32; emits vertex batches of `XVE_SIMD` (16).
   Post-shader **vertex cache**: small CAM keyed by vertex index,
   absorbs indexed-draw reuse before re-dispatching to a core.
-- **Tessellator (TG):** fixed subdivision generator between hull and
-  domain shader execution; consumes patch factors, emits generated
-  vertices with parametric coordinates.
+- **Tessellator (TG):** dedicated scalar fixed subdivision
+  generator between hull and domain shader execution (ADR-0016,
+  Q8.1 ruled (a)): integer FXP 15.16 datapath (factor front-end,
+  reciprocal-LUT point placement, ring stitch sequencer; no FP),
+  24 B of factors per patch in, domain points streamed to TES
+  warp formation and indices toward PA at scalar rate
+  (1 point/cycle class, at/above the SETUP ceiling; trivial-TES
+  level-64 corner accepted under the rare-case rule). Sub-KB
+  state per slice; worst-case buffers (4,225 points + 24,576
+  indices at level 64) stream, never materialize. Where the
+  index stream waits (L2 arena / on-chip FIFO / PA regeneration)
+  is Q8.2, open.
 - **Primitive assembly / clip / cull (PA):** assembles primitives from
   the post-shader stream; frustum + guardband clipping with vertex
   splitting; back-face and small-primitive culling; viewport transform.

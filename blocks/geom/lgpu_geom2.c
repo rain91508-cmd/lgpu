@@ -32,7 +32,8 @@
 //           mode (from the draw-state record) for RAST/BE.
 //   BIN   — bbox + touched-tile list with stamp-count cost, in
 //           the prim slot (as M1).
-// TG is not exercised (no tessellation in the workloads).
+// TG is its own block process (lgpu_tg.c, ADR-0016); no
+// tessellating draw reaches this GEOM form yet.
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>

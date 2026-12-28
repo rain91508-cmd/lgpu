@@ -83,6 +83,7 @@ _Static_assert(sizeof(struct lgpu_watch_entry) == 32,
  *   RAST: 0 = Q_RAST head, 1 = Q2_RAST head
  *   BE:   0 = Q_BE residue head, 1 = Q2_BE residue head
  *   SH:   0 = Q4_SH compute-input head
+ *   TG:   0 = Q_TG head
  *
  * DMA holds no entry: its job ring's producer is host SW,
  * outside the snoop domain (spec §2.1); its wait is the
@@ -96,6 +97,7 @@ _Static_assert(sizeof(struct lgpu_watch_entry) == 32,
 #define LGPU_WATCH_BE_QBE       0u
 #define LGPU_WATCH_BE_Q2BE      1u
 #define LGPU_WATCH_SH_Q4SH      0u
+#define LGPU_WATCH_TG_QTG       0u
 
 #define LGPU_WATCH_MASK(slot) (1u << (slot))
 

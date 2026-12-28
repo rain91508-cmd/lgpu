@@ -49,7 +49,8 @@ BINS := bin/lgpu_dma bin/lgpu_submit bin/lgpu_submit_draw \
         bin/lgpu_submit3 bin/lgpu_fe3 bin/lgpu_comp3 bin/lgpu_mem3 \
         bin/lgpu_submit4 bin/lgpu_fe4 bin/lgpu_comp4 bin/lgpu_mem4 \
         bin/lgpu_readback4 bin/lgpu_rt \
-        bin/lgpu_submit5 bin/lgpu_fe5 bin/lgpu_comp5 bin/lgpu_mem5
+        bin/lgpu_submit5 bin/lgpu_fe5 bin/lgpu_comp5 bin/lgpu_mem5 \
+        bin/lgpu_tg
 
 all: $(BINS) firmware/firmware.elf
 
@@ -159,7 +160,8 @@ bin/lgpu_tex_refd: checker/tex_refd.c checker/build_refd.py common/lgpu_m2.h
 firmware/firmware.elf: firmware/firmware.c firmware/start.S \
 		firmware/link.ld firmware/hal.h common/lgpu_block.h \
 		common/lgpu_m1.h common/lgpu_m2.h common/lgpu_m3.h \
-		common/lgpu_m4.h common/lgpu_m5.h common/lgpu_stream.h common/lgpu_watch.h
+		common/lgpu_m4.h common/lgpu_m5.h common/lgpu_stream.h common/lgpu_watch.h \
+		common/lgpu_tg.h
 	$(MAKE) -C firmware
 
 clean:
@@ -203,3 +205,8 @@ bin/lgpu_mem5: host/lgpu_mem5.c host/invert_mat4x4.inc common/lgpu_block.h commo
 bin/lgpu_submit5: submission/lgpu_submit5.c common/lgpu_block.h common/lgpu_m5.h
 	@mkdir -p bin
 	$(CC) $(CFLAGS) $< -o $@ -lpthread
+
+# TG (ADR-0016): integer FXP core, no SoftFloat link.
+bin/lgpu_tg: geom/lgpu_tg.c geom/lgpu_tg_core.h common/lgpu_block.h common/lgpu_bus.h common/lgpu_stream.h common/lgpu_watch.h common/lgpu_log.h common/lgpu_m1.h common/lgpu_tg.h
+	@mkdir -p bin
+	$(CC) $(CFLAGS) geom/lgpu_tg.c -o $@

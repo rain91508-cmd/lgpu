@@ -285,9 +285,18 @@ entries here.
    vertices (the TG position in the built pipeline) (M1;
    the wait is a watch on SH's doorbell-ack word, fabric
    stage 2 — the rendezvous protocol is unchanged).
-2. *Tessellation subdivision generation* (HW §3.1) —
-   ***derived, unexercised***: no gate workload tessellates
-   (plan §0 non-goal).
+2. Tessellation subdivision generation (HW §3.1, ADR-0016):
+   the TG block (`blocks/geom/lgpu_tg.c`, own process per
+   slice form) consumes per-patch jobs on Q_TG (ring +
+   doorbell, firmware polls status), runs the scalar FXP
+   15.16 core (`lgpu_tg_core.h`), and streams points
+   (8 B) + indices (2 B u16) into job-addressed GPU-memory
+   buffers with a result record. Exercised by the TG gate
+   (`checker/tg_diff.py`, in the M5 chain): bit-exact vs
+   the host generator over 672 jobs. No tessellating draw
+   packet in the block subset yet (SH dispatch is VS/FS);
+   TCS→TG→TES draw integration waits on TCS/TES dispatch
+   forms.
 
 **PA**
 3. Primitive assembly, indexed and non-indexed; non-indexed

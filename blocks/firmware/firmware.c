@@ -30,6 +30,7 @@
 #include "../common/lgpu_m5.h"
 #include "../common/lgpu_stream.h"
 #include "../common/lgpu_watch.h"
+#include "../common/lgpu_tg.h"
 #include "hal.h"
 
 // No libc in the bare-metal build; the two helpers we need.
@@ -143,7 +144,7 @@ static void watch_set_entry(uint32_t idx, uint32_t owner, uint32_t slot,
   tab[idx].enable = 0;
 }
 
-#define WATCH_N_BOOT 8u
+#define WATCH_N_BOOT 9u
 static void program_boot_watches(void) {
   struct lgpu_watch_entry *tab =
       (struct lgpu_watch_entry *)GPU(LGPU_GPU_OFF_WATCHTAB);
@@ -168,6 +169,8 @@ static void program_boot_watches(void) {
                   LGPU_WATCH_SPACE_GPU, LGPU_GPU_OFF_Q2_BE + head, 4);
   watch_set_entry(7, LGPU_BLK_SH, LGPU_WATCH_SH_Q4SH,
                   LGPU_WATCH_SPACE_GPU, LGPU_GPU_OFF_Q4_SH + head, 4);
+  watch_set_entry(8, LGPU_BLK_TG, LGPU_WATCH_TG_QTG,
+                  LGPU_WATCH_SPACE_GPU, LGPU_GPU_OFF_Q_TG + head, 4);
   hal_fence();
   for (uint32_t i = 0; i < WATCH_N_BOOT; i++) tab[i].enable = 1;
   hal_reg_write(LGPU_CFG_SH_WATCH_MAX, LGPU_WATCH_SH_MAX);
@@ -214,6 +217,20 @@ static int wait_block_status(uint32_t blk, uint32_t seq) {
     if (st == 0xDEAD) return -1;
   }
   return -1;
+}
+
+// ------------------------------------------------------------ TG dispatch
+/* TG (ADR-0016): one job per patch on Q_TG, doorbell, then poll
+ * the TG status word for the job seq -- the same producer form
+ * as GEOM. The block subset has no tessellating draw packet yet
+ * (SH dispatch forms are VS/FS; TCS/TES block dispatch is the
+ * named boundary in docs/records/tessellator-2026-12-28.md), so
+ * no packet path calls this yet; the TG gate checker drives the
+ * identical ring/doorbell form. */
+static int __attribute__((unused)) tg_dispatch(const struct lgpu_tg_req *q) {
+  ring_push(LGPU_GPU_OFF_Q_TG, q, sizeof(*q));
+  hal_reg_write(DB(LGPU_BLK_TG), q->seq);
+  return wait_block_status(LGPU_BLK_TG, q->seq);
 }
 
 // ------------------------------------------------------------ draw run

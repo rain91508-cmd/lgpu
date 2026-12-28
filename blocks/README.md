@@ -22,7 +22,9 @@ Layout:
 - `geom/`, `rast/`, `be/`, `sh/` — the M1 hardware blocks
   (Geometry FE; Binning + Rasterizer; Render Backends; the SH
   warp-interpreter block), each its own process on the pinned
-  formats.
+  formats. `geom/` also carries TG, the dedicated scalar
+  tessellation generator (ADR-0016, `lgpu_tg.c` + the shared
+  `lgpu_tg_core.h`).
 - `firmware/` — the EXEC firmware (RISC-V, runs on the `lgpu-dev`
   Spike) and its HAL.
 - `checker/` — the Spike differential-checker harness (plan §3.6);

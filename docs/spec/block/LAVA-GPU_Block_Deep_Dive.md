@@ -216,8 +216,11 @@ architecture is this rule applied 22 times.
   The HW path is bounded everywhere: FIFOs + cache + backpressure.
 
 ### TG — Tessellation generator · HW fixed function
-- **Lavapipe code:** `auxiliary/draw/draw_tess.c` (the generator; the
-  control/evaluation shaders are SH-V class, state `lp_state_tess.c`).
+- **Lavapipe code:** `auxiliary/draw/draw_tess.c` TG carriage over
+  `lgpu_tg_core.h` (ADR-0016; the host CHWTessellator call is
+  replaced by the TG model core, identical copy in lgpu
+  `blocks/geom/`; the control/evaluation shaders are SH-V class,
+  state `lp_state_tess.c`).
 - **Function in detail:** the hull shader (on XVEs) emits per-patch
   tessellation factors + control points; TG reads the factors and
   generates the subdivided domain: point grids for quads/triangles/

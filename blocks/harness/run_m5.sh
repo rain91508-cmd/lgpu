@@ -20,7 +20,14 @@
 #      (miss, both BLAS orderings, all 4 instance transforms,
 #      terminate-on-first-hit, the quad's two triangles +
 #      diagonal, back-face, range and mask misses) (gate d).
-#   5. regression: the whole M4 suite (run_m4.sh — SAXPY,
+#   5. directed TG checker (checker/tg_diff.py): the TG block
+#      (ADR-0016, Q8.1) vs the host CHWTessellator oracle,
+#      bit-exact over 672 jobs (3 domains x 4 spacings x 4
+#      output primitives x directed factor sets incl. quad
+#      L=64 4225 points + 24576 indices and culled patches),
+#      through the Q_TG ring / doorbell / status-poll form,
+#      plus BAD_REQ / OVERFLOW protocol checks (gate f).
+#   6. regression: the whole M4 suite (run_m4.sh — SAXPY,
 #      reduction, mixed D3, COPY_PITCH, Spike differential, and
 #      the M3 suite: Mandelbulb, async test, SFU differential,
 #      texquad, depthtri, TEX checker, M1, M0) (gate e).
@@ -44,6 +51,9 @@ python3 checker/m5_async_diff.py "$RUN_ROOT/async" "$BLOCKS" || exit 1
 
 echo "=== M5 directed RT checker (vs stock reference build) ==="
 python3 checker/m5_ray_diff.py "$RUN_ROOT/rays" "$BLOCKS" || exit 1
+
+echo "=== TG directed checker (vs host generator) ==="
+python3 checker/tg_diff.py "$RUN_ROOT/tg" "$BLOCKS" || exit 1
 
 echo "=== regression: the M4 suite ==="
 ./harness/run_m4.sh || exit 1

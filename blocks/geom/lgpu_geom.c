@@ -21,7 +21,8 @@
 //           perspective premultiply by 1/w (v[0][3] = invw).
 //   BIN   — bounding box + touched-tile list with stamp-count cost,
 //           written to the bin arena for the firmware's D2 queue.
-// TG is not exercised (no tessellation in the workload; its function
+// TG is its own block process (lgpu_tg.c, ADR-0016); no
+// tessellating draw reaches this GEOM form yet. (Its function
 // list entry is derived — plan S4 table).
 #define _GNU_SOURCE
 #include <stdio.h>

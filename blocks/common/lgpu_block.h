@@ -95,6 +95,7 @@ enum lgpu_reg {
 enum lgpu_block_id {
   LGPU_BLK_EXEC = 0, LGPU_BLK_DMA = 1, LGPU_BLK_GEOM = 2, LGPU_BLK_RAST = 3,
   LGPU_BLK_SH = 4, LGPU_BLK_TEX = 5, LGPU_BLK_BE = 6, LGPU_BLK_RT = 7,
+  LGPU_BLK_TG = 8,  // tessellation generator (ADR-0016), per slice
   LGPU_BLK_COUNT = 16
 };
 

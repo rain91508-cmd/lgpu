@@ -1,0 +1,209 @@
+// lgpu_tg.c -- TG block: dedicated scalar tessellation generator
+// (Q8.1 ruled (a), ADR-0016). One instance per slice in the
+// architecture; the block model launches one (slice id argv[3],
+// default 0).
+//
+// Interfacing per the block rules: the firmware posts per-patch
+// jobs (struct lgpu_tg_req) on the Q_TG ring in GPU memory and
+// rings the TG doorbell; TG consumes the ring, streams domain
+// points (8 B: u, v f32) and indices (2 B u16, patch-local) into
+// the job's GPU-memory buffers in generation order, writes the
+// result record, and posts the job seq in its doorbell-status
+// word for the firmware to poll. No direct calls either way.
+//
+// The generator is the scalar FXP 15.16 core of
+// lgpu_tg_core.h -- integer datapath, reciprocal LUT, ring
+// stitch sequencer; factor clamp/ceil/parity are integer bit
+// work, so TG has no FP and links no SoftFloat. Scalar rate
+// form (1 point/cycle class, at/above the SETUP primitive
+// ceiling per the Q8 pricing); this model is functional, the
+// counters record points/indices generated. State is the core's
+// factor contexts + sequencer counters (sub-KB): points and
+// indices stream out, nothing materializes worst-case buffers.
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <stddef.h>
+
+#include "../common/lgpu_tg.h"
+#define LGPU_BUS_GLOBALS
+#include "../common/lgpu_bus.h"
+#include "lgpu_tg_core.h"
+
+/* The format header and the core pin the same maxima. */
+_Static_assert(LGPU_TG_MAX_POINTS == 4225, "tg max points");
+_Static_assert(LGPU_TG_MAX_INDICES == 24576, "tg max indices");
+
+static uint64_t stats_off;
+static uint64_t stat_get(unsigned i) {
+  return lgpu_bus_rd64(LGPU_BUS_GPU,
+                       stats_off + offsetof(struct lgpu_stats, c) + 8u * i);
+}
+static void stat_set(unsigned i, uint64_t v) {
+  lgpu_bus_wr64(LGPU_BUS_GPU,
+                stats_off + offsetof(struct lgpu_stats, c) + 8u * i, v);
+}
+static void stat_inc(unsigned i) { stat_set(i, stat_get(i) + 1); }
+static void stat_add(unsigned i, uint64_t d) {
+  stat_set(i, stat_get(i) + d);
+}
+
+/* Emit sink: stream into the job's GPU-memory buffers. Capacity
+ * is checked per emit; overflow drops the write and flags the
+ * job (the counts in the result still report generation). */
+struct tg_sink {
+  uint64_t points_off;
+  uint32_t points_cap;
+  uint64_t indices_off;
+  uint32_t indices_cap;
+  uint32_t n_points;
+  uint32_t n_indices;
+  int overflow;
+};
+
+static void tg_emit_point(void *ctx, uint32_t u_bits, uint32_t v_bits) {
+  struct tg_sink *s = ctx;
+  if (s->n_points >= s->points_cap) {
+    s->overflow = 1;
+  } else {
+    uint32_t uv[2] = {u_bits, v_bits};
+    lgpu_bus_write(LGPU_BUS_GPU,
+                   s->points_off + (uint64_t)s->n_points * LGPU_TG_POINT_BYTES,
+                   uv, sizeof(uv));
+  }
+  s->n_points++;
+}
+
+static void tg_emit_index(void *ctx, uint32_t index) {
+  struct tg_sink *s = ctx;
+  if (s->n_indices >= s->indices_cap) {
+    s->overflow = 1;
+  } else {
+    uint16_t idx = (uint16_t)index;
+    lgpu_bus_write(LGPU_BUS_GPU,
+                   s->indices_off + (uint64_t)s->n_indices * LGPU_TG_INDEX_BYTES,
+                   &idx, sizeof(idx));
+  }
+  s->n_indices++;
+}
+
+static int req_valid(const struct lgpu_tg_req *q) {
+  if (q->type != 1 || q->domain > LGPU_TG_DOMAIN_ISOLINE ||
+      q->spacing > LGPU_TG_PART_FRACTIONAL_EVEN ||
+      q->output_prim > LGPU_TG_OUT_TRIANGLE_CCW)
+    return 0;
+  if (q->points_cap > LGPU_TG_MAX_POINTS ||
+      q->indices_cap > LGPU_TG_MAX_INDICES)
+    return 0;
+  if (!lgpu_bus_range_ok(LGPU_BUS_GPU, q->points_off,
+                         (uint64_t)q->points_cap * LGPU_TG_POINT_BYTES) ||
+      !lgpu_bus_range_ok(LGPU_BUS_GPU, q->indices_off,
+                         (uint64_t)q->indices_cap * LGPU_TG_INDEX_BYTES) ||
+      !lgpu_bus_range_ok(LGPU_BUS_GPU, q->result_off,
+                         sizeof(struct lgpu_tg_result)))
+    return 0;
+  return 1;
+}
+
+static void do_job(const struct lgpu_tg_req *q) {
+  struct lgpu_tg_result res;
+  memset(&res, 0, sizeof(res));
+  res.magic = LGPU_TG_RESULT_MAGIC;
+  res.seq = q->seq;
+  res.status = LGPU_TG_STATUS_OK;
+
+  if (!req_valid(q)) {
+    res.status = LGPU_TG_STATUS_BAD_REQ;
+    stat_inc(LGPU_STAT_ERR);
+    /* The result record itself may be the bad field; only write
+     * it when its own range is sound. */
+    if (lgpu_bus_range_ok(LGPU_BUS_GPU, q->result_off, sizeof(res)))
+      lgpu_bus_write(LGPU_BUS_GPU, q->result_off, &res, sizeof(res));
+    lgpu_bus_fence();
+    return;
+  }
+
+  struct tg_sink sink = {q->points_off, q->points_cap, q->indices_off,
+                         q->indices_cap, 0, 0, 0};
+  struct lgpu_tg tg;
+  lgpu_tg_init(&tg, (enum lgpu_tg_partitioning)q->spacing,
+               (enum lgpu_tg_output_prim)q->output_prim, &sink,
+               tg_emit_point, tg_emit_index);
+  switch (q->domain) {
+  case LGPU_TG_DOMAIN_QUAD:
+    lgpu_tg_tessellate_quad(&tg, q->factors[0], q->factors[1],
+                            q->factors[2], q->factors[3], q->factors[4],
+                            q->factors[5]);
+    break;
+  case LGPU_TG_DOMAIN_TRI:
+    lgpu_tg_tessellate_tri(&tg, q->factors[0], q->factors[1],
+                           q->factors[2], q->factors[4]);
+    break;
+  default: /* isoline: outer[0] density, outer[1] detail */
+    lgpu_tg_tessellate_isoline(&tg, q->factors[0], q->factors[1]);
+    break;
+  }
+
+  res.n_points = (uint32_t)tg.m_NumPoints;
+  res.n_indices = (uint32_t)tg.m_NumIndices;
+  if (tg.m_Error ||
+      sink.n_points != res.n_points || sink.n_indices != res.n_indices)
+    res.status = LGPU_TG_STATUS_CORE_ERROR;
+  else if (sink.overflow)
+    res.status = LGPU_TG_STATUS_OVERFLOW;
+  if (res.status != LGPU_TG_STATUS_OK)
+    stat_inc(LGPU_STAT_ERR);
+  lgpu_bus_write(LGPU_BUS_GPU, q->result_off, &res, sizeof(res));
+  lgpu_bus_fence();
+  stat_inc(LGPU_STAT_REQ);
+  stat_add(LGPU_STAT_ITEMS, res.n_points);
+  stat_add(LGPU_STAT_TILES, res.n_indices); /* TG: indices generated */
+}
+
+int main(int argc, char **argv) {
+  if (argc < 3 || argc > 4) {
+    LGPU_ERR("usage: lgpu_tg <gpu_space> <regfile> [slice]\n");
+    return 2;
+  }
+  const unsigned slice = argc == 4 ? (unsigned)atoi(argv[3]) : 0;
+  lgpu_bus_init(LGPU_BUS_MAP_GPU | LGPU_BUS_MAP_REG, NULL, argv[1], argv[2]);
+  lgpu_bus_watch_set_self(LGPU_BLK_TG);
+  stats_off = LGPU_GPU_OFF_STATS + 128 * LGPU_BLK_TG;
+  const uint64_t ring_off = LGPU_GPU_OFF_Q_TG;
+  const uint64_t slots_base = ring_off + sizeof(struct lgpu_ring_hdr);
+
+  lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_TG + 4, 1);
+  LGPU_LOG(GEOM, "lgpu_tg: ready (slice %u)\n", slice);
+  for (;;) {
+    uint32_t tail = lgpu_bus_rd32(
+        LGPU_BUS_GPU, ring_off + offsetof(struct lgpu_ring_hdr, tail));
+    uint32_t head = lgpu_bus_rd32(
+        LGPU_BUS_GPU, ring_off + offsetof(struct lgpu_ring_hdr, head));
+    if (tail == head) {
+      lgpu_bus_watch_wait(LGPU_WATCH_MASK(LGPU_WATCH_TG_QTG));
+      continue;
+    }
+    uint32_t n_entries = lgpu_bus_rd32(
+        LGPU_BUS_GPU, ring_off + offsetof(struct lgpu_ring_hdr, n_entries));
+    if (n_entries == 0 || n_entries > LGPU_TG_RING_N) {
+      LGPU_ERR("lgpu_tg: bad ring n_entries %u\n", n_entries);
+      lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_TG + 4, 0xDEAD);
+      return 1;
+    }
+    struct lgpu_tg_req q;
+    lgpu_bus_read(LGPU_BUS_GPU,
+                  slots_base + (uint64_t)(tail % n_entries) * sizeof(q), &q,
+                  sizeof(q));
+    lgpu_bus_fence();
+    lgpu_bus_wr32(LGPU_BUS_GPU,
+                  ring_off + offsetof(struct lgpu_ring_hdr, tail), tail + 1);
+    do_job(&q);
+    /* Completion for the firmware's poll: the job seq, posted
+     * after the result record is fenced into GPU memory. A bad
+     * job completes the same way; its status is in the record. */
+    lgpu_bus_reg_wr(LGPU_REG_BLOCK_DB + 8 * LGPU_BLK_TG + 4, q.seq);
+  }
+  return 0;
+}

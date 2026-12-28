@@ -641,8 +641,9 @@ and shared memory is the patch's SLM buffer); GS lanes are the
 input primitives of one draw-stage call (at most 4, one call per
 GS invocation, so `gl_InvocationID` is uniform per call and rides
 the a3 state record's invocation word; `gl_PrimitiveID` is the
-per-lane `lgpu.primid` CSR). The tessellator is
-host fixed-function. TES/TCS/GS outputs are ordinary stores to the
+per-lane `lgpu.primid` CSR). The tessellator is TG, the dedicated scalar fixed-function
+generator per slice (ADR-0016); TES lanes consume its streamed
+domain points. TES/TCS/GS outputs are ordinary stores to the
 output record/array (§5.4 precedent — no export instruction);
 GS emit/end-primitive are shim memory carriage on the a3 state
 record (emit copies the current-vertex record into the per-lane
@@ -680,7 +681,7 @@ TES/TCS/GS/MESH/TASK param blocks reuse the CS/VS 484-word layout
 word-for-word under per-stage constants (`PARAM_<stage>_*` in
 `lgpu_isa.py`); the one tail exception is TES, whose block appends
 the patch tessellation levels at words 484–489 (outer 4, inner 2,
-f32 — the levels the host tessellator consumed for this patch).
+f32 — the levels TG consumed for this patch).
 
 The **param block** is a driver-built, read-only memory object
 (uniforms, descriptor handles, push constants); its layout is a
