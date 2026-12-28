@@ -179,17 +179,17 @@ static int exec_req(const struct lgpu_tex_req *rq,
   // grouped by (image entry, sampler entry); one resources struct
   // per group; 8-lane blocks.
   struct grp { uint32_t img, samp, lanes; lp_lgpu_sample_fn fn;
-               struct lp_jit_resources res; };
+               void *ref; struct lp_jit_resources res; };
   static struct grp groups[32];
   unsigned ng = 0;
   for (unsigned l = 0; l < 32; l++) {
     if (!(part & (1u << l))) continue;
     const uint64_t ih = rq->img_handle[l];
-    if (ih % 32 || ih + 32 > rq->img_table_bytes) return LGPU_TEX_FAULT;
+    if (ih % 32 || ih + 32 > rq->img_table_bytes) goto fault;
     uint64_t sh = 0;
     if (!is_fetch) {
       sh = rq->samp_handle[l];
-      if (sh % 16 || sh + 16 > rq->samp_table_bytes) return LGPU_TEX_FAULT;
+      if (sh % 16 || sh + 16 > rq->samp_table_bytes) goto fault;
     }
     unsigned g;
     for (g = 0; g < ng; g++)
@@ -198,11 +198,11 @@ static int exec_req(const struct lgpu_tex_req *rq,
     if (g == ng) {
       const struct lgpu_img_desc *d0 =
           (const struct lgpu_img_desc *)(GPU(rq->img_table_off) + ih);
-      if (!d0->levels || d0->levels > 16) return LGPU_TEX_FAULT;
+      if (!d0->levels || d0->levels > 16) goto fault;
       if (ih + (uint64_t)d0->levels * 32 > rq->img_table_bytes)
-        return LGPU_TEX_FAULT;
+        goto fault;
       const enum pipe_format pf = pipe_fmt(d0->format);
-      if (pf == PIPE_FORMAT_NONE) return LGPU_TEX_FAULT;
+      if (pf == PIPE_FORMAT_NONE) goto fault;
       struct pipe_resource res;
       memset(&res, 0, sizeof(res));
       res.target = (enum pipe_texture_target)d0->target;
@@ -268,8 +268,11 @@ static int exec_req(const struct lgpu_tex_req *rq,
       groups[g].img = (uint32_t)(ih / 32);
       groups[g].samp = (uint32_t)(sh / 16);
       groups[g].lanes = 0;
-      groups[g].fn = lp_lgpu_tex_get_fn(&ts, &ss, key, 0, 0);
-      if (!groups[g].fn) return LGPU_TEX_FAULT;
+      /* Refcounted fn cache (mesa RFI cut): hold the reference
+       * until the group has executed, then put it below. */
+      groups[g].fn = lp_lgpu_tex_get_fn_ref(&ts, &ss, key, 0, 0,
+                                            &groups[g].ref);
+      if (!groups[g].fn) goto fault;
       memset(&groups[g].res, 0, sizeof(groups[g].res));
       groups[g].res.textures[0] = jt;
       groups[g].res.samplers[0] = js;
@@ -315,7 +318,13 @@ static int exec_req(const struct lgpu_tex_req *rq,
       }
     }
   }
+  for (unsigned g = 0; g < ng; g++)
+    lp_lgpu_tex_put_fn_ref(groups[g].ref);
   return LGPU_TEX_OK;
+fault:
+  for (unsigned g = 0; g < ng; g++)
+    lp_lgpu_tex_put_fn_ref(groups[g].ref);
+  return LGPU_TEX_FAULT;
 }
 
 int main(int argc, char **argv) {

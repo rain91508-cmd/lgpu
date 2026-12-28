@@ -122,3 +122,43 @@ dEQP-VK.geometry.
 dEQP-VK.sparse_resources.
 dEQP-VK.dgc.
 dEQP-VK.fragment_shader_interlock.
+
+#
+# NIS admission (2026-12-28, census + integration record
+# docs/records/nis-admit-2026-12-28.md): the remaining
+# NOT-IN-SCOPE-YET groups join the tranche, 249,658 mustpass
+# cases, so NOT-IN-SCOPE-YET goes to 0 and every mustpass case
+# is ledgered. The census tranche-18 lavapipe-unsupported-
+# extension set (246,718: fragment_shading_rate 110,363,
+# cooperative_vector 53,562, wsi 35,481,
+# fragment_shading_barycentric 20,991, data_graph 10,176,
+# video 9,301, protected_memory 6,000, tensor 844) sampled
+# 2,592 hash-within-cell cases with exhaustive periodic-
+# component coverage: NotSupported in both arms, translated 0,
+# declined 0. The small groups ran their full populations in
+# both arms: graphicsfuzz 757 executed Pass / declined 0
+# (after the overshift-amount mask at translator emission;
+# the one census divergence, cov-fold-shift-gte32, retired),
+# image_processing 611 and drm_format_modifiers 1,572
+# NotSupported in both arms. Feature advertisement is not
+# widened: the NotSupported mass is correct unadvertised-
+# extension behaviour. 4 graphicsfuzz cases match
+# mesa-lvp-skips.txt, so skipped-by-curation 75 -> 79 and the
+# executed tranche grows by 249,654. Expected ledger movement
+# at recount: UNSUPPORTED-FEATURE +248,901 (246,718 + 2,183),
+# PASS-ON-LGPU +753 executed graphicsfuzz, SKIPPED-BY-CURATION
+# +4, NOT-IN-SCOPE-YET 249,658 -> 0. These groups are NOT
+# strict: baselines/strict-groups.txt keeps its 35 entries; a
+# group joins strict only when a recount proves it at zero
+# declines (strict-per-group policy).
+dEQP-VK.fragment_shading_rate.
+dEQP-VK.cooperative_vector.
+dEQP-VK.wsi.
+dEQP-VK.fragment_shading_barycentric.
+dEQP-VK.data_graph.
+dEQP-VK.video.
+dEQP-VK.protected_memory.
+dEQP-VK.tensor.
+dEQP-VK.graphicsfuzz.
+dEQP-VK.image_processing.
+dEQP-VK.drm_format_modifiers.
