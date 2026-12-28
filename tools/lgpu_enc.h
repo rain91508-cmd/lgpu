@@ -427,4 +427,18 @@
 #define LGPU_SETRECON_BREAK_XFAR_FUNCT7 0x0Eu
 #define LGPU_SETRECON_CONTINUE_XFAR_FUNCT7 0x0Fu
 
+/* setrecon.wide (D-ISA-14 amendment, pinned 2026-12-27):
+ * fourth reach tier, two words. setrecon.wide.hi (f7=0x13)
+ * arms pending-hi with imm18 = offset[35:18] (sign-extended);
+ * the following setrecon.wide/.break.wide/.continue.wide
+ * (f7=0x14/0x15/0x16) consumes it with imm18 = offset[17:0].
+ * Both words use the .far imm split; the signed 36-bit byte
+ * offset is relative to the consumer word's PC. Emitted only
+ * when no single-word tier reaches, so existing programs
+ * keep their encodings byte-identical. */
+#define LGPU_SETRECON_WIDE_HI_FUNCT7 0x13u
+#define LGPU_SETRECON_WIDE_FUNCT7 0x14u
+#define LGPU_SETRECON_BREAK_WIDE_FUNCT7 0x15u
+#define LGPU_SETRECON_CONTINUE_WIDE_FUNCT7 0x16u
+
 #endif /* LGPU_ENC_H */

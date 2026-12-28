@@ -335,6 +335,27 @@ SETRECON_XFAR_FUNCT7 = 0x0D
 SETRECON_BREAK_XFAR_FUNCT7 = 0x0E
 SETRECON_CONTINUE_XFAR_FUNCT7 = 0x0F
 
+# setrecon.wide (custom-0): fourth reach tier, D-ISA-14 amendment
+# pinned 2026-12-27 (fallback311 RT family). Two words: a
+# setrecon.wide.hi word (funct7 0x13) arms the executor's pending-hi
+# state with imm18 = offset[35:18] (sign-extended), and the
+# immediately following setrecon.wide / .break.wide /
+# .continue.wide word (funct7 0x14/0x15/0x16) consumes it with
+# imm18 = offset[17:0]; both words use the .far imm split
+# (imm[12:0] in bits [24:12], imm[17:13] in bits [11:7]). The
+# signed 36-bit byte offset is relative to the consumer word's PC,
+# range -(2**35)..2**35-4 step 4. The consumer clears pending-hi;
+# pending-hi is 0 at program start and is preserved across warp
+# slice suspend/resume. Encoders emit the pair only when no
+# single-word tier reaches (the translator's retry path), so every
+# previously encodable program is bit-identical; old decoders fault
+# cleanly on funct7 0x13..0x16 (previously unallocated in custom-0:
+# 0x10..0x12 are fence.acq/rel/acqrel) rather than misdecoding.
+SETRECON_WIDE_HI_FUNCT7 = 0x13
+SETRECON_WIDE_FUNCT7 = 0x14
+SETRECON_BREAK_WIDE_FUNCT7 = 0x15
+SETRECON_CONTINUE_WIDE_FUNCT7 = 0x16
+
 # kill / endpgm (custom-0): R-type layout, rs1/rs2/rd = 0.
 # funct7 = 0x03, funct3 selects: 0 = kill, 1 = endpgm.
 MASKCTL_FUNCT7 = 0x03
@@ -419,11 +440,33 @@ def enc_setrecon_xfar(offset):
             | (((imm18 >> 13) & 0x1F) << 7) | OP_CUSTOM0)
 
 
+def enc_setrecon_wide(offset, kind="merge"):
+    """setrecon.wide pair: signed byte offset relative to the
+    consumer (second) word's PC, -(2**35)..2**35-4, multiple of 4.
+    kind is "merge", "break" or "continue". Returns (hi_word,
+    consumer_word); the pair must be emitted adjacently."""
+    if offset % 4 or not -(2**35) <= offset <= 2**35 - 4:
+        raise ValueError("setrecon.wide offset out of range: %r" % (offset,))
+    f7 = {"merge": SETRECON_WIDE_FUNCT7,
+          "break": SETRECON_BREAK_WIDE_FUNCT7,
+          "continue": SETRECON_CONTINUE_WIDE_FUNCT7}[kind]
+    hi = (offset >> 18) & 0x3FFFF
+    lo = offset & 0x3FFFF
+    return ((SETRECON_WIDE_HI_FUNCT7 << 25) | ((hi & 0x1FFF) << 12)
+            | (((hi >> 13) & 0x1F) << 7) | OP_CUSTOM0,
+            (f7 << 25) | ((lo & 0x1FFF) << 12)
+            | (((lo >> 13) & 0x1F) << 7) | OP_CUSTOM0)
+
+
 def decode_setrecon(word):
     """Decode a setrecon / setrecon.far word. Returns a dict with
     mnemonic and the signed byte offset, or None if the word is not
     a setrecon form (custom-0 with funct7 0x00/0x04 merge,
-    0x09/0x0B/0x0E break, 0x0A/0x0C/0x0F continue)."""
+    0x09/0x0B/0x0E break, 0x0A/0x0C/0x0F continue). The wide
+    pair decodes per word: setrecon.wide.hi returns offset_hi
+    (sign-extended imm18) and a wide consumer returns offset_lo
+    (unsigned imm18); the full offset is (offset_hi << 18) |
+    offset_lo, relative to the consumer word's PC."""
     if (word & 0x7F) != OP_CUSTOM0:
         return None
     funct7 = (word >> 25) & 0x7F
@@ -457,6 +500,21 @@ def decode_setrecon(word):
                              SETRECON_CONTINUE_XFAR_FUNCT7:
                                  "setrecon.continue.xfar"}[funct7],
                 "funct7": funct7, "offset": off << 2}
+    if funct7 == SETRECON_WIDE_HI_FUNCT7:
+        off = (((word >> 12) & 0x1FFF) | (((word >> 7) & 0x1F) << 13))
+        if off >= 0x20000:
+            off -= 0x40000
+        return {"mnemonic": "setrecon.wide.hi", "funct7": funct7,
+                "offset_hi": off}
+    if funct7 in (SETRECON_WIDE_FUNCT7, SETRECON_BREAK_WIDE_FUNCT7,
+                  SETRECON_CONTINUE_WIDE_FUNCT7):
+        off = (((word >> 12) & 0x1FFF) | (((word >> 7) & 0x1F) << 13))
+        return {"mnemonic": {SETRECON_WIDE_FUNCT7: "setrecon.wide",
+                             SETRECON_BREAK_WIDE_FUNCT7:
+                                 "setrecon.break.wide",
+                             SETRECON_CONTINUE_WIDE_FUNCT7:
+                                 "setrecon.continue.wide"}[funct7],
+                "funct7": funct7, "offset_lo": off}
     if funct7 in (SETRECON_BREAK_FAR_FUNCT7,
                   SETRECON_CONTINUE_FAR_FUNCT7):
         off = (((word >> 12) & 0x1FFF) | (((word >> 7) & 0x1F) << 13))

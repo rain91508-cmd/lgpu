@@ -215,6 +215,7 @@ lanes in (current exec mask ∩ member mask argument).
 | `setrecon target` | **Reconvergence marker** (SSY analogue). Declares that the reconvergence point of the next divergent branch executed by this warp is `target` (a code address, assembler-resolved label). Must dominate the branch it serves and name its immediate post-dominator. The hardware pushes {restore mask, `target`} when that branch diverges. A `setrecon` whose branch turns out uniform is a no-op. The compiler must emit `setrecon` before every potentially divergent branch (ABI obligation, §9); a divergent branch with no live `setrecon` reconverges at warp end (defined, but a compiler bug in practice). |
 | `setrecon.far target` | **Wide-reach form of `setrecon`** (adopted 2026-11-29, D-ISA-14). Identical semantics; only the target offset field is wider (18 bits, §8), for shaders whose reconvergence point sits beyond the base form's ±4 KiB reach (large shaders — the S5 fractal FS is ~78 KiB). Encoders must emit the base form whenever its offset fits and `setrecon.far` only when it cannot reach; decoders accept both. |
 | `setrecon.xfar target` | **Third reach tier of `setrecon`** (D-ISA-14 amendment, pinned 2026-12-27). Identical semantics and the `setrecon.far` split layout, but the 18-bit field is a signed **word** offset (byte offset >> 2), range −524288..524284 step 4 — the `.far` family already requires 4-byte-aligned targets, so scaling loses nothing. Encoders must emit the narrowest form that reaches (base, then `.far`, then `.xfar`), so every previously encodable program is bit-identical; decoders accept all tiers, and an older decoder faults cleanly on the new funct7 values rather than misdecoding. `.break.xfar` / `.continue.xfar` companions mirror the escape forms. |
+| `setrecon.wide target` | **Fourth reach tier of `setrecon`** (D-ISA-14 amendment, pinned 2026-12-27). Two words: `setrecon.wide.hi` arms the executor pending-hi state with `offset[35:18]` (sign-extended imm18, `.far` split layout), and the immediately following `setrecon.wide` / `.break.wide` / `.continue.wide` consumes it with `offset[17:0]`, forming a signed 36-bit byte offset relative to the consumer word's PC (range −2³⁵..2³⁵−4 step 4). Identical merge/escape semantics to the single-word tiers; the consumer clears pending-hi (0 at program start, preserved across warp slice suspend/resume). Encoders emit the pair only when no single-word tier reaches, so every previously encodable program is bit-identical; older decoders fault cleanly on the new funct7 values. |
 | `setrecon.break target` / `setrecon.continue target` | **Escape-point companions to `setrecon`** (pinned 2026-12-25, reconvergence maximal landing). A divergent branch inside a loop names, beside its merge reconvergence point, the loop exit (`break`) and the loop continue point (`continue`: the continue-construct block, else the header) its lanes may escape to; the companions follow the merge `setrecon`, which clears escape points armed for an earlier branch. Lanes arriving at an escape point park there until the remaining lanes reconverge at that point — a partial loop escape (arm lanes split between breaking out and falling through to the merge) reconverges with the deferred arm at the merge while the broken lanes rejoin only at the exit, and continued lanes rejoin at the continue point for the next iteration (or run it alone if every remaining lane breaks). The compiler emits both companions for every branch inside a loop, even when neither arm escapes, so the executor can tell deferred lanes still in the loop from a deferred arm outside it. Parked lanes are not subgroup participants (`groupmask` excludes them). Wide-reach `.far` forms mirror `setrecon.far`. |
 | `syncwarp rs1` | **Explicit convergence + ordering.** Participants = lanes named in `rs1` ∩ live lanes. Each participating lane waits until all participants have arrived, then all proceed with the exec mask restored to the participant set. Acts as an acquire+release fence among the participating lanes. This is the `bar.warp.sync` analogue; it is the *only* guaranteed reconvergence point other than a `setrecon` IPDOM. **Mask uniformity (D-ISA-8):** the `rs1` value must be identical in all participating lanes — a compiler obligation, discharged by construction (legal masks originate from `ballot`/`activemask`/`vote`, whose results agree across participants). If the values nevertheless differ, the value presented by the **lowest-numbered participating lane** defines the rendezvous (deterministic in FL/CL/RTL; not undefined behavior). |
 | `activemask rd` | `rd` = the warp's current execution mask (identical value in every active lane). |
@@ -517,6 +518,8 @@ the reservation, bit-level polish is Stage 2 work):
 | custom-0 | f7=0x0B / 0x0C | `setrecon.break.far` / `setrecon.continue.far` (18-bit target offset, `setrecon.far` layout) (pinned 2026-12-25) |
 | custom-0 | f7=0x0D | `setrecon.xfar` (18-bit signed word offset, `setrecon.far` layout; byte range −524288..524284) (D-ISA-14 amendment, pinned 2026-12-27) |
 | custom-0 | f7=0x0E / 0x0F | `setrecon.break.xfar` / `setrecon.continue.xfar` (word-offset layout as `setrecon.xfar`) (pinned 2026-12-27) |
+| custom-0 | f7=0x13 | `setrecon.wide.hi` (imm18 = offset[35:18], `setrecon.far` layout; arms pending-hi) (D-ISA-14 amendment, pinned 2026-12-27) |
+| custom-0 | f7=0x14 / 0x15 / 0x16 | `setrecon.wide` / `setrecon.break.wide` / `setrecon.continue.wide` (imm18 = offset[17:0]; signed 36-bit byte offset relative to the consumer PC) (pinned 2026-12-27) |
 | custom-0 | f7=0x10–0x12 | `fence.acq/rel/acqrel` (f3 = scope) |
 | custom-0 | f7=0x20–0x26 | `sfu.rcp/rsqrt/sqrt.approx/sin/cos/exp2/log2` (f-reg R-type) (funct3=0, rs2=0; pinned S5, E-S5-2) |
 | custom-1 | f7=(aux<<5)+0x03, f3=0x0–0x3 | `tex.sample`, `tex.sample.lod`, `tex.sample.bias`, `tex.gather` (pinned S3, E-S3-1) |
@@ -546,8 +549,18 @@ share these layouts: `setrecon.break` (f7=0x09) and
 layout with the field scaled by 4 — a signed word offset:
 `setrecon.xfar` (f7=0x0D), `setrecon.break.xfar` (f7=0x0E),
 `setrecon.continue.xfar` (f7=0x0F), byte range
-−524288..524284 step 4. Encoders choose the narrowest tier that
-reaches.
+−524288..524284 step 4. The fourth tier (D-ISA-14 amendment,
+pinned 2026-12-27) is two words: `setrecon.wide.hi` (f7=0x13)
+carries imm18 = offset[35:18] (sign-extended) in the `.far` split
+layout and arms the executor pending-hi state; the immediately
+following consumer — `setrecon.wide` (f7=0x14),
+`setrecon.break.wide` (f7=0x15) or `setrecon.continue.wide`
+(f7=0x16) — carries imm18 = offset[17:0] and clears pending-hi.
+The signed 36-bit byte offset is relative to the consumer word's
+PC, range −2³⁵..2³⁵−4 step 4; pending-hi is 0 at program start
+and preserved across warp slice suspend/resume. Encoders choose
+the narrowest tier that reaches; the wide pair is emitted only
+when no single-word tier can reach.
 
 SFU precision contract (**D-ISA-12**, PTX-form): the ISA publishes
 per-op error bounds, adopting PTX's documented `.approx` bounds —
@@ -843,6 +856,19 @@ base in `t1` from the VA map, §6):
   previously encodable program bit-identical; old decoders fault
   on the new funct7 values. Retires the descriptor-buffer
   multiple/push codegen declines (fixup offsets to 227,628).
+  *Amendment 2026-12-27 (fallback311 RT family):*
+  `setrecon.wide` two-word tier (f7=0x13 hi + 0x14/0x15/0x16
+  consumers, §5.1/§8) — fourth reach tier, signed 36-bit byte
+  offset relative to the consumer PC, for reconvergence points
+  past `.xfar` range (ray-query traversal in tessellation stages,
+  4096-shader RT dispatchers; text to ~1.5 MiB). Encoding-clean
+  and backward-compatible: funct7 0x13–0x16 were unallocated in
+  custom-0 (0x10–0x12 are fence), the pair is emitted only on
+  the translator retry path after a single-word reach decline,
+  so every previously encodable program is bit-identical, and
+  old decoders fault on the new funct7 values rather than
+  misdecoding. (D-ISA-15 is the earlier base pivot; this tier
+  amends D-ISA-14 like `.xfar`.)
 
 - **D-ISA-15** Base pivot + address space **RULED 2026-12-08
   (user)**, landed as Landing 1 (2026-12-12); design record
