@@ -256,8 +256,11 @@ tg_arena_begin(struct tg_arena *a, uint64_t base, uint32_t cap_indices) {
 
 /* Post one patch appending at the arena's next offset. The
  * caller fills domain/spacing/output/factors/points/result;
- * this stamps the arena descriptor and the append window
- * (expected_indices = the factor-derived count), dispatches,
+ * this stamps the arena descriptor, the append window
+ * (expected_indices = the factor-derived count), and the rate
+ * width (Q8.4/ADR-0018: LGPU_TG_WIDTH_DEFAULT points/cycle
+ * unless the caller set 1/2/4; coupled to SETUP bandwidth by
+ * width >= ceil(LGPU_SETUP_PRIMS_PER_CYCLE/2)), dispatches,
  * and advances next from the result's arena_next. Returns the
  * TG status, or -1 on dispatch timeout. */
 static int __attribute__((unused))
@@ -270,6 +273,8 @@ tg_dispatch_arena(struct tg_arena *a, struct lgpu_tg_req *q,
   q->arena_flags = LGPU_TG_ARENA_F_NO_ALLOCATE |
                    LGPU_TG_ARENA_F_EVICT_FIRST |
                    LGPU_TG_ARENA_F_READ_ONCE_DROP;
+  if (q->width == 0)
+    q->width = LGPU_TG_WIDTH_DEFAULT;
   if (tg_dispatch(q) != 0) return -1;
   const struct lgpu_tg_result *res =
       (const struct lgpu_tg_result *)GPU(q->result_off);

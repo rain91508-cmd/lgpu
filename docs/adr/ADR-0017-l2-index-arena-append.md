@@ -93,9 +93,10 @@ blocks/checker/tg_diff.py (arena/FIFO/PA-readback gate).
 ADR-0016 (the TG this carriage serves; its Q8.2 gap closes
 here). Records: tessellator-pricing-2026-12-28.md (priced
 options), tessellator-2026-12-28.md (Q8.1 landing, Q8.2
-pose), tessellator-q82-2026-12-28.md (this landing). Queue
-Q8 stays open for Q8.4 (rate provisioning, next live grill)
-and Q8.5 (exactness contract); Q8.3 was answered by the
+pose), tessellator-q82-2026-12-28.md (this landing).
+ADR-0018 (Q8.4 TG width parameter) feeds this carriage with
+index beats; the FIFO/arena form is unchanged. Queue Q8
+stays open for Q8.5 (exactness contract); Q8.3 was answered by the
 Q8.1 landing (mesa shim replaced) and is marked answered,
 not separately ruled.
 
@@ -105,8 +106,8 @@ None. Extends ADR-0016; no ruled text replaced.
 
 ## Gaps
 
-Q8.4 rate provisioning beyond scalar, Q8.5 exactness
-contract. Block-pipeline draw integration (TCS→TG→TES,
+Q8.5 exactness contract (Q8.4 rate provisioning closed by
+ADR-0018). Block-pipeline draw integration (TCS→TG→TES,
 arena→PA in the geometry front-end block) waits on TCS/TES
 SH dispatch forms; the arena format, TG append path,
 firmware dispatch/cursor forms, and gate landed ahead of it.

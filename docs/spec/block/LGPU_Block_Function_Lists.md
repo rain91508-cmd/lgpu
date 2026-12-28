@@ -288,8 +288,11 @@ entries here.
 2. Tessellation subdivision generation (HW §3.1, ADR-0016):
    the TG block (`blocks/geom/lgpu_tg.c`, own process per
    slice form) consumes per-patch jobs on Q_TG (ring +
-   doorbell, firmware polls status), runs the scalar FXP
-   15.16 core (`lgpu_tg_core.h`), streams points (8 B) into
+   doorbell, firmware polls status), runs the FXP 15.16
+   core (`lgpu_tg_core.h`) at the job's rate width
+   (1/2/4 points/cycle, default 2; ADR-0018 Q8.4 ruled (b),
+   beat emit, result width/beat/cycle fields), streams
+   points (8 B) into
    the job buffer, and appends indices (2 B u16) through
    the 64-index staging FIFO into the per-draw L2 index
    arena (ADR-0017, Q8.2 ruled (a): monotonic append,
@@ -297,8 +300,10 @@ entries here.
    offset in the job, arena_next/written/flushes in the
    result record). Exercised by the TG gate
    (`checker/tg_diff.py`, in the M5 chain): bit-exact vs
-   the host generator over 672 jobs plus multi-patch arena
-   append, FIFO boundaries, and PA sequential read-back.
+   the host generator over 672 jobs at each width 1/2/4
+   (plus width-0 default form, beat/cycle fields asserted)
+   plus multi-patch arena append, FIFO boundaries, and PA
+   sequential read-back.
    No tessellating draw packet in the block subset yet (SH
    dispatch is VS/FS); TCS→TG→TES draw integration waits on
    TCS/TES dispatch forms.

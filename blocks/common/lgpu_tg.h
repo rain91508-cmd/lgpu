@@ -1,6 +1,6 @@
 /* lgpu_tg.h -- TG (tessellation generator) block formats, Q8.1 /
- * ADR-0016: dedicated scalar TG per slice; Q8.2 / ADR-0017:
- * L2 index arena append.
+ * ADR-0016: dedicated TG per slice; Q8.2 / ADR-0017: L2 index
+ * arena append; Q8.4 / ADR-0018: rate width parameter.
  *
  * TG sits in the slice Geometry Front-End between TCS and TES
  * (HW architecture section 3.1). The firmware posts one job per
@@ -40,6 +40,26 @@
  * append offset, indices_off + indices_written), and the
  * staging-FIFO flush count.
  *
+ * Rate width (Q8.4 ruled (b), ADR-0018): TG generation width is
+ * parameterizable, 1/2/4 points/cycle, default
+ * LGPU_TG_WIDTH_DEFAULT (2). The request carries the width
+ * (0 = default; other values BAD_REQ); points emit in beats of
+ * up to width points, indices in beats of up to 6*width (the
+ * stitch sequencer issues 2*width triangles/cycle, trailing
+ * point placement so the streams overlap). Beats slice the
+ * scalar stream consecutively: stream content/order identical
+ * at every width. The result reports the width used, the point
+ * and index beat counts, and generation cycles
+ * (max(point beats, index beats)). Coupled knob: SETUP
+ * bandwidth LGPU_SETUP_PRIMS_PER_CYCLE (primitives/cycle,
+ * default 1) -- TG produces ~2 primitives per generated point
+ * at high levels, so the coupling rule width >=
+ * ceil(SETUP_PRIMS_PER_CYCLE / 2) keeps TG from bottlenecking
+ * geometry if SETUP widens past 1 primitive/cycle (width 2
+ * covers SETUP 4, width 4 covers SETUP 8). SETUP widening
+ * itself is not landed here; the parameter and the coupling
+ * rule are.
+ *
  * Mode encodings are the TG core's (blocks/geom/lgpu_tg_core.h):
  * spacing is the partitioning enum (0 integer/equal, 1 pow2,
  * 2 fractional-odd, 3 fractional-even), output_prim 0 point,
@@ -70,6 +90,15 @@
  * It is not index storage: full FIFOs flush sequentially to
  * the arena, the tail flushes at job end (ADR-0017). */
 #define LGPU_TG_FIFO_DEPTH 64u
+/* Rate parameters (Q8.4/ADR-0018), the coupled geometry
+ * front-end knobs. TG width: points/cycle, 1/2/4 (core pins
+ * the same default/max in lgpu_tg_core.h). SETUP bandwidth:
+ * primitives/cycle. Coupling: width >= ceil(SETUP/2). */
+#ifndef LGPU_TG_WIDTH_DEFAULT
+#define LGPU_TG_WIDTH_DEFAULT 2
+#endif
+#define LGPU_TG_WIDTH_MAX 4
+#define LGPU_SETUP_PRIMS_PER_CYCLE 1u
 /* Arena cache-policy flags (request arena_flags). The index
  * stream has no reuse, so it must not allocate in or pollute
  * the texture/slice caches: writes are no-allocate and
@@ -104,7 +133,7 @@ struct lgpu_tg_req {
   uint32_t domain;      /* enum lgpu_tg_domain */
   uint32_t spacing;     /* core partitioning enum */
   uint32_t output_prim; /* core output-prim enum */
-  uint32_t reserved0;
+  uint32_t width;       /* points/cycle 1/2/4; 0 = default */
   uint32_t factors[6];  /* f32 bits: outer[4], inner[2] */
   uint64_t points_off;  /* GPU offset, LGPU_TG_POINT_BYTES/point */
   uint32_t points_cap;  /* capacity in points */
@@ -130,7 +159,11 @@ struct lgpu_tg_result {
   uint32_t arena_next;     /* next append offset, indices */
   uint32_t indices_written; /* appended to the arena */
   uint32_t fifo_flushes;   /* staging-FIFO flushes (full + tail) */
-  uint32_t reserved[8];
+  uint32_t width;          /* generation width used (Q8.4) */
+  uint32_t point_beats;    /* point beats emitted */
+  uint32_t index_beats;    /* index beats emitted */
+  uint32_t cycles;         /* generation cycles: max(beats) */
+  uint32_t reserved[4];
 }; /* 64 bytes */
 _Static_assert(sizeof(struct lgpu_tg_result) == 64, "tg result size");
 

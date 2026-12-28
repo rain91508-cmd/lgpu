@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""tg_diff.py -- TG gate (ADR-0016/0017): the lgpu_tg block vs the
+"""tg_diff.py -- TG gate (ADR-0016/0017/0018): the lgpu_tg block vs the
 host generator, bit-exact, through the real block interface.
 
 The checker plays the firmware's producer role (the
@@ -34,7 +34,14 @@ bad cache policy -> BAD_REQ with nothing written, generation
 past the window -> OVERFLOW), and a PA-side sequential
 reader form (prefetch-lookahead chunk reads, primitive
 formation, global binning counts) whose stream equals the
-oracle stream. The PA reader is a checker form of the
+oracle stream. Width checks (Q8.4, ADR-0018): the full
+672-job differential runs at each generation width 1/2/4
+points/cycle (plus the width-0 default form), bit-exact
+against the scalar oracle at every width, with result
+width/point-beat/index-beat/cycle fields asserted
+(beats = ceil(count / width), index beats at 6*width,
+cycles = max of the two); a bad width is BAD_REQ. The PA
+reader is a checker form of the
 consumption contract, not a PA block: PA lives inside the
 geometry front-end block and tessellating-draw integration
 waits on TCS/TES dispatch forms (named boundary).
@@ -61,6 +68,7 @@ OFF_INDICES = 0x2A10000
 OFF_RESULT = 0x2A20000
 OFF_ARENA = 0x2A30000    # per-draw L2 index arena (Q8.2)
 FIFO_DEPTH = 64          # LGPU_TG_FIFO_DEPTH indices (128 B)
+WIDTH_DEFAULT = 2        # LGPU_TG_WIDTH_DEFAULT points/cycle (Q8.4)
 ARENA_FLAGS = 0x1 | 0x2 | 0x4  # no-allocate|evict-first|read-once
 OFF_STATS = 0x2200000
 MAX_POINTS = 4225
@@ -178,7 +186,7 @@ class Tg:
     def post(self, seq, dom, spacing, outp, factors,
              points_cap=MAX_POINTS, indices_cap=MAX_INDICES,
              arena_base=OFF_INDICES, append_off=0, arena_cap=None,
-             arena_flags=ARENA_FLAGS):
+             arena_flags=ARENA_FLAGS, width=0):
         # Arena form (ADR-0017): indices_off is the append
         # offset within the arena (indices); the descriptor
         # carries base/capacity/cache policy. Default arena is
@@ -187,7 +195,7 @@ class Tg:
         if arena_cap is None:
             arena_cap = append_off + indices_cap
         req = struct.pack(
-            "<IIIIII6IQIIQIIQQII6I", 1, seq, dom, spacing, outp, 0,
+            "<IIIIII6IQIIQIIQQII6I", 1, seq, dom, spacing, outp, width,
             *factors, OFF_POINTS, points_cap, 0,
             append_off, indices_cap, 0, OFF_RESULT,
             arena_base, arena_cap, arena_flags, *([0] * 6))
@@ -202,9 +210,11 @@ class Tg:
         self.reg.flush()
         self.wait_status(seq)
         (magic, rseq, status, npts, nidx, arena_next, written,
-         flushes) = struct.unpack_from("<IIIIIIII", self.gpu,
-                                       OFF_RESULT)
-        return magic, rseq, status, npts, nidx, arena_next, written, flushes
+         flushes, rwidth, pbeats, ibeats,
+         cycles) = struct.unpack_from("<IIIIIIIIIIII", self.gpu,
+                                      OFF_RESULT)
+        return (magic, rseq, status, npts, nidx, arena_next, written,
+                flushes, rwidth, pbeats, ibeats, cycles)
 
     def read_points(self, n):
         return list(struct.unpack_from("<%dI" % (2 * n), self.gpu,
@@ -266,39 +276,60 @@ def main():
     tg = Tg(run_dir, blocks)
     seq = 100
     consumed = 0  # non-BAD_REQ jobs, for the stats counter
-    bad = 0
     maxpts = maxidx = 0
-    for (dom, spacing, outp, factors), (npts, nidx, pts, idx) in \
-            zip(job_list, oracle):
-        seq += 1
-        (magic, rseq, status, rnpts, rnidx, arena_next, written,
-         flushes) = tg.post(seq, dom, spacing, outp, factors)
-        consumed += status != 1
-        ok = (magic == 0x54475231 and rseq == seq and status == 0 and
-              rnpts == npts and rnidx == nidx and
-              arena_next == nidx and written == nidx and
-              flushes == (nidx + FIFO_DEPTH - 1) // FIFO_DEPTH and
-              tg.read_points(npts) == pts and
-              tg.read_indices(nidx) == idx)
-        maxpts = max(maxpts, npts)
-        maxidx = max(maxidx, nidx)
-        if not ok:
-            bad += 1
-            if bad <= 5:
-                print("job mismatch dom=%d spacing=%d out=%d factors=%s "
-                      "status=%d counts %d/%d vs oracle %d/%d" %
-                      (dom, spacing, outp,
-                       ["%08x" % x for x in factors], status, rnpts,
-                       rnidx, npts, nidx))
-    check("tg differential vs host generator bit-exact",
-          bad == 0, "%d jobs, max %d points / %d indices, %d bad" %
-          (len(job_list), maxpts, maxidx, bad))
+    # Q8.4: the full differential at each width 1/2/4, plus the
+    # width-0 request form (must resolve to the default).
+    for width in (1, 2, 4, 0):
+        eff = width or WIDTH_DEFAULT
+        bad = 0
+        for (dom, spacing, outp, factors), (npts, nidx, pts, idx) in \
+                zip(job_list, oracle):
+            seq += 1
+            (magic, rseq, status, rnpts, rnidx, arena_next, written,
+             flushes, rwidth, pbeats, ibeats,
+             cycles) = tg.post(seq, dom, spacing, outp, factors,
+                               width=width)
+            consumed += status != 1
+            exp_pb = (npts + eff - 1) // eff
+            exp_ib = (nidx + 6 * eff - 1) // (6 * eff)
+            ok = (magic == 0x54475231 and rseq == seq and status == 0 and
+                  rnpts == npts and rnidx == nidx and
+                  arena_next == nidx and written == nidx and
+                  flushes == (nidx + FIFO_DEPTH - 1) // FIFO_DEPTH and
+                  rwidth == eff and pbeats == exp_pb and
+                  ibeats == exp_ib and
+                  cycles == max(exp_pb, exp_ib) and
+                  tg.read_points(npts) == pts and
+                  tg.read_indices(nidx) == idx)
+            maxpts = max(maxpts, npts)
+            maxidx = max(maxidx, nidx)
+            if not ok:
+                bad += 1
+                if bad <= 5:
+                    print("job mismatch width=%d dom=%d spacing=%d "
+                          "out=%d factors=%s status=%d counts %d/%d vs "
+                          "oracle %d/%d beats %d/%d cycles %d" %
+                          (width, dom, spacing, outp,
+                           ["%08x" % x for x in factors], status, rnpts,
+                           rnidx, npts, nidx, pbeats, ibeats, cycles))
+        check("tg differential bit-exact at width %d%s" %
+              (eff, " (width-0 default form)" if width == 0 else ""),
+              bad == 0, "%d jobs, max %d points / %d indices, %d bad" %
+              (len(job_list), maxpts, maxidx, bad))
 
     # Protocol: bad domain completes with BAD_REQ.
     seq += 1
-    _, _, status, _, _, _, _, _ = tg.post(seq, 7, 0, 3, [fb(4)] * 6)
+    _, _, status, *_ = tg.post(seq, 7, 0, 3, [fb(4)] * 6)
     check("bad domain -> BAD_REQ, completion posted", status == 1,
           "status=%d" % status)
+
+    # Protocol (Q8.4): width outside {0,1,2,4} -> BAD_REQ.
+    for bad_width in (3, 5, 0xFFFFFFFF):
+        seq += 1
+        _, _, status, *_ = tg.post(seq, 0, 0, 3, [fb(4)] * 6,
+                                   width=bad_width)
+        check("bad width %d -> BAD_REQ" % bad_width, status == 1,
+              "status=%d" % status)
 
     # Protocol: capacity below generation -> OVERFLOW, sentinel
     # past the capacity untouched.
@@ -308,7 +339,7 @@ def main():
     tg.gpu.flush()
     seq += 1
     (_, _, status, npts, nidx, arena_next, written,
-     flushes) = tg.post(seq, 0, 0, 3, [fb(16)] * 6,
+     flushes, *_) = tg.post(seq, 0, 0, 3, [fb(16)] * 6,
                         points_cap=10, indices_cap=10)
     consumed += status != 1
     check("small capacity -> OVERFLOW with full counts",
@@ -344,7 +375,7 @@ def main():
             zip(draw, draw_oracle):
         seq += 1
         (_, _, status, rnpts, rnidx, arena_next, written,
-         flushes) = tg.post(seq, dom, spacing, outp, factors,
+         flushes, *_) = tg.post(seq, dom, spacing, outp, factors,
                             indices_cap=nidx, arena_base=OFF_ARENA,
                             append_off=append_off, arena_cap=arena_cap)
         consumed += status != 1
@@ -409,7 +440,7 @@ def main():
         tg.gpu.flush()
         seq += 1
         (_, _, status, _, nidx, arena_next, written,
-         flushes) = tg.post(seq, dom, spacing, outp, factors,
+         flushes, *_) = tg.post(seq, dom, spacing, outp, factors,
                             indices_cap=indices_cap,
                             arena_base=OFF_ARENA, append_off=0,
                             arena_cap=indices_cap)
@@ -447,7 +478,7 @@ def main():
     for name, kw in bad_cases:
         seq += 1
         (_, _, status, _, _, arena_next, written,
-         flushes) = tg.post(seq, 0, 0, 3, [fb(4)] * 6, **kw)
+         flushes, *_) = tg.post(seq, 0, 0, 3, [fb(4)] * 6, **kw)
         check("arena BAD_REQ: %s" % name,
               status == 1 and written == 0 and flushes == 0 and
               arena_next == kw["append_off"] and

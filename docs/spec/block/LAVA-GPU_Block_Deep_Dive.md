@@ -243,6 +243,18 @@ architecture is this rule applied 22 times.
   factors[6], patch id, topology/spacing mode}; staging FIFO
   (64 indices); arena descriptor {base, cap_indices, policy
   flags, append offset} per job.
+- **Rate width:** parameterizable 1/2/4 points/cycle, default 2
+  (ADR-0018, Q8.4 ruled (b) wider against the scalar
+  recommendation): width replicated point-placement lanes
+  (placement is pure per point), stitch sequencer unrolled to
+  issue 2*width triangles/cycle in ring order trailing
+  placement by a ring (streams overlap; cycles =
+  max(point beats, index beats)); beats of width points /
+  6*width indices slice the scalar stream consecutively, so
+  output is bit-identical at every width. Coupled knob: SETUP
+  bandwidth `LGPU_SETUP_PRIMS_PER_CYCLE` (default 1); coupling
+  width >= ceil(SETUP/2) — TG must not bottleneck if SETUP
+  widens past 1 primitive/cycle.
 
 ### PA — Primitive assembly, clip, cull · HW
 - **Lavapipe code:** `draw_pt_post_vs.c` (clipmask testing, clipping,

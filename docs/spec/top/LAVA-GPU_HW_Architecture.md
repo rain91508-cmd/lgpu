@@ -135,14 +135,18 @@ Sub-blocks, in stream order:
   half float, etc.) to FP32; emits vertex batches of `XVE_SIMD` (16).
   Post-shader **vertex cache**: small CAM keyed by vertex index,
   absorbs indexed-draw reuse before re-dispatching to a core.
-- **Tessellator (TG):** dedicated scalar fixed subdivision
+- **Tessellator (TG):** dedicated fixed subdivision
   generator between hull and domain shader execution (ADR-0016,
   Q8.1 ruled (a)): integer FXP 15.16 datapath (factor front-end,
   reciprocal-LUT point placement, ring stitch sequencer; no FP),
   24 B of factors per patch in, domain points streamed to TES
-  warp formation and indices toward PA at scalar rate
-  (1 point/cycle class, at/above the SETUP ceiling; trivial-TES
-  level-64 corner accepted under the rare-case rule). Sub-KB
+  warp formation and indices toward PA. Rate width is
+  parameterizable 1/2/4 points/cycle, default 2 (ADR-0018,
+  Q8.4 ruled (b) wider, against the scalar recommendation):
+  width replicated placement lanes, stitch sequencer issuing
+  2*width triangles/cycle in ring order trailing placement,
+  points/indices emitting in beats that slice the scalar
+  stream consecutively (bit-identical at every width). Sub-KB
   state per slice; worst-case buffers (4,225 points + 24,576
   indices at level 64) stream, never materialize. Index
   carriage is Q8.2 ruled (a) (ADR-0017): indices stream out
@@ -166,6 +170,12 @@ Sub-blocks, in stream order:
   equations, depth plane, and per-varying interpolation coefficients
   (a0, dadx, dady, 1/w plane); emits one **setup record** (§6.3) to the
   arena write port; computes the primitive's tile bounding box for BIN.
+  Bandwidth is the parameter `LGPU_SETUP_PRIMS_PER_CYCLE`
+  primitives/cycle (default 1, one unit per slice), coupled to
+  TG width (ADR-0018): TG produces ~2 primitives per generated
+  point, so TG width >= ceil(SETUP/2) keeps TG from
+  bottlenecking geometry if SETUP widens past 1 primitive/cycle
+  (width 2 covers SETUP 2, width 4 covers SETUP 4).
 - **Binning unit (BIN, write side):** appends one 32-bit bin entry
   (§6.3) per overlapped tile to that tile's bin list in the arena;
   registers completed tiles with the Tile Scheduler.

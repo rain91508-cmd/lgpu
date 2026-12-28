@@ -21,9 +21,10 @@
 #      terminate-on-first-hit, the quad's two triangles +
 #      diagonal, back-face, range and mask misses) (gate d).
 #   5. directed TG checker (checker/tg_diff.py): the TG block
-#      (ADR-0016 Q8.1, ADR-0017 Q8.2 L2 index arena append)
-#      vs the host CHWTessellator oracle, bit-exact over 672
-#      jobs (3 domains x 4 spacings x 4 output primitives x
+#      (ADR-0016 Q8.1, ADR-0017 Q8.2 L2 index arena append,
+#      ADR-0018 Q8.4 width 1/2/4) vs the host CHWTessellator
+#      oracle, bit-exact over 672 jobs at each width
+#      (3 domains x 4 spacings x 4 output primitives x
 #      directed factor sets incl. quad L=64 4225 points +
 #      24576 indices and culled patches), through the Q_TG
 #      ring / doorbell / status-poll form, plus multi-patch

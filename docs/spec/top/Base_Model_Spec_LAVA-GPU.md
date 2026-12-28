@@ -325,13 +325,18 @@ Each entry: **Maps to** (LAVA-GPU block and location) · **Function** ·
   chip-wide vertex pool.
 
 #### TG — Tessellation generator
-- **Maps to:** the dedicated scalar **tessellator** in the slice
+- **Maps to:** the dedicated **tessellator** in the slice
   geometry front-end, between TCS (hull) and TES (domain)
   execution on the Xe-cores (ADR-0016, Q8.1 ruled (a)).
 - **Function:** given per-patch tessellation factors, generate the
   subdivision grid (points/lines/triangles) and the parametric
   coordinates for each generated vertex; stream them to TES threads.
-  Scalar FXP 15.16 integer core; no FP datapath.
+  FXP 15.16 integer core; no FP datapath. Rate width
+  parameterizable 1/2/4 points/cycle, default 2 (ADR-0018,
+  Q8.4 ruled (b)): replicated placement lanes + stitch issue
+  at 2*width triangles/cycle, beat emit slicing the scalar
+  stream (bit-identical at every width), generation cycles
+  max(point beats, index beats).
 - **Interfaces:** patch factors (24 B, from the TCS output record)
   in → generated-point stream (parametric coords) to SH-V/TES,
   index stream through a 64-index (128 B) staging FIFO into
@@ -389,6 +394,10 @@ Each entry: **Maps to** (LAVA-GPU block and location) · **Function** ·
   downstream. LAVA-GPU provisions one setup unit per slice and scales it with
   `NUM_SLICES`; tiny-triangle workloads remain setup-bound by design
   honesty, as they are in llvmpipe (frontend thread) and in hardware.
+  Bandwidth parameter `LGPU_SETUP_PRIMS_PER_CYCLE` (default 1),
+  coupled to TG width (ADR-0018): width >= ceil(SETUP/2), so
+  widening SETUP past 1 primitive/cycle flips both parameters
+  and TG does not become the bottleneck.
 
 #### BIN — Tile binning
 - **Maps to:** the **binning function of the rasterizer complex**,

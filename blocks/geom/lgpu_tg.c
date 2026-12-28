@@ -1,6 +1,7 @@
-// lgpu_tg.c -- TG block: dedicated scalar tessellation generator
+// lgpu_tg.c -- TG block: dedicated tessellation generator
 // (Q8.1 ruled (a), ADR-0016; index carriage Q8.2 ruled (a),
-// ADR-0017). One instance per slice in the
+// ADR-0017; rate width Q8.4 ruled (b), ADR-0018). One
+// instance per slice in the
 // architecture; the block model launches one (slice id argv[3],
 // default 0).
 //
@@ -16,15 +17,21 @@
 // result record, and posts the job seq in its doorbell-status
 // word for the firmware to poll. No direct calls either way.
 //
-// The generator is the scalar FXP 15.16 core of
-// lgpu_tg_core.h -- integer datapath, reciprocal LUT, ring
-// stitch sequencer; factor clamp/ceil/parity are integer bit
-// work, so TG has no FP and links no SoftFloat. Scalar rate
-// form (1 point/cycle class, at/above the SETUP primitive
-// ceiling per the Q8 pricing); this model is functional, the
-// counters record points/indices generated. State is the core's
-// factor contexts + sequencer counters (sub-KB): points and
-// indices stream out, nothing materializes worst-case buffers.
+// The generator is the FXP 15.16 core of lgpu_tg_core.h --
+// integer datapath, reciprocal LUT, ring stitch sequencer;
+// factor clamp/ceil/parity are integer bit work, so TG has no
+// FP and links no SoftFloat. Rate width is parameterizable
+// 1/2/4 points/cycle (request width, 0 = default 2; Q8.4
+// ruled (b) against the scalar recommendation): points arrive
+// at the sink in beats of up to width, indices in beats of up
+// to 6*width, consecutive slices of the scalar stream, so
+// output is bit-identical at every width; the result reports
+// beat counts and generation cycles. This model is functional;
+// silicon replicates the point-placement lanes and unrolls
+// stitch issue to 2*width triangles/cycle (core header). State
+// is the core's factor contexts + sequencer counters (sub-KB):
+// points and indices stream out, nothing materializes
+// worst-case buffers.
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -89,35 +96,47 @@ static void tg_fifo_flush(struct tg_sink *s) {
   s->fifo_flushes++;
 }
 
-static void tg_emit_point(void *ctx, uint32_t u_bits, uint32_t v_bits) {
+/* Beat sinks (Q8.4): a beat is up to width points / 6*width
+ * indices, a consecutive slice of the scalar stream. Capacity
+ * is checked per element, exactly as the scalar form: a beat
+ * straddling the capacity writes its in-capacity prefix and
+ * flags overflow. */
+static void tg_emit_points(void *ctx, const uint32_t *uv, int n) {
   struct tg_sink *s = ctx;
-  if (s->n_points >= s->points_cap) {
-    s->overflow = 1;
-  } else {
-    uint32_t uv[2] = {u_bits, v_bits};
-    lgpu_bus_write(LGPU_BUS_GPU,
-                   s->points_off + (uint64_t)s->n_points * LGPU_TG_POINT_BYTES,
-                   uv, sizeof(uv));
+  for (int i = 0; i < n; i++) {
+    if (s->n_points >= s->points_cap) {
+      s->overflow = 1;
+    } else {
+      lgpu_bus_write(LGPU_BUS_GPU,
+                     s->points_off +
+                         (uint64_t)s->n_points * LGPU_TG_POINT_BYTES,
+                     uv + 2 * i, LGPU_TG_POINT_BYTES);
+    }
+    s->n_points++;
   }
-  s->n_points++;
 }
 
-static void tg_emit_index(void *ctx, uint32_t index) {
+static void tg_emit_indices(void *ctx, const uint32_t *indices, int n) {
   struct tg_sink *s = ctx;
-  if (s->n_indices >= s->indices_cap) {
-    s->overflow = 1;
-  } else {
-    s->fifo[s->fifo_n++] = (uint16_t)index;
-    if (s->fifo_n == LGPU_TG_FIFO_DEPTH)
-      tg_fifo_flush(s);
+  for (int i = 0; i < n; i++) {
+    if (s->n_indices >= s->indices_cap) {
+      s->overflow = 1;
+    } else {
+      s->fifo[s->fifo_n++] = (uint16_t)indices[i];
+      if (s->fifo_n == LGPU_TG_FIFO_DEPTH)
+        tg_fifo_flush(s);
+    }
+    s->n_indices++;
   }
-  s->n_indices++;
 }
 
 static int req_valid(const struct lgpu_tg_req *q) {
   if (q->type != 1 || q->domain > LGPU_TG_DOMAIN_ISOLINE ||
       q->spacing > LGPU_TG_PART_FRACTIONAL_EVEN ||
       q->output_prim > LGPU_TG_OUT_TRIANGLE_CCW)
+    return 0;
+  /* Rate width (Q8.4): 0 = default, else 1/2/4 points/cycle. */
+  if (q->width != 0 && q->width != 1 && q->width != 2 && q->width != 4)
     return 0;
   if (q->points_cap > LGPU_TG_MAX_POINTS ||
       q->indices_cap > LGPU_TG_MAX_INDICES)
@@ -174,8 +193,8 @@ static void do_job(const struct lgpu_tg_req *q) {
   sink.indices_cap = q->indices_cap;
   struct lgpu_tg tg;
   lgpu_tg_init(&tg, (enum lgpu_tg_partitioning)q->spacing,
-               (enum lgpu_tg_output_prim)q->output_prim, &sink,
-               tg_emit_point, tg_emit_index);
+               (enum lgpu_tg_output_prim)q->output_prim, (int)q->width,
+               &sink, tg_emit_points, tg_emit_indices);
   switch (q->domain) {
   case LGPU_TG_DOMAIN_QUAD:
     lgpu_tg_tessellate_quad(&tg, q->factors[0], q->factors[1],
@@ -191,6 +210,12 @@ static void do_job(const struct lgpu_tg_req *q) {
     break;
   }
 
+  res.width = (uint32_t)tg.m_Width;
+  res.point_beats = (uint32_t)tg.m_PointBeats +
+                    (tg.m_PointBeatN ? 1u : 0u);
+  res.index_beats = (uint32_t)tg.m_IndexBeats +
+                    (tg.m_IndexBeatN ? 1u : 0u);
+  res.cycles = (uint32_t)lgpu_tg_flush_beats(&tg);
   tg_fifo_flush(&sink); /* tail */
   res.n_points = (uint32_t)tg.m_NumPoints;
   res.n_indices = (uint32_t)tg.m_NumIndices;
