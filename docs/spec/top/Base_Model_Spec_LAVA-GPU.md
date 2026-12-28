@@ -147,7 +147,7 @@ nothing in the spec depends on those exact values.
 | `NUM_SLICES` | 5 | Render Slices per chip |
 | `CORES_PER_SLICE` | 4 | Xe-cores per slice |
 | `XVE_PER_CORE` | 8 | Vector engines per Xe-core |
-| `XVE_SIMD` | 16 | *Physical* SIMD width (lanes) of one XVE datapath. The architectural warp is 32 threads (ISA spec, D-ISA-10); a warp instruction executes in ⌈32 / `XVE_SIMD`⌉ = 2 passes at this default |
+| `XVE_SIMD` | 16 | *Physical* SIMD width (lanes) of one XVE datapath. The architectural warp is 32 threads (ISA section 1.2). a warp instruction executes in ⌈32 / `XVE_SIMD`⌉ = 2 passes at this default |
 | `THREADS_PER_XVE` | 8 | Hardware threads interleaved per XVE |
 | `SAMPLERS_PER_CORE` | 8 | Texture samplers per Xe-core |
 | `TEXCACHE_PER_CORE` | 32 KB | Texture cache per Xe-core |

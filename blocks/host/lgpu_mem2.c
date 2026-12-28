@@ -5,7 +5,7 @@
 //     Engine DMA jobs ONLY: shader bundle, vertex buffer, index
 //     buffer, the final command stream, the texture image with its
 //     full mip chain;
-//   - BUILD the pinned D-ISA-13 descriptor tables in GPU space:
+//   - BUILD the pinned ADR-0013 descriptor tables in GPU space:
 //     one image descriptor per mip level (lgpu_img_desc, our
 //     tightly-packed layout: row_stride = dim*4, img_stride =
 //     dim*dim*4, levels concatenated at TEXIMG) and the sampler

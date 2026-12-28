@@ -6,7 +6,7 @@ The 29,775-case suite (sfu_cases.h, seed 20261129 — the exact S5
 inputs and op words) is executed by the real lgpu_sh block binary:
 each op becomes a 5-instruction VS-stage bundle (lw, <sfu op>,
 mv, sw, endpgm) run as directed VS_DISPATCH2 tunnel
-dispatches, 32 cases per warp. Results are compared bit-for-bit against the D-ISA-12
+dispatches, 32 cases per warp. Results are compared bit-for-bit against the ADR-0012
 reference (tools/sfu_ref.py) with sfu_diff.py's exact grouping:
 in-domain, OUT-OF-DOMAIN (sin/cos |x| > pi, still compared), and
 REF-UNDEFINED (sfu_ref.py raises; tallied apart, excluded from

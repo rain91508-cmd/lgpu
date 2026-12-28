@@ -60,7 +60,7 @@
 // without traversal (the request's active_mask says which lanes are
 // live; the response's per-lane records are only meaningful there).
 #define LGPU_RT_RING_N 64u
-#define LGPU_WARP_LANES 32u  // architectural warp width (D-ISA-10)
+#define LGPU_WARP_LANES 32u  // architectural warp width (ADR-0010)
 
 struct lgpu_rt_lane_ray {
   float origin[3];

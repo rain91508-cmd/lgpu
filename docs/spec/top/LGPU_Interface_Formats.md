@@ -276,7 +276,7 @@ RAST's read side (HW §3.1/§3.2 split).
 
 ## 10. Descriptor tables + tex request/response (M2; async discipline M3)
 
-**Descriptor tables** (D-ISA-13; GPU space, built by MEM,
+**Descriptor tables** (ISA section 5.3. GPU space, built by MEM,
 consumed by TEX/SH from DRAM): image descriptor
 (`lgpu_img_desc`, 32 B, one entry per mip level: level texel
 base offset, row/img strides, dims, raw pipe format/target
@@ -433,12 +433,12 @@ not at all.
 | Format | Owner | Phase use |
 |---|---|---|
 | Command packets | HW §6.1 | the role §7's stream fills; the pinned packet set is the block form |
-| Descriptor entries | HW §6.2 | realized as §10's tables (D-ISA-13) |
+| Descriptor entries | HW §6.2 | realized as section 10 tables (ISA section 5.3) |
 | Setup records + bin entries | HW §6.3 | realized as §9's arena formats |
 | Page tables | HW §6.4 | **not produced in this phase** (MMU unmodelled, G2); MEM's function is derived/unexercised (function lists, MEM (9)) |
 | Image memory layout | HW §6.5 | texture/framebuffer regions follow it in shape (tightly packed rows at M2) |
 | BVH nodes | HW §6.6 | §12's layout, frozen from lvp and verified at M5 |
-| Descriptor tables + param block | ISA spec §9 (D-ISA-13/14) | param qword map: 0–3 tables, 4+slot handles, 36 FS const base, 52..67 FS SSBO bases, 68+ position coefficients |
+| Descriptor tables + param block | ISA section 9 | param word map: 0–3 tables, 4+slot handles, 36 FS const base, 52..67 FS SSBO bases, 68+ position coefficients |
 | Shader bundle | SW doc §3 | §6's forms |
 
 ## 15. Limitations and open format items (carried out of the phase)

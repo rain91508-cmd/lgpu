@@ -2,7 +2,7 @@
 
 This is the executable form of docs/spec/top/SFU_Algorithms.md: the ONE
 algorithm per SFU op that the FL model implements and CL/RTL must
-reproduce bit-for-bit (D-ISA-12). Every function takes and returns
+reproduce bit-for-bit (ADR-0012). Every function takes and returns
 an f32 bit pattern (int). Every arithmetic step is an f32 operation
 (IEEE-754 binary32, round-to-nearest-even, single-rounded fma)
 emulated exactly with fractions.Fraction: the exact rational result

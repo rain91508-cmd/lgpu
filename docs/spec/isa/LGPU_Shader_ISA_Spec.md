@@ -29,7 +29,7 @@ ABI obligations (§9), not hardware checks, unless stated otherwise.
    a narrower datapath executes one warp instruction over several
    cycles, lane-group by lane-group, with semantics defined per warp
    instruction and identical for any physical width (the AMD
-   wave64-on-wave32 precedent; D-ISA-10). The v1 model configuration
+   wave64-on-wave32 precedent). The v1 model configuration
    uses physical width 16 (base spec `XVE_SIMD`): two passes per
    warp instruction. An instruction takes effect only in
    lanes whose bit is set in the warp's **execution mask**; masked-off
@@ -89,8 +89,8 @@ the pin, this spec, and every executor.*
 | **A** | **Required, AMO subset** | AMO operations are the atomic primitive set (executed per §7). **LR/SC are excluded in v1**: a per-lane reservation under a shared warp PC has no clean meaning (lanes reserve independently but issue jointly; a failed SC in a subset re-opens divergence inside the retry loop), and neither PTX nor AMD exposes a load-linked primitive to shaders — both expose atomic *operations*. LR/SC encodings raise illegal-instruction in the shader environment. |
 | **Zacas** | **Required** | `AMOCAS.W` / `AMOCAS.D` (the .D form operates on an even–odd register pair) are the compare-and-swap primitives: the only 64-bit RMW with a standard encoding, and the mechanism the compiler's CAS retry loops for 64-bit and floating-point RMWs are built from (§5.5). |
 | **Zfinx** | **Required** | FP32 arithmetic including the FMA forms (`fmadd/fmsub/fnmadd/fnmsub`), executed on the **integer register file**: FP values are bit patterns in x-registers and there is no separate FP register file and no f↔x move instructions. FP32 is the graphics workhorse. Rounding follows the standard `fcsr` (which Zfinx retains); the default shader rounding mode is round-to-nearest-even, set at launch. |
-| **Zdinx (FP64)** | **Required (D-ISA-11)** | Standard RISC-V double precision, full stop — no profile — in even–odd register pairs. Support is architectural; *throughput* is an implementation parameter (an implementation may give FP64 a narrow, multi-cycle datapath, e.g. 1/16 rate). |
-| **Zhinx / Zhinxmin (FP16)** | **Required (D-ISA-11)** | Standard RISC-V scalar half precision, including converts to/from FP32/FP64, held in the low half of a 32-bit register (NaN-boxed per the Zhinx rules). **Packed `f16x2` forms are excluded** — no packed-half instruction group exists in Xlgpu; packed math, if ever wanted, is a future decision on throughput data. Throughput is an implementation parameter, as for FP64. |
+| **Zdinx (FP64)** | **Required** | Standard RISC-V double precision, full stop — no profile — in even–odd register pairs. Support is architectural; *throughput* is an implementation parameter (an implementation may give FP64 a narrow, multi-cycle datapath, e.g. 1/16 rate). |
+| **Zhinx / Zhinxmin (FP16)** | **Required** | Standard RISC-V scalar half precision, including converts to/from FP32/FP64, held in the low half of a 32-bit register (NaN-boxed per the Zhinx rules). **Packed `f16x2` forms are excluded** — no packed-half instruction group exists in Xlgpu; packed math, if ever wanted, is a future decision on throughput data. Throughput is an implementation parameter, as for FP64. |
 | **Zicsr** | **Required** | The CSR instruction mechanism itself; Xlgpu identity/config CSRs (§4) are accessed through it. |
 | **Zba** | **Required** | Address-generation shifts (`sh1add`–`sh3add`) — the single most common shader arithmetic pattern after FMA is base + index×scale. |
 | **Zbb** | **Required** | `clz/ctz/cpop` implement GLSL/SPIR-V `bitCount`, `findMSB`, `findLSB` in one instruction instead of library sequences; `andn/orn/xnor`, `rol/ror`, `rev8`, `sext` are all shader-common. |
@@ -122,7 +122,7 @@ debug facility in v1.
 **Per warp (engine state; visible only as §5 defines):**
 - PC (shared), execution mask (32 bits), mask/PC stack (hardware;
   depth = **the warp-width parameter** — 32 entries at warp width 32,
-  D-ISA-9. This is provably sufficient, not a heuristic: along any
+  This is provably sufficient, not a heuristic: along any
   chain of nested divergent regions each level's active mask is a
   proper subset of its parent's (a divergent split produces two
   non-empty parts), mask sizes strictly decrease from 32, and a
@@ -213,11 +213,11 @@ lanes in (current exec mask ∩ member mask argument).
 | Instruction | Semantics |
 |---|---|
 | `setrecon target` | **Reconvergence marker** (SSY analogue). Declares that the reconvergence point of the next divergent branch executed by this warp is `target` (a code address, assembler-resolved label). Must dominate the branch it serves and name its immediate post-dominator. The hardware pushes {restore mask, `target`} when that branch diverges. A `setrecon` whose branch turns out uniform is a no-op. The compiler must emit `setrecon` before every potentially divergent branch (ABI obligation, §9); a divergent branch with no live `setrecon` reconverges at warp end (defined, but a compiler bug in practice). |
-| `setrecon.far target` | **Wide-reach form of `setrecon`** (adopted 2026-11-29, D-ISA-14). Identical semantics; only the target offset field is wider (18 bits, §8), for shaders whose reconvergence point sits beyond the base form's ±4 KiB reach (large shaders — the S5 fractal FS is ~78 KiB). Encoders must emit the base form whenever its offset fits and `setrecon.far` only when it cannot reach; decoders accept both. |
-| `setrecon.xfar target` | **Third reach tier of `setrecon`** (D-ISA-14 amendment, pinned 2026-12-27). Identical semantics and the `setrecon.far` split layout, but the 18-bit field is a signed **word** offset (byte offset >> 2), range −524288..524284 step 4 — the `.far` family already requires 4-byte-aligned targets, so scaling loses nothing. Encoders must emit the narrowest form that reaches (base, then `.far`, then `.xfar`), so every previously encodable program is bit-identical; decoders accept all tiers, and an older decoder faults cleanly on the new funct7 values rather than misdecoding. `.break.xfar` / `.continue.xfar` companions mirror the escape forms. |
-| `setrecon.wide target` | **Fourth reach tier of `setrecon`** (D-ISA-14 amendment, pinned 2026-12-27). Two words: `setrecon.wide.hi` arms the executor pending-hi state with `offset[35:18]` (sign-extended imm18, `.far` split layout), and the immediately following `setrecon.wide` / `.break.wide` / `.continue.wide` consumes it with `offset[17:0]`, forming a signed 36-bit byte offset relative to the consumer word's PC (range −2³⁵..2³⁵−4 step 4). Identical merge/escape semantics to the single-word tiers; the consumer clears pending-hi (0 at program start, preserved across warp slice suspend/resume). Encoders emit the pair only when no single-word tier reaches, so every previously encodable program is bit-identical; older decoders fault cleanly on the new funct7 values. |
+| `setrecon.far target` | **Wide-reach form of `setrecon`**. Identical semantics; only the target offset field is wider (18 bits, §8), for shaders whose reconvergence point sits beyond the base form's ±4 KiB reach (large shaders — the S5 fractal FS is ~78 KiB). Encoders must emit the base form whenever its offset fits and `setrecon.far` only when it cannot reach; decoders accept both. |
+| `setrecon.xfar target` | **Third reach tier of `setrecon`**. Identical semantics and the `setrecon.far` split layout, but the 18-bit field is a signed **word** offset (byte offset >> 2), range −524288..524284 step 4 — the `.far` family already requires 4-byte-aligned targets, so scaling loses nothing. Encoders must emit the narrowest form that reaches (base, then `.far`, then `.xfar`), so every previously encodable program is bit-identical; decoders accept all tiers, and an older decoder faults cleanly on the new funct7 values rather than misdecoding. `.break.xfar` / `.continue.xfar` companions mirror the escape forms. |
+| `setrecon.wide target` | **Fourth reach tier of `setrecon`**. Two words: `setrecon.wide.hi` arms the executor pending-hi state with `offset[35:18]` (sign-extended imm18, `.far` split layout), and the immediately following `setrecon.wide` / `.break.wide` / `.continue.wide` consumes it with `offset[17:0]`, forming a signed 36-bit byte offset relative to the consumer word's PC (range −2³⁵..2³⁵−4 step 4). Identical merge/escape semantics to the single-word tiers; the consumer clears pending-hi (0 at program start, preserved across warp slice suspend/resume). Encoders emit the pair only when no single-word tier reaches, so every previously encodable program is bit-identical; older decoders fault cleanly on the new funct7 values. |
 | `setrecon.break target` / `setrecon.continue target` | **Escape-point companions to `setrecon`** (pinned 2026-12-25, reconvergence maximal landing). A divergent branch inside a loop names, beside its merge reconvergence point, the loop exit (`break`) and the loop continue point (`continue`: the continue-construct block, else the header) its lanes may escape to; the companions follow the merge `setrecon`, which clears escape points armed for an earlier branch. Lanes arriving at an escape point park there until the remaining lanes reconverge at that point — a partial loop escape (arm lanes split between breaking out and falling through to the merge) reconverges with the deferred arm at the merge while the broken lanes rejoin only at the exit, and continued lanes rejoin at the continue point for the next iteration (or run it alone if every remaining lane breaks). The compiler emits both companions for every branch inside a loop, even when neither arm escapes, so the executor can tell deferred lanes still in the loop from a deferred arm outside it. Parked lanes are not subgroup participants (`groupmask` excludes them). Wide-reach `.far` forms mirror `setrecon.far`. |
-| `syncwarp rs1` | **Explicit convergence + ordering.** Participants = lanes named in `rs1` ∩ live lanes. Each participating lane waits until all participants have arrived, then all proceed with the exec mask restored to the participant set. Acts as an acquire+release fence among the participating lanes. This is the `bar.warp.sync` analogue; it is the *only* guaranteed reconvergence point other than a `setrecon` IPDOM. **Mask uniformity (D-ISA-8):** the `rs1` value must be identical in all participating lanes — a compiler obligation, discharged by construction (legal masks originate from `ballot`/`activemask`/`vote`, whose results agree across participants). If the values nevertheless differ, the value presented by the **lowest-numbered participating lane** defines the rendezvous (deterministic in FL/CL/RTL; not undefined behavior). |
+| `syncwarp rs1` | **Explicit convergence + ordering.** Participants = lanes named in `rs1` ∩ live lanes. Each participating lane waits until all participants have arrived, then all proceed with the exec mask restored to the participant set. Acts as an acquire+release fence among the participating lanes. This is the `bar.warp.sync` analogue; it is the *only* guaranteed reconvergence point other than a `setrecon` IPDOM. **Mask uniformity:** the `rs1` value must be identical in all participating lanes — a compiler obligation, discharged by construction (legal masks originate from `ballot`/`activemask`/`vote`, whose results agree across participants). If the values nevertheless differ, the value presented by the **lowest-numbered participating lane** defines the rendezvous (deterministic in FL/CL/RTL; not undefined behavior). |
 | `activemask rd` | `rd` = the warp's current execution mask (identical value in every active lane). |
 | `groupmask rd` | `rd` = the subgroup participant mask (identical value in every active lane): the execution mask of the innermost `setrecon` region — divergence not named by a `setrecon` (compiler-created branches, e.g. an expanded select) does not remove lanes — minus exited lanes and, outside full-quads launch mode, dead/helper lanes. Pinned 2026-12-25 (subgroups fix landing): partial subgroups and fragment helper lanes are not subgroup participants (in full-quads mode helper lanes are participants, matching gallivm's group-op mask), and a deferred lane of a compiler-created branch still is. |
 | `ballot rd, rs1` | `rd` (in every active lane) = mask of participants whose `rs1` ≠ 0. Participants = the `groupmask` lanes; a participant lane's `rs1` is read whether or not it is currently executing (deferred-kill data flow, as for `shfl`). |
@@ -259,7 +259,7 @@ unchanged.
 
 Descriptors are memory objects in the HW formats (HW doc §6): an
 **image descriptor** (32 B) and a **sampler descriptor** (16 B).
-Instructions reference them by **handle** (**D-ISA-13**, the NVIDIA
+Instructions reference them by **handle** (the NVIDIA
 bindless model): two **resident descriptor tables** — one image,
 one sampler — live in device memory, allocated and populated by
 the driver; their base addresses and sizes are launch state set by
@@ -508,7 +508,7 @@ the reservation, bit-level polish is Stage 2 work):
 | Opcode | funct7/funct3 | Instructions |
 |---|---|---|
 | custom-0 | f7=0x00 | `setrecon` (13-bit target offset in bits [24:12]) |
-| custom-0 | f7=0x04 | `setrecon.far` (18-bit target offset: imm[12:0] in bits [24:12], imm[17:13] in bits [11:7]) (pinned 2026-11-29, D-ISA-14) |
+| custom-0 | f7=0x04 | `setrecon.far` (18-bit target offset: imm[12:0] in bits [24:12], imm[17:13] in bits [11:7]) |
 | custom-0 | f7=0x01 | `syncwarp`, `bar.wg` (f3 distinguishes) |
 | custom-0 | f7=0x02 | `activemask` (f3=0), `ballot` (f3=1), `vote.all/any/uni` (f3=2/3/4), `groupmask` (f3=5, pinned 2026-12-25); rs1 = predicate, rd = result, rs2 = 0; ballot/vote participants = groupmask lanes (pinned M5, E-M5-3) |
 | custom-0 | f7=0x03 | `kill`, `endpgm` (f3) |
@@ -516,9 +516,9 @@ the reservation, bit-level polish is Stage 2 work):
 | custom-0 | f7=0x08 | `redux.*` (f3 = op/type) |
 | custom-0 | f7=0x09 / 0x0A | `setrecon.break` / `setrecon.continue` (13-bit target offset in bits [24:12]) (pinned 2026-12-25) |
 | custom-0 | f7=0x0B / 0x0C | `setrecon.break.far` / `setrecon.continue.far` (18-bit target offset, `setrecon.far` layout) (pinned 2026-12-25) |
-| custom-0 | f7=0x0D | `setrecon.xfar` (18-bit signed word offset, `setrecon.far` layout; byte range −524288..524284) (D-ISA-14 amendment, pinned 2026-12-27) |
+| custom-0 | f7=0x0D | `setrecon.xfar` (18-bit signed word offset, `setrecon.far` layout; byte range −524288..524284) |
 | custom-0 | f7=0x0E / 0x0F | `setrecon.break.xfar` / `setrecon.continue.xfar` (word-offset layout as `setrecon.xfar`) (pinned 2026-12-27) |
-| custom-0 | f7=0x13 | `setrecon.wide.hi` (imm18 = offset[35:18], `setrecon.far` layout; arms pending-hi) (D-ISA-14 amendment, pinned 2026-12-27) |
+| custom-0 | f7=0x13 | `setrecon.wide.hi` (imm18 = offset[35:18], `setrecon.far` layout; arms pending-hi) |
 | custom-0 | f7=0x14 / 0x15 / 0x16 | `setrecon.wide` / `setrecon.break.wide` / `setrecon.continue.wide` (imm18 = offset[17:0]; signed 36-bit byte offset relative to the consumer PC) (pinned 2026-12-27) |
 | custom-0 | f7=0x10–0x12 | `fence.acq/rel/acqrel` (f3 = scope) |
 | custom-0 | f7=0x20–0x26 | `sfu.rcp/rsqrt/sqrt.approx/sin/cos/exp2/log2` (f-reg R-type) (funct3=0, rs2=0; pinned S5, E-S5-2) |
@@ -544,14 +544,11 @@ splits an 18-bit offset across bits [24:12] (imm[12:0]) and bits
 share these layouts: `setrecon.break` (f7=0x09) and
 `setrecon.continue` (f7=0x0A) are the 13-bit forms,
 `setrecon.break.far` (f7=0x0B) and `setrecon.continue.far`
-(f7=0x0C) the 18-bit forms (pinned 2026-12-25). The third tier
-(D-ISA-14 amendment, pinned 2026-12-27) reuses the 18-bit split
-layout with the field scaled by 4 — a signed word offset:
+(f7=0x0C) the 18-bit forms (pinned 2026-12-25). The third tier reuses the 18-bit split layout with the field scaled by 4 — a signed word offset:
 `setrecon.xfar` (f7=0x0D), `setrecon.break.xfar` (f7=0x0E),
 `setrecon.continue.xfar` (f7=0x0F), byte range
-−524288..524284 step 4. The fourth tier (D-ISA-14 amendment,
-pinned 2026-12-27) is two words: `setrecon.wide.hi` (f7=0x13)
-carries imm18 = offset[35:18] (sign-extended) in the `.far` split
+−524288..524284 step 4. The fourth tier is two words: `setrecon.wide.hi`
+(f7=0x13) carries imm18 = offset[35:18] (sign-extended) in the `.far` split
 layout and arms the executor pending-hi state; the immediately
 following consumer — `setrecon.wide` (f7=0x14),
 `setrecon.break.wide` (f7=0x15) or `setrecon.continue.wide`
@@ -562,7 +559,7 @@ and preserved across warp slice suspend/resume. Encoders choose
 the narrowest tier that reaches; the wide pair is emitted only
 when no single-word tier can reach.
 
-SFU precision contract (**D-ISA-12**, PTX-form): the ISA publishes
+SFU precision contract (PTX-form): the ISA publishes
 per-op error bounds, adopting PTX's documented `.approx` bounds —
 `rcp/rsqrt` ≤ 2 ULP; `exp2/log2` ≤ 2 ULP in the primary range;
 `sin/cos` ≤ 2⁻²¹·²⁵ absolute error on inputs in [−π, π];
@@ -663,13 +660,12 @@ software contract (SW doc), not ISA. The block is an array of
 32-bit words (re-packed from 64-bit qwords at Landing 1,
 2026-12-12: every value in it is a 32-bit GPU address or a 32-bit
 id, so the word indices are numerically the old qword indices and
-the block halves in bytes). For FS, the block's layout is pinned (S3/S5, reconciled
-2026-11-29, D-ISA-14) as one map:
+the block halves in bytes). For FS, the block's layout is pinned as one map:
 
 | Words | Contents |
 |---|---|
 | 0..3 | Resident descriptor tables: image table base VA, image table size (bytes), sampler table base VA, sampler table size (bytes) |
-| 4..35 | Tex-slot handles, one word per slot. A slot is one deduplicated descriptor reference (constant-buffer index, byte offset, image-vs-sampler kind) traced by the compiler; its word carries the slot's handle (an opaque 32-bit table offset, D-ISA-13). A tex instruction names an image slot and a sampler slot and reads both handles from their words. At most 32 slots per program (the compiler declines beyond that), so this area ends at word 35 by construction |
+| 4..35 | Tex-slot handles, one word per slot. A slot is one deduplicated descriptor reference (constant-buffer index, byte offset, image-vs-sampler kind) traced by the compiler; its word carries the slot's handle (an opaque 32-bit table offset). A tex instruction names an image slot and a sampler slot and reads both handles from their words. At most 32 slots per program (the compiler declines beyond that), so this area ends at word 35 by construction |
 | 36..51 | Constant-buffer base VAs, one per constant buffer (16; push constants ride UBO 0), read by FS `load_ubo` |
 | 52..67 | SSBO base VAs, one per SSBO binding (16), read by FS `load_ssbo` / `store_ssbo` (pinned M5, E-M5-2; previously reserved) |
 | 68.. | Position slot's z/w plane coefficients at PARAM_FS_POS_W = 68 (six f32, byte offset 272) |
@@ -752,144 +748,30 @@ base in `t1` from the VA map, §6):
         endpgm
 ```
 
-## 11. Decisions taken in this draft, and open items
+## 11. Decision index
 
-**Decisions (recommendations, for the user's ruling):**
-- **D-ISA-1** Base = `rv64imaf_zicsr_zba_zbb_zbs_zca_xlgpu` (§2).
-- **D-ISA-2** LR/SC excluded; AMOs only, scope determined by address
-  (§2, §5.5).
-- **D-ISA-3** Latency handling by hardware scoreboard interlock; no
-  wait-counter instructions (contra AMD `s_waitcnt`) (§1.6).
-- **D-ISA-4** No VS export instruction; VS outputs are ordinary
-  stores to the output slot (contra AMD EXP) (§5.4).
-- **D-ISA-5** `kill` has deferred semantics: dead lanes keep feeding
-  quad data flow, lose all side effects (AMD whole-quad lesson)
-  (§5.1).
-- **D-ISA-6** IDs via CSRs, minimal entry registers (contra AMD's
-  packed launch SGPRs/VGPRs) (§4, §9).
-- **D-ISA-7** `setrecon` encoding **RULED (a) 2026-11-28**:
-  standalone instruction before the branch (NVIDIA SSY/BSSY form);
-  base branches stay standard. Only the funct assignment remains
-  Stage 2 polish.
-- **D-ISA-8** `syncwarp` mask disagreement **RULED (a) 2026-11-28**:
-  uniformity is a compiler obligation; on disagreement the
-  lowest-numbered participating lane's mask is authoritative
-  (defined, not UB) (§5.1).
-- **D-ISA-9** Mask-stack depth **RULED (a) 2026-11-28, as
-  parameterized**: depth = the warp-width parameter (never a
-  hardcoded constant), overflow faults the warp. At depth = warp
-  width, overflow is provably unreachable for structured divergence
-  (§3), so no spill mechanism and no compiler depth accounting
-  exist in the design. Amended 2026-12-25 (escape points): parked
-  escape sets sit on the same stack and accumulate across loop
-  iterations, so the implementation bound covers divergence frames
-  plus parked sets (FL sim: 128); overflow still faults.
-- **D-ISA-10** Warp width **RULED 2026-11-28 (user)**: the
-  architectural warp is **32 threads** (superseding the earlier
-  width-16 sub-decision), matching NVIDIA and AMD-graphics. The
-  physical SIMD width is an implementation choice; a warp may
-  execute over multiple cycles. Consequences absorbed across the
-  documents: masks are 32-bit, the D-ISA-9 stack bound becomes 31
-  live entries at depth 32, a fragment warp pairs two 4×4 stamps
-  of one primitive (§5.4), and per-warp register state is 32
-  threads' worth regardless of physical width (residency in warps
-  is where implementations pay for the wider warp).
+The decisions behind this spec stand in the ADR set
+(`docs/adr/`). This section is an index only. Current behavior
+stands in sections 1 to 10. Provenance, ruling dates, and
+supersession stand in the ADR entries.
 
-- **D-ISA-11** FP16/FP64 **RULED 2026-11-28 (user)**: both are
-  **supported in the base ISA** via the standard extensions (Zfh,
-  D) — not profiles, and **no packed forms**. Throughput per data
-  type is an implementation parameter, decoupled from architectural
-  support exactly as physical warp width is (D-ISA-10): e.g. an
-  implementation may run FP32 at reduced rate and FP64 at 1/16.
-  FLEN is therefore 64. (The example ratios were the user's
-  illustration of the principle, confirmed 2026-11-28. Real-life
-  anchors from the 2026-11-28 NVIDIA throughput study, per-SM
-  per-clock with FP32 = 1: FP64 = 1/2 on datacenter parts, 1/64 on
-  consumer parts; CUDA-core FP16 = 1× FP32 on consumer, 2× on
-  Hopper; integer multiply = 1/2; SFU = 1/8 on every generation.
-  Stage 2 picks LGPU's own ratios from these anchors.)
+| ADR | Decision | Home in this spec |
+|---|---|---|
+| ADR-0001 | RV64 base ISA (superseded by ADR-0015) | section 2 |
+| ADR-0002 | AMOs only, no LR/SC | sections 2, 5.5 |
+| ADR-0003 | Scoreboard interlock, no wait counters | section 1.6 |
+| ADR-0004 | No VS export instruction | section 5.4 |
+| ADR-0005 | Deferred kill semantics | section 5.1 |
+| ADR-0006 | IDs via CSRs, minimal entry registers | sections 4, 9 |
+| ADR-0007 | Standalone setrecon before the branch | section 5.1 |
+| ADR-0008 | Syncwarp mask disagreement is defined | section 5.1 |
+| ADR-0009 | Mask-stack depth equals the warp-width parameter | section 3 |
+| ADR-0010 | Architectural warp width is 32 threads | sections 1.2, 3 |
+| ADR-0011 | FP16 and FP64 in the base ISA, no packed forms | section 2 |
+| ADR-0012 | SFU precision contract, PTX form | section 8 |
+| ADR-0013 | Descriptor handles into resident tables | section 5.3 |
+| ADR-0014 | Setrecon reach tiers and the FS param-block map | sections 5.1, 8, 9 |
+| ADR-0015 | RV32 base pivot and 32-bit address space | sections 2, 3, 6, 9 |
 
-- **D-ISA-12** SFU precision contract **RULED (a) 2026-11-28**:
-  PTX-form — published per-op error bounds (PTX `.approx` ceilings),
-  one FL-defined algorithm per op, CL/RTL bit-identical to FL;
-  hardware trig domain [−π, π] with compiler range reduction
-  outside it (§8).
-
-- **D-ISA-13** `tex.*` descriptor reference **RULED (b, revised
-  toward NVIDIA) 2026-11-28 (user)**: **handles into resident
-  descriptor tables** (§5.3) — the NVIDIA bindless model. Two
-  driver-managed tables (image, sampler) in device memory; bases
-  and sizes are CS launch state; a handle is an opaque 64-bit
-  table offset in an x-register; hardware bounds-checks handles,
-  so descriptors are always driver-validated and Vulkan image
-  robustness stays implementable (the security analysis that
-  preceded the ruling: raw addresses would make bad references
-  indistinguishable from shader-shaped bytes). *Lavapipe
-  adoption:* operand encodings are unchanged from the address
-  draft (same registers, same forms — only the value's meaning
-  and provenance change), the descriptor formats are unchanged
-  (the table is an array of the existing §6 descriptors, which
-  Lavapipe already builds as memory arrays), and the compiler
-  change is nil — the driver gains a table allocator and
-  publishes handles via the param block (static bindings) or
-  handle arrays (descriptor indexing). Deliberate difference
-  from NVIDIA: image and sampler handles stay **separate**
-  operands, matching Vulkan's separate image/sampler objects
-  and free sampler reuse across images, rather than one
-  combined texture-object handle.
-
-- **D-ISA-14** S5 fork-local pins adopted **RULED 2026-11-29
-  (user)**: `setrecon.far` (custom-0 f7=0x04, 18-bit offset) is a
-  spec'd second `setrecon` form alongside the 13-bit base form
-  (§5.1, §8; the §8 `shfl` reservation narrows to f7=0x05–0x07 —
-  `shfl` remains unencoded, so nothing implemented changes), and
-  the FS param-block layout is one authoritative map (§9):
-  descriptor tables at qwords 0..3, one handle qword per tex slot
-  at 4..35 (32-slot cap), constant-buffer bases at 36..51,
-  reserved 52..67, position coefficients at 68. The adoption
-  changes no implementation behavior; it conforms the contract
-  to what the Mesa sim and Spike extlib already execute.
-  *Amendment 2026-12-27 (deferred batch):* `setrecon.xfar` trio
-  (f7=0x0D/0x0E/0x0F, §5.1/§8) — third reach tier, `.far` layout
-  with the field a signed word offset, ±512 KiB. Encoding-clean
-  and backward-compatible: narrowest-tier encoding leaves every
-  previously encodable program bit-identical; old decoders fault
-  on the new funct7 values. Retires the descriptor-buffer
-  multiple/push codegen declines (fixup offsets to 227,628).
-  *Amendment 2026-12-27 (fallback311 RT family):*
-  `setrecon.wide` two-word tier (f7=0x13 hi + 0x14/0x15/0x16
-  consumers, §5.1/§8) — fourth reach tier, signed 36-bit byte
-  offset relative to the consumer PC, for reconvergence points
-  past `.xfar` range (ray-query traversal in tessellation stages,
-  4096-shader RT dispatchers; text to ~1.5 MiB). Encoding-clean
-  and backward-compatible: funct7 0x13–0x16 were unallocated in
-  custom-0 (0x10–0x12 are fence), the pair is emitted only on
-  the translator retry path after a single-word reach decline,
-  so every previously encodable program is bit-identical, and
-  old decoders fault on the new funct7 values rather than
-  misdecoding. (D-ISA-15 is the earlier base pivot; this tier
-  amends D-ISA-14 like `.xfar`.)
-
-- **D-ISA-15** Base pivot + address space **RULED 2026-12-08
-  (user)**, landed as Landing 1 (2026-12-12); design record
-  docs/spec/top/LGPU_SPR_RV32_Design.md: the base becomes **RV32GC +
-  Zfinx/Zdinx/Zhinx/Zhinxmin + Zacas** (§2) — one 32-bit register
-  file, FP as bit patterns in x-registers (FP64 in even–odd
-  pairs), no f register file, superseding D-ISA-1's RV64 base and
-  restating D-ISA-11's FP16/FP64 support in the *inx forms
-  (FLEN is gone; there is no FLEN). Shader addresses are 32-bit
-  GPU addresses in one space (§6); an unmapped access is a clean
-  fault with the address and access kind recorded. Handles
-  (D-ISA-13) become opaque **32-bit** table offsets. The param
-  block (§9) is re-packed to 32-bit words at the same indices.
-  Memory atomics are standard `AMO*.W` + Zacas `AMOCAS.W/D`;
-  64-bit and floating-point RMWs without a standard encoding are
-  compiler CAS retry loops, not custom encodings. Image atomics
-  stay in the iatom group (§5.3).
-
-**Open items:**
-- *(none — the v0.1 open-item queue closed 2026-11-28 with
-  D-ISA-13; the S5 reconciliation items closed 2026-11-29 with
-  D-ISA-14.)*
-
-*End of v0.1 draft.*
+Open items: none stand in this section. Open work stands in
+`docs/queue.md`.

@@ -13,12 +13,12 @@ cases and on some unorm conversions (Block_M2_report.md F-TEX).
 
 The driver builds a fresh GPU space: the pattern texture in the
 block pipeline's own tightly-packed layout, the pinned descriptor
-tables (D-ISA-13 forms), and the TEX tunnel bindings; launches
+tables (ADR-0013 forms), and the TEX tunnel bindings; launches
 the TEX block
 binary standalone; and posts one lgpu_tex_req per case with all 32
 lanes at the case coordinates (identical lane coordinates give
 rho = 0, the oracle's is_lod=0 magnification semantics; SAMPLE_LOD
-carries the case lod). Negative cases check the D-ISA-13 handle
+carries the case lod). Negative cases check the ADR-0013 handle
 bounds rules.
 
 M3 update: tex.load is implemented by the TEX block (the direct

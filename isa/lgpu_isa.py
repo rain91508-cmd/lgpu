@@ -11,7 +11,7 @@ Base ISA: rv32imac_zicsr_zba_zbb_zbs_zacas_zfinx_zdinx_zhinx_zhinxmin_xlgpu
 (RV32GC + Zicsr + Zba/Zbb/Zbs + Zacas + the Zfinx family + the Xlgpu
 custom extension; Landing 1 pivot, ruled 2026-12-08: FP lives in the
 integer registers — Zfinx/Zdinx/Zhinx/Zhinxmin replace F/D/Zfh, so
-there is no separate FP register file; D-ISA-11's FP16/FP64 support
+there is no separate FP register file; ADR-0011's FP16/FP64 support
 carries over through the *inx forms, no packed forms. The march
 string is spelled out rather than "rv32gc_..." because the G
 shorthand drags in the separate-file F/D extensions the Zfinx family
@@ -26,18 +26,18 @@ Skeleton only: definitions, no execution logic.
 
 MARCH = "rv32imac_zicsr_zba_zbb_zbs_zacas_zfinx_zdinx_zhinx_zhinxmin_xlgpu"
 
-# D-ISA-10: the architectural warp is 32 threads. The physical SIMD width
+# ADR-0010: the architectural warp is 32 threads. The physical SIMD width
 # is an implementation choice (model/common/params.py: PHYS_SIMD_WIDTH);
 # a warp may execute over multiple cycles.
 WARP_WIDTH = 32
 
 # Mask-stack depth equals the warp width; overflow is provably
-# unreachable for two-way divergence (D-ISA-9) and faults the warp
+# unreachable for two-way divergence (ADR-0009) and faults the warp
 # defensively.
 MASK_STACK_DEPTH = WARP_WIDTH
 
 # Descriptor formats (HW doc section 6). Descriptors are referenced by
-# handle into the resident descriptor tables (D-ISA-13), never by raw
+# handle into the resident descriptor tables (ADR-0013), never by raw
 # address from shader code.
 IMAGE_DESC_BYTES = 32
 SAMPLER_DESC_BYTES = 16
@@ -160,7 +160,7 @@ STAGE_TASK = 7
 # ---------------------------------------------------------------------------
 
 # 5.1 Divergence and mask control. The mask/PC stack is hardware-managed
-# and invisible from a single thread (D-ISA-7/8/9 rulings).
+# and invisible from a single thread (ADR-0007/ADR-0008/9 rulings).
 DIVERGENCE_MASK = [
     "setrecon",    # reconvergence marker before a divergent branch (SSY-style)
     "syncwarp",    # explicit convergence + ordering over a member mask
@@ -192,7 +192,7 @@ LANE_EXCHANGE = [
 ]
 
 # 5.3 Texture and image access (send class). Operands carry descriptor
-# handles (D-ISA-13); coordinates/results occupy consecutive
+# handles (ADR-0013); coordinates/results occupy consecutive
 # x-registers from the named base register. Sends issue to the
 # sampler unit and complete asynchronously under the hardware
 # scoreboard interlock.
@@ -212,7 +212,7 @@ TEX_SENDS = [
                        # (entrants L3, 2026-12-25)
 ]
 
-# 5.4 Graphics I/O. No VS export instruction in v1 (D-ISA-4): VS outputs
+# 5.4 Graphics I/O. No VS export instruction in v1 (ADR-0004): VS outputs
 # are ordinary stores to the per-vertex output slot.
 GRAPHICS_IO = [
     "interp",   # FS interpolated attribute fetch (INTERP unit, plane equations)
@@ -232,7 +232,7 @@ SYNC = [
 ]
 
 # SFU approximations (spec section 8, custom-0). Precision is contractual
-# per D-ISA-12: PTX .approx error ceilings, one FL-defined algorithm per
+# per ADR-0012: PTX .approx error ceilings, one FL-defined algorithm per
 # op, CL/RTL bit-identical to FL. Precise forms come from F (fsqrt) or
 # library sequences on these seeds.
 SFU = [
@@ -276,7 +276,7 @@ OP_CUSTOM0 = 0x0B  # standard RISC-V custom-0 major opcode
 OP_CUSTOM1 = 0x2B  # standard RISC-V custom-1 major opcode
 
 # setrecon (custom-0): standalone reconvergence marker placed before a
-# potentially divergent branch (D-ISA-7). The 13-bit signed byte offset
+# potentially divergent branch (ADR-0007). The 13-bit signed byte offset
 # in bits [24:12] gives the reconvergence point relative to the
 # setrecon's own PC; the branch that follows decides divergence.
 # funct7 = 0x00, rd field = 0. Bits [24:12] are the imm13 in full:
@@ -287,7 +287,7 @@ OP_CUSTOM1 = 0x2B  # standard RISC-V custom-1 major opcode
 SETRECON_FUNCT7 = 0x00
 
 # setrecon.far (custom-0): the wide-reach form of setrecon, adopted
-# into the contract 2026-11-29 (spec D-ISA-14) after the S5 fractal
+# into the contract 2026-11-29 (spec ADR-0014) after the S5 fractal
 # FS showed the 13-bit form cannot span large shaders (~78 KiB of
 # .text, reconvergence points up to ~74 KiB from their setrecon).
 # Same semantics as setrecon; only the offset field is wider:
@@ -323,7 +323,7 @@ SETRECON_BREAK_FAR_FUNCT7 = 0x0B
 SETRECON_CONTINUE_FAR_FUNCT7 = 0x0C
 
 # setrecon.xfar / .break.xfar / .continue.xfar (custom-0): third
-# reach tier, D-ISA-14 amendment pinned 2026-12-27. Same split
+# reach tier, ADR-0014 amendment pinned 2026-12-27. Same split
 # 18-bit layout as .far, but the field is a signed WORD offset
 # (byte offset >> 2): range -524288..524284, step 4. The .far
 # family already requires 4-byte-aligned targets (translator
@@ -335,7 +335,7 @@ SETRECON_XFAR_FUNCT7 = 0x0D
 SETRECON_BREAK_XFAR_FUNCT7 = 0x0E
 SETRECON_CONTINUE_XFAR_FUNCT7 = 0x0F
 
-# setrecon.wide (custom-0): fourth reach tier, D-ISA-14 amendment
+# setrecon.wide (custom-0): fourth reach tier, ADR-0014 amendment
 # pinned 2026-12-27 (fallback311 RT family). Two words: a
 # setrecon.wide.hi word (funct7 0x13) arms the executor's pending-hi
 # state with imm18 = offset[35:18] (sign-extended), and the
@@ -1529,7 +1529,7 @@ def decode_dquery(word):
 #                  bits [31:24] = 0
 #   [19:15]  rs1 = x-register holding the TLAS handle (the
 #                  acceleration structure's device address, under
-#                  the D-ISA-13 handle discipline)
+#                  the ADR-0013 handle discipline)
 #   [14:12]  funct3 = 0 (trace.query; other funct3 reserved)
 #   [11:7]   rd  = the x-register GROUP BASE B (B <= 24). At issue
 #                  the group carries the ray, per lane:
@@ -1643,7 +1643,7 @@ def decode_trace(word):
 #   [11:7]   rd  = destination x-register
 #   [6:0]    opcode = custom-0 (0x0B)
 #
-# Precision is contractual per D-ISA-12; the one algorithm per op
+# Precision is contractual per ADR-0012; the one algorithm per op
 # that CL/RTL must reproduce bit-for-bit is docs/spec/top/SFU_Algorithms.md,
 # implemented in tools/sfu_ref.py.
 SFU_RCP_FUNCT7 = 0x20
@@ -1762,7 +1762,7 @@ DECODERS += [
 ]
 
 # ---------------------------------------------------------------------------
-# Descriptor formats (D-ISA-13; HW doc section 6.2 contents, byte layout
+# Descriptor formats (ADR-0013; HW doc section 6.2 contents, byte layout
 # pinned at Mesa-sim S3, 2026-11-28)
 #
 # Handles are opaque 64-bit byte offsets into the resident descriptor

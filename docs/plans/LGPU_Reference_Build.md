@@ -2,10 +2,10 @@
 
 Lavapipe is LGPU's golden reference, but stock llvmpipe computes its
 shader arithmetic with gallivm's own approximations, which are *not*
-the D-ISA-12 algorithms (S5: the Mandelbulb sim render differs from
+the ADR-0012 algorithms (S5: the Mandelbulb sim render differs from
 the stock golden on exactly that class, 99.6825% exact). The
 reference build closes that gap from the reference side: it makes
-gallivm compute with the D-ISA-12 algorithms, so the reference render
+gallivm compute with the ADR-0012 algorithms, so the reference render
 and the sim agree bit-for-bit.
 
 ## The mode
@@ -25,7 +25,7 @@ defaults off and is a no-op when unset.
 
 When set, the f32 shader-arithmetic builders `lp_build_exp2`,
 `lp_build_log2`, `lp_build_log2_safe`, `lp_build_sin_or_cos` and
-`lp_build_pow` emit the D-ISA-12 operation graphs of
+`lp_build_pow` emit the ADR-0012 operation graphs of
 `docs/spec/top/SFU_Algorithms.md` (executable reference `tools/sfu_ref.py`) —
 the same graphs the LGPU sim executes (translator `lp_lgpu_nir.c` +
 the interpreter SFU block in `lp_lgpu_interp.c`):
@@ -43,7 +43,7 @@ the interpreter SFU block in `lp_lgpu_interp.c`):
   `|x| <= pi`), then the [-pi, pi] Sterbenz fold at pi/2 and the
   degree-6 polynomials in `y^2`.
 - **pow**: composed exactly as the sim composes it,
-  `exp2(y * log2(x))` over the D-ISA-12 pair — with **no** `x == 0`
+  `exp2(y * log2(x))` over the ADR-0012 pair — with **no** `x == 0`
   select (native `lp_build_pow` has one; the sim's composition does
   not).
 - **rcp/rsqrt/sqrt**: unchanged. Gallivm's are an IEEE FDiv and the
@@ -65,7 +65,7 @@ matching the sim, whose sampler is gallivm's native code.
 - Goldens generated with `LGPU_REF_SFU=1` (and `LGPU_SIM` unset) are
   the **LGPU-contract reference**: the bit-exact target for the sim
   and for the future FL/CL/RTL stages, whose SFU behavior is defined
-  by D-ISA-12, not by gallivm.
+  by ADR-0012, not by gallivm.
 - The stock golden (switch off) remains the **upstream reference**.
   The distance between the two references on a given shader is
   exactly the sanctioned SFU divergence, reproducible from either

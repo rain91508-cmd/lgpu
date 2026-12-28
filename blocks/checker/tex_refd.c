@@ -5,7 +5,7 @@
 // the TEX block wraps (lp_lgpu_tex.c, gallivm lp_build_sample_soa_
 // code) — and writes lgpu_tex_resp records. The descriptor ->
 // gallivm state translation here is an INDEPENDENT re-derivation
-// from the pinned descriptor formats (written from the D-ISA-13
+// from the pinned descriptor formats (written from the ADR-0013
 // spec, not shared with blocks/tex/lgpu_tex.c), so the checker
 // verifies the block's synthesis, marshaling, grouping and ring
 // protocol bit-exactly against the proven service.

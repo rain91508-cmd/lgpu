@@ -70,7 +70,7 @@ consumes.
   for the CPU project) against this Spike for the base string
   rv64imafd_zfh_zba_zbb_zbs_zca. Green = the base is a reference.
 - B3. `sw/spike_xlgpu/`: a Spike extension (extlib) implementing
-  thread-local Xlgpu ops (SFU per the D-ISA-12 contract, CSR
+  thread-local Xlgpu ops (SFU per the ADR-0012 contract, CSR
   identity reads returning the harness-configured thread's IDs)
   and trapping on warp-collective ops (out of Spike's scope by
   design, §0).
@@ -87,14 +87,14 @@ consumes.
   driven by isa/lgpu_isa.py.
 - C2. Memory via the model-memory abstraction shared with the
   trace harness (tools/trace/); SLM per workgroup; multi-warp
-  workgroups with bar.wg; AMOs at their D-ISA address scopes.
+  workgroups with bar.wg; AMOs at their address-determined scopes (ADR-0002).
 - C3. tex.* functional sampler: descriptor fetch through the
-  D-ISA-13 resident tables (handles bounds-checked), point and
+  ADR-0013 resident tables (handles bounds-checked), point and
   bilinear filtering per the HW descriptor formats; graphics I/O
   stubs (interp from harness-supplied plane equations; rtwrite
   captured as per-stamp records) so the VS/FS ladder rung runs
   without a rasterizer.
-- C4. SFU: one Python implementation of the D-ISA-12 contract —
+- C4. SFU: one Python implementation of the ADR-0012 contract —
   this is the arithmetic definition every other executor diffs
   against (plan S0-5).
 
@@ -103,7 +103,7 @@ consumes.
 - D1. Scalar differential: every ladder rung that is
   single-threadable runs on Spike and on FL lane 0; register and
   memory results must be bit-identical (SFU included — both
-  implement the D-ISA-12 algorithm; any divergence is a bug in
+  implement the ADR-0012 algorithm; any divergence is a bug in
   one of them, by construction of the contract).
 - D2. Warp differential: collective/divergence rungs check
   against hand-computed golden vectors in tests/shaders/.
@@ -227,7 +227,7 @@ consumes.
     0x23, sfu.cos 0x24, sfu.exp2 0x25, sfu.log2 0x26) as "f-reg
     R-type" without fixing funct3/rs2. Pinned: funct3 = 0, rs2 = 0,
     rd = destination f-register, rs1 = source f-register. The
-    D-ISA-12 algorithms (one per op, FL-defined, CL/RTL
+    ADR-0012 algorithms (one per op, FL-defined, CL/RTL
     bit-identical) are specified in docs/spec/top/SFU_Algorithms.md and
     implemented in tools/sfu_ref.py.
 
@@ -242,7 +242,7 @@ consumes.
     bit 8, t, barycentrics.xy, primitive id, geometry id,
     instance custom index, instance node offset within the TLAS);
     rs1 = the x-register holding the TLAS handle (device
-    address, D-ISA-13 discipline); rs2 = the x-register holding
+    address, ADR-0013 discipline); rs2 = the x-register holding
     the packed query word (ray flags in bits [15:0] with the
     SPIR-V RayFlags mask values, cull mask in bits [23:16]).
     Completion is asynchronous under the section 1.6 scoreboard

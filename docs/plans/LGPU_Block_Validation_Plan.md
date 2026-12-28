@@ -61,14 +61,14 @@ re-open them.
 | G4 | **Interrupt-ready register file, polled this phase.** The register file is specified with pending/mask/status semantics. The firmware waits only through a HAL (poll implementation this phase); the host waits via OS events. **Interrupt aggregation lives in the firmware** (per-block doorbell/status bits in the register file; no separate aggregator block — the diagram has none). A later phase may swap poll for true interrupts without touching interfaces or firmware logic above the HAL. |
 | G5 | **SH engine = the sim's C interpreter; Spike = checker.** The SH block's execution engine is the sim phase's warp interpreter (`lp_lgpu_interp.c`), extracted from the Mesa fork into a standalone block program. The Xlgpu Spike is the differential checker — per-shader directed differentials in the S2–S5 pattern (scalar captures, tex/SFU suites) — not the executor. |
 | G6 | **Cuts at the diagram's boundaries everywhere.** Geometry Front-End = VF·TG·PA·SETUP; Binning+Rasterizer = BIN·RAST·INTERP; Render Backends = ZS·ROP·WB; TEX its own block; Copy Engine its own block; RT = traversal only. llvmpipe is reused at **algorithm granularity** (setup math, stamp walking, coefficient evaluation, sampling code), not at module granularity. A fusion that proves load-bearing is a grouping finding for the report. |
-| G7 | **TEX asynchronous, synchronization implicit only.** TEX is its own process. A tex send parks the issuing warp while other warps run — tex is a suspension cause beside `bar.wg` in the interpreter's resumable machinery. There is **no tex.sync instruction** (D-ISA-3, scoreboard interlock with no wait instructions, stands): reading a register with a pending tex result parks the warp; `bar.wg`, scoped fences, and `endpgm` implicitly drain outstanding tex *stores*; a full per-warp outstanding queue parks at issue. Memory-model clause (to the ISA spec at M6): a warp's own tex store is not visible to its own later loads until a sync point intervenes (Vulkan image-coherence rule). |
+| G7 | **TEX asynchronous, synchronization implicit only.** TEX is its own process. A tex send parks the issuing warp while other warps run — tex is a suspension cause beside `bar.wg` in the interpreter's resumable machinery. There is **no tex.sync instruction** (ADR-0003, scoreboard interlock with no wait instructions, stands): reading a register with a pending tex result parks the warp; `bar.wg`, scoped fences, and `endpgm` implicitly drain outstanding tex *stores*; a full per-warp outstanding queue parks at issue. Memory-model clause (to the ISA spec at M6): a warp's own tex store is not visible to its own later loads until a sync point intervenes (Vulkan image-coherence rule). |
 | G8 | **Full scope, including RT.** The RT sign-off workload is `tests/workloads/rtquery.c` against golden md5 `dd9cc4b60f89f4252fea3680d620ca70` (`docs/plans/RT_Demo_Selection.md`). AS build is **not** RT-block hardware: it lands in SW (REC/COMP issue the build, MEM owns AS storage/scratch) with the LBVH kernels executing as SH-C compute dispatches on the SH block. The RT block is **traversal-only**, reached from SH by tex-class async sends under the G7 model; its input is a built BVH in GPU DRAM in the frozen Lavapipe format (HW doc §6.6). |
 
 Standing rulings this phase inherits without restating: D1–D5
 (phase-separated binning; pull queue, cost-ordered; tile/batch
 interleave quanta; one context; 512 KB color + 128 KB depth tile
-budgets), D-ISA-12 (SFU contract), D-ISA-13 (descriptor handles),
-D-ISA-14 (`setrecon.far`, FS param map).
+budgets), ADR-0012 (SFU contract), ADR-0013 (descriptor handles),
+ADR-0014 (`setrecon.far`, FS param map).
 
 ## 2. The machine being built (model configuration)
 
@@ -197,7 +197,7 @@ Formats fixed by HW doc §6 are consumed bit-exact as specified:
 command packets (§6.1), descriptor entries (§6.2), setup records
 + bin entries (§6.3), page tables (§6.4), image layout (§6.5),
 BVH nodes (§6.6), and the ISA-level formats already pinned
-(descriptor tables and param block, D-ISA-13/14; shader bundle =
+(descriptor tables and param block, ADR-0013/ADR-0014; shader bundle =
 SW doc §3). Formats this phase must pin as it builds, each owned
 by the milestone that first needs it:
 
@@ -333,7 +333,7 @@ hierarchy, TG/QRY execution, recovery).
 - **Block-pipeline gates use the LGPU-contract goldens** — the
   `LGPU_REF_SFU=1` reference build's outputs
   (`docs/plans/LGPU_Reference_Build.md`), because the pipeline
-  implements the D-ISA-12 contract and must be judged against a
+  implements the ADR-0012 contract and must be judged against a
   reference that does. For triangle and texquad the contract
   and stock goldens are byte-identical, so the distinction is
   moot there; for Mandelbulb the contract golden (md5

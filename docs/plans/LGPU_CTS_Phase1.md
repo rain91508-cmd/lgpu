@@ -17,7 +17,7 @@ warp interpreter inside llvmpipe). The suite is VK-GL-CTS's
 
 | Arm | Environment | Meaning |
 |---|---|---|
-| reference | `LGPU_REF_SFU=1`, `LGPU_SIM` off | Stock Lavapipe behaviour, with shader math on the LGPU contract SFU (D-ISA-12) |
+| reference | `LGPU_REF_SFU=1`, `LGPU_SIM` off | Stock Lavapipe behaviour, with shader math on the LGPU contract SFU (ADR-0012) |
 | sim | `LGPU_REF_SFU=1`, `LGPU_SIM=1`, `LGPU_ACCT=1` | The LGPU shader path |
 
 Both arms set `MESA_SHADER_CACHE_DISABLE=true` (a warm disk

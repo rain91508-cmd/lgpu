@@ -2,7 +2,7 @@
 
 Validates tools/sfu_ref.py (the exact reference of
 docs/spec/top/SFU_Algorithms.md) against high-precision true values
-(mpmath), per the D-ISA-12 contract:
+(mpmath), per the ADR-0012 contract:
 
   rcp / rsqrt / sqrt.approx : <= 2 ULP, exhaustive over all finite
                               positive inputs (the algorithms are

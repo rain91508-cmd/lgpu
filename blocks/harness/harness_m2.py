@@ -8,7 +8,7 @@ Wires the v2 block pipeline for the M2 gates (plan S6 M2):
   fw:    Spike + EXEC firmware v2 (GPU space as DRAM, register page)
   gpu:   lgpu_geom2, lgpu_rast2, lgpu_sh (v2 records), lgpu_be2,
          lgpu_tex (gallivm sampling service behind the pinned
-         D-ISA-13 descriptor tables)
+         ADR-0013 descriptor tables)
 
 Workloads:
   texquad  — the M2 gate: pixel-exact vs the contract golden

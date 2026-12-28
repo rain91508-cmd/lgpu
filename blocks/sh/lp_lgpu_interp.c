@@ -109,7 +109,7 @@
 #define WARP_SLICE_STEPS 65536u
 /* The mask/PC-stack frame type lives in the header: warp_state
  * embeds the saved stack for bar.wg suspension (S4). Depth equals
- * the warp width (D-ISA-9): every nesting level's restore mask is
+ * the warp width (ADR-0009): every nesting level's restore mask is
  * a proper subset of its parent's, so depth 32 is unreachable
  * overflow. */
 #define MASK_STACK_MAX LP_LGPU_MASK_STACK_MAX
@@ -502,7 +502,7 @@ fcvt_round(double v, unsigned rm)
 
 /* ------------------------------------------------------------------ */
 /* ------------------------------------------------------------------ */
-/* SFU (S5): the D-ISA-12 contract algorithms, mirroring             */
+/* SFU (S5): the ADR-0012 contract algorithms, mirroring             */
 /* docs/spec/top/SFU_Algorithms.md / tools/sfu_ref.py op-for-op (every step   */
 /* one f32 operation, RNE; fmaf single-rounded). One self-contained  */
 /* block of float-in / float-out helpers using only fmaf, float ops  */
@@ -1960,7 +1960,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                    * modeled. Lanes serialize in lane order. Killed
                    * lanes lose the side effect, like stores: they
                    * read the current value and issue no request.
-                   * LR/SC are outside the ISA (D-ISA-2) and fault,
+                   * LR/SC are outside the ISA (ADR-0002) and fault,
                    * as does an AMO with no provider bound. Plain
                    * AMOs are word-sized on RV32; the doubleword
                    * form exists only for AMOCAS (funct5 00101),
@@ -2366,7 +2366,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
       }
       case OP_CUSTOM0: {
          if (f7 == SETRECON_WIDE_HI_FUNCT7) {
-            /* setrecon.wide.hi (D-ISA-14 amendment, pinned
+            /* setrecon.wide.hi (ADR-0014 amendment, pinned
              * 2026-12-27): arm the high imm18; the next word is
              * the wide consumer (see lgpu_enc.h). */
             pending_wide_hi = sext((((insn >> 12) & 0x1FFF)) |
@@ -2392,11 +2392,11 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
              f7 == SETRECON_XFAR_FUNCT7 ||
              f7 == SETRECON_BREAK_XFAR_FUNCT7 ||
              f7 == SETRECON_CONTINUE_XFAR_FUNCT7) {
-            /* setrecon.far (pinned, spec D-ISA-14; see lgpu_enc.h):
+            /* setrecon.far (pinned, spec ADR-0014; see lgpu_enc.h):
              * 18-bit signed byte offset, imm[12:0] in bits [24:12],
              * imm[17:13] in bits [11:7].  The .break/.continue
              * companions (pinned 2026-12-25) share the layout.  The
-             * .xfar trio (D-ISA-14 amendment, 2026-12-27) shares it
+             * .xfar trio (ADR-0014 amendment, 2026-12-27) shares it
              * too, with the field a signed word offset (byte
              * offset >> 2, range +-512 KiB). */
             const bool xfar = f7 >= SETRECON_XFAR_FUNCT7;

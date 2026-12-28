@@ -1,9 +1,9 @@
-# SFU Algorithms (D-ISA-12)
+# SFU Algorithms
 
 The one algorithm per SFU op that the FL model implements and
-CL/RTL must reproduce **bit-for-bit** (spec §8, D-ISA-12). The
+CL/RTL must reproduce **bit-for-bit** (ISA section 8). The
 executable reference is `tools/sfu_ref.py` (every step an exact
-binary32 operation on bit patterns); measured errors are in §9
+binary32 operation on bit patterns). Measured errors are in section 9
 below, produced by `tools/sfu_validate.py`. If this document and
 `tools/sfu_ref.py` disagree, that is a bug in one of them — fix
 both together.
@@ -25,7 +25,7 @@ both together.
   the real-valued fits.
 - Any NaN input produces the canonical quiet NaN `0x7FC00000`.
   Per-op special cases are tabulated in each section.
-- Error bounds (D-ISA-12, PTX `.approx` ceilings): `rcp`/`rsqrt`
+- Error bounds (PTX `.approx` ceilings): `rcp`/`rsqrt`
   ≤ 2 ULP; `exp2`/`log2` ≤ 2 ULP in the primary range;
   `sin`/`cos` ≤ 2^-21.25 ≈ 4.241e-7 absolute error on [-π, π];
   `sqrt.approx` ≤ 2 ULP. ULP is measured against the
@@ -225,7 +225,7 @@ First rsqrt run (before the §3 high-side scaling was added)
 measured 3 ULP at exactly one input, bits 0x7F7FFFFE; the scaling
 fixed that input class and the row above is the re-run.
 
-All seven ops PASS their D-ISA-12 bounds. Notes: the sin/cos
+All seven ops PASS their bounds. Notes: the sin/cos
 fit target of 1e-7 max absolute error was not quite met
 (measured 1.385e-7 / 1.668e-7 — the residue is f32 Horner rounding,
 not fit truncation); both pass the 4.241e-7 bound with >2.5×

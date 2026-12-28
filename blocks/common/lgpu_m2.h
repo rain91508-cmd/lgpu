@@ -5,7 +5,7 @@
 // final format) and §6 M2. Builds on lgpu_block.h (M0) and
 // lgpu_m1.h (M1) — those headers are untouched; everything here is
 // new: the v2 GPU-space layout (second-generation rings, arena,
-// texture regions), the descriptor tables (D-ISA-13), the per-draw
+// texture regions), the descriptor tables (ADR-0013), the per-draw
 // state record, the generalized scene/packet stream, the prim setup
 // record, and the TEX request/response pair.
 //
@@ -53,7 +53,7 @@
 #define LGPU_HOST_OFF_ALLOC2  0x320000ull
 #define LGPU_HOST_OFF_STAGE2B 0x330000ull
 
-// ------------------------------------------------- descriptors (D-ISA-13)
+// ------------------------------------------------- descriptors (ADR-0013)
 // Image descriptor: one entry per mip level of an image, 32 bytes.
 // base_va is the GPU-space offset of that level's texel data (tightly
 // packed rows: row_stride = width * bytes-per-texel for the M2 set).

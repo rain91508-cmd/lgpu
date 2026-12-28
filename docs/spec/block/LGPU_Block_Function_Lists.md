@@ -104,7 +104,7 @@ translator directly.
    (bundle, buffers, command stream, textures). MEM never maps
    GPU space and self-audits that at runtime
    (`/proc/self/maps`) in every gate run.
-4. Build the descriptor tables in GPU space (D-ISA-13): image
+4. Build the descriptor tables in GPU space (ISA section 5.3): image
    descriptors (32 B, one entry per mip level) and sampler
    descriptors (16 B) (M2).
 5. Place texture images with their full mip chains (M2).
@@ -357,7 +357,7 @@ block shell. One block serves all three stage roles.
 1. Execute Xlgpu warp programs for VS, FS, and CS launches:
    base RV64IMAFD + the Xlgpu groups (divergence/mask,
    collectives, tex/trace sends, graphics I/O, sync, SFU per
-   the D-ISA-12 contract — SFU differential vs the block:
+   the SFU contract (ISA section 8) — SFU differential vs the block:
    29,771/29,771 bit-exact, M3).
 2. Marshal launches from the pinned records: §9 param blocks
    per stage — VS input/output record arrays; FS stamp records
@@ -439,7 +439,7 @@ block shell. One block serves all three stage roles.
    construction; correctness rides on request_id (M3;
    synchronous form at M2 behind the same format; tunnels
    since fabric stage 1).
-2. Bounds-check every handle (D-ISA-13): aligned to its
+2. Bounds-check every handle (ISA section 5.3): aligned to its
    descriptor size and fully inside the table's byte size;
    violations return FAULT and SH faults the warp (M2).
 3. Sample: the calculating sampler (`lgpu_tex_sample.c`,

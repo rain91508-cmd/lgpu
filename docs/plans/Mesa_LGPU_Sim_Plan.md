@@ -81,7 +81,7 @@ demo binary renders both ways for comparison.
   from llvmpipe state. This collapses the whole VA/MM U problem
   for the quick version — the FL model later reintroduces the
   real map behind the same ISA semantics.
-- **Descriptors the D-ISA-13 way:** at draw/dispatch time the
+- **Descriptors the ADR-0013 way:** at draw/dispatch time the
   backend builds the resident image/sampler descriptor tables
   from llvmpipe's texture/sampler state (the lp_jit texture
   structs) in the HW doc §6 formats, and publishes handles in
@@ -93,11 +93,11 @@ demo binary renders both ways for comparison.
   (llvmpipe's rasterizer already evaluated the same plane
   equations); rtwrite/zwrite write the shim's output buffers,
   which the shim copies into the stamp's color/depth/mask.
-- SFU implements the D-ISA-12 contract algorithms in C++ (the
+- SFU implements the ADR-0012 contract algorithms in C++ (the
   second implementation of the contract; the Python FL will be
   the third, and the contract is what keeps them honest).
 - One stamp per warp in v0 (lanes 16-31 inactive) — a documented
-  deviation from D-ISA-10's two-stamps-per-warp packing, purely
+  deviation from ADR-0010's two-stamps-per-warp packing, purely
   a shim convenience; semantics per lane are unchanged.
 
 ## 4. Image-equivalence gates
@@ -108,7 +108,7 @@ demo binary renders both ways for comparison.
 - **Textured quad** (new small test app): pixel-exact, same
   reasoning; exercises tex.* + handles end to end.
 - **Mandelbulb: diff-reported, not exact.** Its shaders are
-  SFU-heavy; our D-ISA-12 SFU algorithms legitimately differ
+  SFU-heavy; our ADR-0012 SFU algorithms legitimately differ
   from gallivm's x86 paths in last ULPs. Gate: >= 99.9% pixels
   exact at 800x600 (full 4K is too slow for an interpreter),
   max per-channel delta reported, diff PNG saved. A worse result
@@ -157,7 +157,7 @@ demo binary renders both ways for comparison.
 ## 7. Relationship to the other plans
 
 - Reuses from Shader_ISA_Bringup_Plan.md: intrinsics list,
-  .insn lowering, ELF v0, lgpu_isa.py, the D-ISA-12 SFU
+  .insn lowering, ELF v0, lgpu_isa.py, the ADR-0012 SFU
   contract, the shader ladder (as the §4 test set's skeleton).
 - In this phase, alongside S1–S5: Spike modification and
   differential (bring-up plan workstream B and milestones

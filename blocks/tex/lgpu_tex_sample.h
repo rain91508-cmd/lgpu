@@ -2,7 +2,7 @@
 //
 // Hardware cannot JIT, so sampling here is a calculation, not a
 // compilation: the (texture state, sampler state) pair arrives as
-// data (the pinned D-ISA-13 descriptors, decoded by the shell) and
+// data (the pinned ADR-0013 descriptors, decoded by the shell) and
 // this file computes texel values from it directly, in plain C.
 // It replaces the sim phase's gallivm JIT service (lp_lgpu_tex.c),
 // which remains in the Mesa fork for the sim phase only; this file

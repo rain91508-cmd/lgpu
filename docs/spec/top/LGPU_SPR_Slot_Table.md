@@ -1,10 +1,8 @@
 # LGPU SPR Slot Layout Table
 
-Status: RULED as drafted, 2026-12-12. Written 2026-12-08 for ruling
-as one document before Landing 2 starts (process ruled 2026-12-08,
-item 4(a) of the pre-implementation set). Companion to
-`docs/spec/top/LGPU_SPR_RV32_Design.md`. Nothing in this table is implemented
-yet; Landing 2 codes the translator and the shader core against it.
+Companion to `docs/spec/top/LGPU_SPR_RV32_Design.md`. The translator
+and the shader core code against this table. Provenance stands in
+ADR-0015 and the landing records.
 
 ## 0. Conventions that govern every form
 

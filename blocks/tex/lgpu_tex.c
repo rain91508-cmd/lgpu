@@ -12,13 +12,13 @@
 // the arithmetic of gallivm's lp_build_sample_soa_code for the
 // covered set and faulting anything outside it. What the block
 // adds is the descriptor decode the sim got from llvmpipe's live
-// draw state: the pinned LGPU descriptor tables (D-ISA-13) are
+// draw state: the pinned LGPU descriptor tables (ADR-0013) are
 // read here and handed to the sampler as plain data. Descriptor
 // base_va fields are GPU-space offsets; the block reaches the
 // descriptor tables and texel data through bus transactions
 // only -- no window grant.
 //
-// Handle validation is D-ISA-13's: a handle must be entry-aligned
+// Handle validation is ADR-0013's: a handle must be entry-aligned
 // and inside the table published in the request's launch state, or
 // the request faults (the SH block turns a fault response into a
 // warp fault).

@@ -110,7 +110,7 @@ config, Xlgpu groups (setrecon/syncwarp/ballot/vote/kill, shfl/redux
 with explicit member masks, tex.* sends, interp/rtwrite/zwrite/
 endpgm, bar.wg + scoped fences, SFU set), scoped memory-model
 summary (RVWMO + .wg/.gpu/.sys, moral strength), encoding plan
-(custom-0/custom-1), launch ABI. Six decisions (D-ISA-1..6) and six
+(custom-0/custom-1), launch ABI. Six decisions (ADR-0001..ADR-0006) and six
 open items (O1–O6) recorded in its §11 for ruling. AMD ISA study
 (2026-11-28) informed the contra-decisions: no waitcnt (scoreboard
 interlock instead), no EXP (VS outputs are stores), deferred kill
@@ -121,7 +121,7 @@ warp is **32 threads** (was 16 in the S0-1 sub-decisions), matching
 NVIDIA and AMD-graphics; the physical SIMD width is an
 implementation choice and a warp may execute over multiple cycles
 (the v1 model keeps physical width 16 = two passes per warp
-instruction). Conformed across the ISA spec (D-ISA-10), the SIMT
+instruction). Conformed across the ISA spec (ADR-0010), the SIMT
 study, the base spec, and the HW doc: masks are 32-bit, the mask
 stack bound is 31 live entries at depth = warp width 32, and a
 fragment warp pairs two 4×4 stamps of one primitive.

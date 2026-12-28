@@ -133,7 +133,7 @@ _Static_assert(sizeof(struct lgpu_draw_state3_ext) == 32,
 // accepted: its semantics is per-channel conversion, not a texel
 // move. Out-of-range lanes are dropped (no fault, no write).
 // Other formats fault, as do misaligned / out-of-table handles
-// (D-ISA-13, as for all ops).
+// (ADR-0013, as for all ops).
 
 //   IATOM (the iatom group, pinned 2026-12-07): the request's
 //   group field carries LGPU_IATOM_FUNCT5 (tex-group requests

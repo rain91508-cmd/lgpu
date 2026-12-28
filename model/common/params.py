@@ -20,7 +20,7 @@ class LGPUParams:
     XVES_PER_CORE: int = 8        # XVE vector engines per Xe-core
     SAMPLERS_PER_CORE: int = 8    # texture/sampler units per Xe-core
 
-    # Warp execution (ISA spec D-ISA-10): the architectural warp is 32
+    # Warp execution (ISA spec ADR-0010): the architectural warp is 32
     # threads; the physical datapath is 16 lanes, so one warp
     # instruction executes in two passes. Physical width is an
     # implementation choice and may differ per model level.
