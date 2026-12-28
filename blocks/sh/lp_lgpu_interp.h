@@ -267,14 +267,20 @@ struct lp_lgpu_warp_state {
     * per-lane stride it provisioned (frame-size dependent where
     * the shim sizes stacks to the program). Lane l's own stack
     * window is [stack_gpu_base + l*stack_stride,
-    * stack_gpu_base + (l+1)*stack_stride). Stores into it are the
-    * lane's private data flow (the translator demotes cross-block
-    * SSA values and phis to stack slots), not side effects, and
-    * are exempt from the killed gate in the interpreter's store
-    * cases; stores that leave the lane (global/SSBO/image) and
-    * AMOs stay gated. */
+    * stack_gpu_base + (l+1)*stack_stride) -- the guest-visible,
+    * logical layout, unchanged by the transposed physical backing
+    * below. Stores into it are the lane's private data flow (the
+    * translator demotes cross-block SSA values and phis to stack
+    * slots), not side effects, and are exempt from the killed
+    * gate in the interpreter's store cases; stores that leave
+    * the lane (global/SSBO/image) and AMOs stay gated. */
    uint32_t stack_gpu_base;
    uint32_t stack_stride;
+   /* Lanes in one stack slice for the transposed SoA backing
+    * (Q13): the warp width, except the GS shim's 4-primitive
+    * packing. 0 reads as the warp width. The physical layout
+    * and binding contract are in lp_lgpu_interp.c. */
+   uint32_t stack_lanes;
 
    /* Bus seam (this copy): guest addresses that are neither SLM
     * nor inside one of these two declared local windows are
@@ -499,6 +505,16 @@ uint64_t lp_lgpu_bus_atomic(uint32_t addr, unsigned amo_op,
 uint64_t lp_lgpu_local_atomic(uint8_t *ptr, unsigned amo_op,
                               unsigned size, uint64_t operand,
                               uint64_t comparand);
+
+/* One AMO against the transposed stack arena (Q13, defined in
+ * lp_lgpu_interp.c; mirrors the mesa copy): returns true and
+ * the old value when [addr, addr+size) lies wholly in the
+ * arena, false otherwise. amo_mem tries this before the local
+ * window / bus classification. */
+bool lp_lgpu_stack_atomic(struct lp_lgpu_warp_state *w, uint32_t addr,
+                          unsigned amo_op, unsigned size,
+                          uint64_t operand, uint64_t comparand,
+                          uint64_t *old_out);
 
 #endif
 

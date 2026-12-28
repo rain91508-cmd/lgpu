@@ -352,6 +352,7 @@ static int run_vs(const struct lgpu_sh_req *q,
   w.local_stack_size = 32 * STACK_PER_LANE;
   w.stack_gpu_base = LGPU_SH_STACK_GUEST_BASE;
   w.stack_stride = STACK_PER_LANE;
+  w.stack_lanes = 32;
   int rc = lp_lgpu_warp_run(&w, prog, b->vs_words);
   if (rc != 0)
     LGPU_LOG(SH, "lgpu_sh: VS fault pc=%u word=0x%08x\n",
@@ -402,6 +403,7 @@ static int run_fs(const struct lgpu_sh_req *q,
   w.local_stack_size = 32 * STACK_PER_LANE;
   w.stack_gpu_base = LGPU_SH_STACK_GUEST_BASE;
   w.stack_stride = STACK_PER_LANE;
+  w.stack_lanes = 32;
   w.interp_a0 = q->coef_a0;
   w.interp_dadx = q->coef_dadx;
   w.interp_dady = q->coef_dady;
@@ -1028,6 +1030,7 @@ static void sh3_launch(struct sh3_slot *s, const struct lgpu_sh2_req *q) {
   w->local_stack_size = 32 * STACK_PER_LANE;
   w->stack_gpu_base = LGPU_SH_STACK_GUEST_BASE;
   w->stack_stride = STACK_PER_LANE;
+  w->stack_lanes = 32;
   if (q->stage == LGPU_SH_VS) {
     s->ds = NULL;
     // Section 9 VS param block (2026-12-20 amendment, xlate
@@ -1436,6 +1439,7 @@ static void sh4_run_workgroup(const struct lgpu_sh4_req *q) {
     w->stack_gpu_base = LGPU_SH_STACK_GUEST_BASE +
                         (uint32_t)wi * 32 * LGPU_M4_CS_STACK_PER_LANE;
     w->stack_stride = LGPU_M4_CS_STACK_PER_LANE;
+    w->stack_lanes = 32;
     w->csr_read = sh4_csr_read;
     w->csr_opaque = c;
     // tex_op stays NULL: a tex send in a CS warp faults (the sim

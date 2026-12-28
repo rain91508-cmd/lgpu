@@ -187,6 +187,7 @@ Addresses below are v0.1 assignments.
 | 0x8D7 | `lgpu.instanceid` | VS | Instance ID |
 | 0x8D8 | `lgpu.baseinstance` | VS | First instance of the draw (its start-instance parameter) |
 | 0x8D9 | `lgpu.viewindex` | VS/FS | Multiview view index of the draw |
+| 0x8DB | `lgpu.samplemaskin` | FS | Sample mask in: per-pixel coverage bitmask (`gl_SampleMaskIn`; bit s set iff sample s of the pixel is covered, 1 when not multisampled) |
 | 0x8DE | `lgpu.drawid` | VS | Draw ID within the multi-draw (gl_DrawID; 0 for a single draw) |
 | 0x8DF | `lgpu.firstvertex` | VS | First vertex of the draw (gl_FirstVertex; the draw's vertex_id_offset, capability tranche) |
 | 0x8E3–0x8E5 | `lgpu.tesscoord.x/y/z` | TES | Domain-point coordinates as f32 bit patterns (gl_TessCoord); z is the barycentric `1-u-v` for triangle domains, else 0 (stage execution landing 1) |
@@ -198,6 +199,33 @@ Addresses below are v0.1 assignments.
 | 0x8E0 | `lgpu.warpwidth` | 32 (the warp width; exposed, not hidden — PTX `WARP_SZ` precedent) |
 | 0x8E1 | `lgpu.stage` | Shader stage enum: 0 VS, 1 FS, 2 CS, 3 TES, 4 TCS, 5 GS, 6 MESH, 7 TASK (TES/TCS/GS/MESH/TASK pinned at stage execution landing 1; a value names the launch stage, execution lands per stage) |
 | 0x8E2 | `lgpu.slmsize` | SLM size in bytes available to this workgroup |
+
+**State — per-lane, read-only through Zicsr** (changed only by
+its own instruction):
+| CSR | Name | Value |
+|---|---|---|
+| 0x8DA | `lgpu.sprmap` | SPR window base bank (0..29, reset 0); changed only by `spr.map` (§5.3) |
+
+**Dynamic counters — uniform at any instant, read-only** (the
+value changes over time, so two reads need not agree):
+| CSR | Name | Value |
+|---|---|---|
+| 0x8DC | `lgpu.clock.lo` | Shader clock, low word |
+| 0x8DD | `lgpu.clock.hi` | Shader clock, high word |
+
+The shader clock is the host monotonic clock in nanoseconds —
+the quantity the reference JIT's time hook returns
+(`clockARB` / `OpReadClockKHR`) — read as two 32-bit halves; a
+reader that needs the 64-bit value reads lo first, then hi, so
+the assembled pair is monotonic. The clock CSRs are kept, not
+removed (Q10 census, 2026-12-28): the translator emits them
+for `nir_intrinsic_shader_clock`, every stage shim serves them
+live, the device advertises `shader_clock`, and 12 executed
+`glsl.shader_clock` CTS cases (compute/fragment/vertex) sit in
+the strict `glsl.` group — removal would decline executed
+cases or fabricate the value. Note the queue's "0x8DB–0x8DD"
+range conflated two allocations: 0x8DB is `lgpu.samplemaskin`
+(above), not clock; only 0x8DC/0x8DD are the clock.
 
 No writable Xlgpu CSRs exist in v1. FP control is the standard `fcsr`.
 
@@ -427,7 +455,7 @@ host addresses never appear in shader-visible registers. The
 |---|---|---|
 | All other VAs | **Global** (device DRAM via L2) | Cached in L1/L2; the default for loads, stores, AMOs, descriptor fetches, stacks. |
 | `0xFFFE_0000 + [0, slmsize)` | **SLM aperture** | Core-local shared memory: accesses never leave the executing Xe-core, are not L1-cached (the SLM *is* the storage), and AMOs to them execute in-core. The aperture base is a fixed architectural constant; each core maps its own SLM there (AMD FLAT-aperture precedent). Only the low `lgpu.slmsize` bytes are valid; beyond → fault. |
-| Per-lane stack ranges | **Private** | Ordinary global addresses by construction (the driver allocates per-thread stack slots in DRAM); "private" is an allocation convention, not an address space — exactly PTX's `.local` realization. Stack traffic is L1-cached and typically coalesces poorly; that is accepted, as on NVIDIA. |
+| Per-lane stack ranges | **Private** | Ordinary global addresses by construction (the driver allocates per-thread stack slots in DRAM); "private" is an allocation convention, not an address space — exactly PTX's `.local` realization. Guest-visible stack addresses are logical and contiguous per lane (`sp` arithmetic, frame offsets and private-array addressing are ordinary); the physical backing of one warp slice is **transposed SoA**: the 4-byte word at logical offset o in lane l sits at physical offset (o/4)·128 + l·4 within the slice, so same-offset accesses from all 32 lanes touch one contiguous 128-byte row and coalesce in L1 (Q13, the CUDA local-memory interleave form). The interleave is below the guest address, in the memory path: it changes no shader-visible address or value, and word-crossing accesses gather/scatter through the same mapping. |
 
 An access to an address that belongs to no mapped object is a
 **clean fault**: the access traps with the faulting GPU address
