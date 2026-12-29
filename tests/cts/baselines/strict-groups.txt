@@ -3,32 +3,36 @@
 # joins this file only when a recount proves it at zero
 # declines (strict-per-group policy, 2026-12-04/23).
 #
-# 27 groups were strict after the CI recount of
-# 2026-12-25 (the original 9 tranche groups plus 18
-# tranche-1 / mechanism groups; see
-# docs/records/ci-recount-2026-12-25.md) and were
-# re-proved at zero declines by the CI recount of
-# 2026-12-27
-# (https://github.com/rain91508-cmd/lgpu/actions/runs/52101911342
-# + shard-8 recovery run 52139271512; mesa_ref
-# f1ae9d5e3242ecd012ed0b706d59f429d51d5229, lgpu a443241;
-# see docs/records/ci-recount-2026-12-27.md):
-# strict violations 0. That recount also proved 8
-# further groups at zero declines, added here:
-# renderpasses. and memory_model. (tranche 1, their
-# 2026-12-25 declines retired by the entrants fixes)
-# and transform_feedback., ycbcr., mesh_shader.,
-# tessellation., geometry. and
-# fragment_shader_interlock. (capability tranche,
-# admitted 2026-12-26) -- 35 strict groups total.
-# depth. and info. remain vacuous proofs (no
-# translated shaders). Strict checks declines only.
-# The 7 groups NOT in this file carry the recount's
-# 384 declining cases: binding_model. 144, dgc. 85,
-# ray_tracing_pipeline. 79, descriptor_indexing. 38,
-# sparse_resources. 22, ray_query. 8,
-# spirv_assembly. 8. See
-# docs/records/ci-recount-2026-12-27.md.
+# 35 groups were strict after the CI recount of
+# 2026-12-27 (see docs/records/ci-recount-2026-12-27.md)
+# and were re-proved at zero declines by the CI recount
+# of 2026-12-28
+# (https://github.com/rain91508-cmd/lgpu/actions/runs/52438808849
+# + shards-7,8 recovery run 52469787228; mesa_ref
+# 7219ccec666574394b3b7c0454bd5e8e40c58dd3, lgpu ba1c5db;
+# see docs/records/ci-recount-2026-12-28.md):
+# strict violations 0. That recount also proved the
+# remaining 18 groups at zero declines, added here:
+# the 7 groups that carried the Dec-27 declines
+# (binding_model., spirv_assembly.,
+# descriptor_indexing., ray_query.,
+# ray_tracing_pipeline., sparse_resources., dgc. --
+# their 384 declining cases all retired) and the 11
+# NIS-admitted groups (fragment_shading_rate.,
+# cooperative_vector., wsi.,
+# fragment_shading_barycentric., data_graph., video.,
+# protected_memory., tensor., graphicsfuzz.,
+# image_processing., drm_format_modifiers. -- the
+# unsupported-extension mass is NotSupported in both
+# arms, translated 0, declined 0; graphicsfuzz
+# executes 753 PASS-ON-LGPU, declined 0) -- 53 strict
+# groups total, the whole tranche (tests/cts/
+# groups.txt). depth., info. and the NIS
+# unsupported-extension groups are vacuous proofs (no
+# translated shaders). Strict checks declines only:
+# the recount's 11 divergences are in strict groups
+# (pipeline. 7, robustness. 4) and decline nowhere.
+# See docs/records/ci-recount-2026-12-28.md.
 dEQP-VK.api.
 dEQP-VK.image.
 dEQP-VK.texture.
@@ -41,10 +45,13 @@ dEQP-VK.query_pool.
 dEQP-VK.synchronization.
 dEQP-VK.synchronization2.
 dEQP-VK.renderpasses.
+dEQP-VK.binding_model.
+dEQP-VK.spirv_assembly.
 dEQP-VK.ssbo.
 dEQP-VK.ubo.
 dEQP-VK.memory.
 dEQP-VK.memory_model.
+dEQP-VK.descriptor_indexing.
 dEQP-VK.rasterization.
 dEQP-VK.clipping.
 dEQP-VK.depth.
@@ -60,7 +67,22 @@ dEQP-VK.subgroups.
 dEQP-VK.reconvergence.
 dEQP-VK.transform_feedback.
 dEQP-VK.ycbcr.
+dEQP-VK.ray_query.
+dEQP-VK.ray_tracing_pipeline.
 dEQP-VK.mesh_shader.
 dEQP-VK.tessellation.
 dEQP-VK.geometry.
+dEQP-VK.sparse_resources.
+dEQP-VK.dgc.
 dEQP-VK.fragment_shader_interlock.
+dEQP-VK.fragment_shading_rate.
+dEQP-VK.cooperative_vector.
+dEQP-VK.wsi.
+dEQP-VK.fragment_shading_barycentric.
+dEQP-VK.data_graph.
+dEQP-VK.video.
+dEQP-VK.protected_memory.
+dEQP-VK.tensor.
+dEQP-VK.graphicsfuzz.
+dEQP-VK.image_processing.
+dEQP-VK.drm_format_modifiers.
