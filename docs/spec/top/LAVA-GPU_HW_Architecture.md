@@ -146,7 +146,11 @@ Sub-blocks, in stream order:
   width replicated placement lanes, stitch sequencer issuing
   2*width triangles/cycle in ring order trailing placement,
   points/indices emitting in beats that slice the scalar
-  stream consecutively (bit-identical at every width). Sub-KB
+  stream consecutively (bit-identical at every width).
+  Exactness contract (ADR-0019, Q8.5 ruled (a)): bit-exact
+  transcription of the Microsoft FXP reference generator —
+  identical point/index streams vs the host oracle; clean-
+  room subdivision rejected. Sub-KB
   state per slice; worst-case buffers (4,225 points + 24,576
   indices at level 64) stream, never materialize. Index
   carriage is Q8.2 ruled (a) (ADR-0017): indices stream out

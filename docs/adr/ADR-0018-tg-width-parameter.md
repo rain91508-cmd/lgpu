@@ -115,7 +115,7 @@ tessellator-pricing-2026-12-28.md (priced options, scalar
 recommendation), tessellator-2026-12-28.md (Q8.1 landing),
 tessellator-q82-2026-12-28.md (Q8.2 landing, Q8.4 pose),
 tessellator-q84-2026-12-28.md (this landing, Q8.5 pose).
-Queue Q8 stays open for Q8.5 (exactness contract).
+Queue Q8 closed with Q8.5 (ADR-0019 bit-exact contract).
 
 ## Supersession
 
@@ -127,7 +127,8 @@ unchanged.
 
 ## Gaps
 
-Q8.5 exactness contract. SETUP widening past
+(Q8.5 exactness contract closed by ADR-0019.)
+SETUP widening past
 1 primitive/cycle is parameterized and coupled, not landed:
 no second setup unit exists yet. Block-pipeline draw
 integration (TCS->TG->TES) still waits on TCS/TES SH dispatch

@@ -299,7 +299,8 @@ entries here.
    no-allocate/evict-first, arena descriptor + append
    offset in the job, arena_next/written/flushes in the
    result record). Exercised by the TG gate
-   (`checker/tg_diff.py`, in the M5 chain): bit-exact vs
+   (`checker/tg_diff.py`, in the M5 chain; exactness
+   contract ADR-0019, Q8.5 ruled (a)): bit-exact vs
    the host generator over 672 jobs at each width 1/2/4
    (plus width-0 default form, beat/cycle fields asserted)
    plus multi-patch arena append, FIFO boundaries, and PA

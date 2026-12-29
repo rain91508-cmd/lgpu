@@ -217,7 +217,9 @@ architecture is this rule applied 22 times.
 
 ### TG — Tessellation generator · HW fixed function
 - **Lavapipe code:** `auxiliary/draw/draw_tess.c` TG carriage over
-  `lgpu_tg_core.h` (ADR-0016; the host CHWTessellator call is
+  `lgpu_tg_core.h` (ADR-0016; exactness contract ADR-0019,
+  Q8.5 ruled (a) bit-exact Microsoft FXP transcription,
+  clean-room rejected; the host CHWTessellator call is
   replaced by the TG model core, identical copy in lgpu
   `blocks/geom/`; the control/evaluation shaders are SH-V class,
   state `lp_state_tess.c`).

@@ -336,7 +336,9 @@ Each entry: **Maps to** (LAVA-GPU block and location) · **Function** ·
   Q8.4 ruled (b)): replicated placement lanes + stitch issue
   at 2*width triangles/cycle, beat emit slicing the scalar
   stream (bit-identical at every width), generation cycles
-  max(point beats, index beats).
+  max(point beats, index beats). Exactness contract
+  ADR-0019 (Q8.5 ruled (a)): bit-exact Microsoft FXP
+  transcription; clean-room subdivision rejected.
 - **Interfaces:** patch factors (24 B, from the TCS output record)
   in → generated-point stream (parametric coords) to SH-V/TES,
   index stream through a 64-index (128 B) staging FIFO into
