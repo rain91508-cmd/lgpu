@@ -12,7 +12,7 @@ architecture is also projected into two separated documents —
 hardware-visible formats, ruled mechanisms, physical parameters) and
 `LAVA-GPU_SW_Architecture_and_Mapping.md` (the driver stack, the
 software-owned structures and policies, and the per-block HW/SW seam
-table), and `LAVA-GPU_Block_Deep_Dive.md` (per block: the Mesa code it
+table), and `docs/records/LAVA-GPU_Block_Deep_Dive.md` (per block: the Mesa code it
 maps from, detailed function, data-path class per hop, key data
 structures, and the refinements R1–R11 the dive exposes). The boundary rule: hardware owns execution and the formats it
 interprets; software owns the API, all construction, and all
@@ -1082,6 +1082,6 @@ function partition), `GPU_Architecture_Specs_and_Lavapipe_Mapping.md`
 (the vendor survey and the organization decision),
 `LAVA-GPU_HW_Architecture.md` (the hardware projection of this spec),
 `LAVA-GPU_SW_Architecture_and_Mapping.md` (the software projection and
-the SW→HW mapping), `LAVA-GPU_Block_Deep_Dive.md` (the per-block
+the SW→HW mapping), `docs/records/LAVA-GPU_Block_Deep_Dive.md` (the per-block
 expansion of §3–§6), `diagrams/` (block diagrams, including the Xe2
 base organization this spec elaborates).*

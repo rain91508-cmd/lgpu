@@ -53,7 +53,7 @@ priced size saving against the proof burden above.
 
 HW architecture section 3.1 (Geometry Front-End), Base
 Model Spec TG section, Block Function Lists (TG),
-Block Deep Dive TG section. Code: blocks/geom/
+record docs/records/LAVA-GPU_Block_Deep_Dive.md TG section. Code: blocks/geom/
 lgpu_tg_core.h + tools/gen_tg_core.py, mesa draw_tess.c
 TG carriage.
 

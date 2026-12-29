@@ -1,3 +1,12 @@
+---
+kind: audit
+date: 2026-11-28
+topic: block-deep-dive
+queue-id: Q12
+blocks: []
+supersedes: []
+---
+
 # LAVA-GPU — Block Deep Dive
 
 **Purpose.** Take every Lavapipe function block down one level: which

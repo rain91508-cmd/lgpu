@@ -803,7 +803,7 @@ def enc_shfl_bfly(rd, rs1, rs2, fclass=False):
 # cannot alias interp (0x01), gfxio (0x02), or trace (funct7 0x7F,
 # low5 = 0x1F).
 #
-# Landing 2 (SPR redesign, docs/spec/top/LGPU_SPR_RV32_Design.md section
+# Landing 2 (SPR redesign, docs/records/LGPU_SPR_RV32_Design.md section
 # 2.1): the operand model is SPR banks, not the x-register group.
 # The R-format shape is unchanged; the fields are reinterpreted:
 #

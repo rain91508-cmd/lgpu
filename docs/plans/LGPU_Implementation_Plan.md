@@ -7,7 +7,7 @@ defines the stages, their order, their exit criteria, and the decisions
 that gate them. It builds on the architecture set already written:
 `Base_Model_Spec_LAVA-GPU.md` (functional record),
 `LAVA-GPU_HW_Architecture.md`, `LAVA-GPU_SW_Architecture_and_Mapping.md`,
-`LAVA-GPU_Block_Deep_Dive.md`, `Intel_GPU_Architecture_Overview.md`.
+`docs/records/LAVA-GPU_Block_Deep_Dive.md`, `Intel_GPU_Architecture_Overview.md`.
 
 **Method (per the project direction).** The cycle-level (CL) model and
 the RTL are both written in **PyMTL3**; the RTL is restricted to
@@ -195,7 +195,7 @@ tests against hand-computed cases before integration:
 ## 4. Stage 2 — Cycle-level model (PyMTL3)
 
 Goal: **the same workloads, cycle-counted**, with the architecture's
-performance questions answerable (the deep dive's R11 taxes, D2
+performance questions answerable (the deep-dive record's R11 taxes, D2
 scheduling behavior, L2 sizing).
 
 Method: re-implement each FL block as a PyMTL3 CL component behind the

@@ -5,8 +5,8 @@ Structure follows the hw-dev spec-flow folder structure
 in `queue.md`).
 
 - `spec/top/` — top-level spec set: base model, HW/SW architecture,
-  fabric, bus, interface formats, SFU/SPR/SoftFP design specs.
-- `spec/block/` — block spec set: block deep dive, block function lists.
+  fabric, bus, interface formats, SFU/SPR design specs.
+- `spec/block/` — block spec set: block function lists.
 - `spec/isa/` — ISA spec set (own set; see `spec/REQUIREMENTS.md`).
 - `spec/PROJECT_DICTIONARY.md`, `spec/REQUIREMENTS.md` — dictionary
   and spec-set registry.

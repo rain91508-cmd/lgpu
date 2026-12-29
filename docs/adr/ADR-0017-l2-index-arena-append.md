@@ -81,7 +81,7 @@ job boundary, never as silent overwrite.
 
 HW architecture section 3.1 (Geometry Front-End, TG/PA),
 Base Model Spec TG and PA sections, Block Function Lists
-(Geometry Front-End, TG/PA), Block Deep Dive TG/PA sections
+(Geometry Front-End, TG/PA), record docs/records/LAVA-GPU_Block_Deep_Dive.md TG/PA sections
 and data-flow matrix. Code: lgpu blocks/common/lgpu_tg.h
 (arena descriptor, FIFO depth, policy flags),
 blocks/geom/lgpu_tg.c (staging FIFO + arena append),

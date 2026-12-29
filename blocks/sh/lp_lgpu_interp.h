@@ -197,8 +197,8 @@ struct lp_lgpu_mask_frame {
 };
 
 /* SPR file geometry (Landing 2): 256 registers of 32 bits per
- * lane, organized as 32 banks of 8 slots (docs/LGPU_SPR_RV32_
- * Design.md section 1.1). */
+ * lane, organized as 32 banks of 8 slots
+ * (docs/records/LGPU_SPR_RV32_Design.md section 1.1). */
 #define LP_LGPU_SPR_BANKS 32
 #define LP_LGPU_SPR_BANK_SLOTS 8
 #define LP_LGPU_SPR_REGS (LP_LGPU_SPR_BANKS * LP_LGPU_SPR_BANK_SLOTS)

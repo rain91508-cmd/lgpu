@@ -99,7 +99,7 @@ sequential read, and binning see identical streams.
 
 HW architecture section 3.1 (Geometry Front-End, TG/SETUP),
 Base Model Spec TG and SETUP sections, Block Function Lists
-(Geometry Front-End, TG), Block Deep Dive TG section. Code:
+(Geometry Front-End, TG), record docs/records/LAVA-GPU_Block_Deep_Dive.md TG section. Code:
 lgpu blocks/geom/lgpu_tg_core.h + lgpu_tg.c,
 blocks/common/lgpu_tg.h (width/SETUP parameters, job/result
 fields), blocks/firmware/firmware.c (width stamp),

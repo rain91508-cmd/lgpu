@@ -1,3 +1,12 @@
+---
+kind: record
+date: 2026-12-04
+topic: softfp-adoption
+queue-id: Q12
+blocks: []
+supersedes: []
+---
+
 # LGPU Soft-FP Adoption — Berkeley SoftFloat in the fixed-function blocks
 
 Record of the 2026-12-04 landing (user-ruled): the fixed-function

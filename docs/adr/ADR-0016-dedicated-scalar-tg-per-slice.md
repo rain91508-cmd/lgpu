@@ -72,7 +72,7 @@ breaks the geometry phase (option (c)/(d)).
 
 HW architecture section 3.1 (Geometry Front-End), Base Model
 Spec TG section, Block Function Lists (Geometry Front-End,
-TG), Block Deep Dive TG section. Code: lgpu
+TG), record docs/records/LAVA-GPU_Block_Deep_Dive.md TG section. Code: lgpu
 blocks/geom/lgpu_tg.c + lgpu_tg_core.h, blocks/common/
 lgpu_tg.h (job/result formats), mesa draw_tess.c TG carriage.
 

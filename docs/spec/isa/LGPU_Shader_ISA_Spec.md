@@ -76,7 +76,7 @@ extension (§5). March string:
 extensions, which the Zfinx family replaces).
 
 *History: the base was RV64IMAFD + Zfh through 2026-12-08. The
-SPR/RV32 design record (docs/spec/top/LGPU_SPR_RV32_Design.md, ruled
+SPR/RV32 design record (docs/records/LGPU_SPR_RV32_Design.md, ruled
 2026-12-08) pivoted it to the form below — one 32-bit register file
 holding integers and FP bit patterns alike, and one 32-bit GPU
 address space — and Landing 1 (2026-12-12) carried the pivot into
@@ -392,7 +392,7 @@ the **spr push/pop group** (funct7 = (aux<<5)|0x07). The
 switch group was the spr transfer group from its 2026-12-08
 pin through Landing 2; **Landing 3 (user ruling 2026-12-14)
 retired the transfers and reused tag 0x06 for the switch**
-(docs/spec/top/LGPU_SPR_RV32_Design.md §1.2 as amended). All 256 SPR
+(docs/records/LGPU_SPR_RV32_Design.md §1.2 as amended). All 256 SPR
 words carry absolute names (spr0..spr255); spr0..spr23 alias
 x8..x31 — banks 0–2 are the GPR window's home banks. A
 window of 3 consecutive banks backs x8..x31; the mapped
