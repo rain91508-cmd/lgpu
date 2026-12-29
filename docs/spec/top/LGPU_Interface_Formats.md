@@ -356,7 +356,14 @@ Table bases and byte sizes are launch state. Path is draw state, then
 SH, then FS param qwords 0 to 3. Handles are per-slot table offsets.
 They publish at qword 4+slot. A handle aligns to its descriptor size.
 
-It lies fully inside the table byte size. Violations fault the warp.
+It lies fully inside the table byte size. Hardware checks
+this one time, at handle resolution. Violations fault the
+warp.
+
+That check covers the handle only. It does not cover data
+access through the descriptor. Hardware does no per-access
+bounds checking on descriptor data. Top HW section 6.2
+gives that rule.
 
 **Tex request.** `lgpu_tex_req` is 1408 B on ring Q2_TEXREQ. It holds
 funct3 and aux. Funct3 forms are sample, lod, bias, gather, fetch, load,

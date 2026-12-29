@@ -331,6 +331,9 @@ The address is the table base plus the handle.
 The sampler unit bounds-checks the handle against the table size.
 
 An out-of-range handle faults the warp.
+
+That check covers the handle only.
+It does not cover data access through the descriptor.
 Descriptors are therefore driver-built and driver-validated.
 Descriptors are never shader-shaped.
 Handles are ordinary data.
@@ -975,5 +978,10 @@ Provenance and supersession stand in the ADR entries.
 | ADR-0013 | Descriptor handles into resident tables | section 5.3 |
 | ADR-0014 | Setrecon reach tiers and the FS param-block map | sections 5.1, 8, 9 |
 | ADR-0015 | RV32 base pivot and 32-bit address space | sections 2, 3, 6, 9 |
+| ADR-0016 | Dedicated scalar tessellation generator per slice | none in this spec |
+| ADR-0017 | TG index carriage in an L2 index arena | none in this spec |
+| ADR-0018 | TG width parameter, coupled to SETUP bandwidth | none in this spec |
+| ADR-0019 | TG bit-exact transcription contract | none in this spec |
+| ADR-0020 | Containment at handle resolution only | section 5.3 |
 
 No open item stands in this section.

@@ -491,8 +491,16 @@ Tables stand in device memory. Shaders and the CS index the tables. A
 buffer entry is `{VA, size}`. An image entry is `{VA, format, dims, mip offsets, tiling}`. A sampler entry is 16 B of filter, wrap, and LOD
 state.
 
-Samplers consume it directly. Hardware does no per-access bounds
-checking. The only checking is in the shader binary itself.
+Samplers consume it directly.
+
+Hardware checks a handle one time. The check is at handle
+resolution. The handle must lie fully inside its table.
+Top Formats section 10 gives that check.
+
+Hardware does no per-access bounds checking on descriptor
+data. Buffer and image data access has no range check.
+The only checking on data access is in the shader binary
+itself.
 
 ### 6.3 Setup records and bin entries (arena formats)
 

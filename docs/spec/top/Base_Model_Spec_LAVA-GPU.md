@@ -1071,6 +1071,9 @@ The CS validates nothing per access.
 
 Bounds are a shader-compile-time matter.
 Bounds are also an API-contract matter, as in Vulkan.
+
+Hardware checks a handle at resolution only.
+Hardware does no per-access check on descriptor data.
 Push constants arrive as part of dispatch state.
 Push constants are preloaded into the receiving core.
 The preload target is the constant cache or the registers.

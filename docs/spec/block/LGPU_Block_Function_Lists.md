@@ -727,6 +727,9 @@ TEX is in Top Base section 3.4.
    A handle is fully inside the byte size of the table.
    A violation returns FAULT.
    SH then faults the warp.
+
+   That check covers the handle only.
+   It does not cover data access through the descriptor.
 3. TEX samples with a calculating sampler.
    Its source is `lgpu_tex_sample.c` in plain C.
    The sampler computes from the descriptor pair as data.
