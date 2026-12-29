@@ -60,7 +60,7 @@ term only by use, the definition says so by its home reference.
 | rtwrite | noun | The render-target write instruction. It delivers per-lane color and live or dead state to the ZS and ROP path. | ISA section 5.4 | export (for rtwrite) |
 | collective | noun | A lane data exchange form with an explicit member mask: shfl and redux forms. | ISA section 5.2 |  |
 | SFU contract | noun | The published per-op error bounds plus one FL-defined algorithm per SFU op. CL and RTL reproduce the algorithm bit-for-bit (ADR-0012). | ISA section 8; Top SFU_Algorithms |  |
-| SPR | noun | The scratchpad register space: 256 registers of 32 bits, 32 banks of 8 slots. The texture unit operand space under the SPR redesign. | ISA section 5.3; Top LGPU_SPR_RV32_Design |  |
+| SPR | noun | The scratchpad register space: 256 registers of 32 bits, 32 banks of 8 slots. The texture unit operand space under the SPR redesign. | ISA section 5.3; record docs/records/LGPU_SPR_RV32_Design.md |  |
 | SPR bank | noun | Eight consecutive SPR slots. A window of 3 consecutive banks backs x8 to x31. | ISA section 5.3 |  |
 | GPR window | noun | The 3-bank SPR window that backs x8 to x31. The mapped triple is per-lane state in the lgpu.sprmap CSR. | ISA section 5.3 |  |
 | slot | noun | One 32-bit SPR position. A form source layout occupies slots in a fixed order; results occupy the destination bank. | Top LGPU_SPR_Slot_Table section 0 |  |

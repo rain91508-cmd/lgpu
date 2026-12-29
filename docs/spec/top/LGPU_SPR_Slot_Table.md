@@ -1,6 +1,6 @@
 # LGPU SPR Slot Layout Table
 
-Companion to `docs/spec/top/LGPU_SPR_RV32_Design.md`. The translator
+Companion to `docs/records/LGPU_SPR_RV32_Design.md`. The translator
 and the shader core code against this table. Provenance stands in
 ADR-0015 and the landing records.
 

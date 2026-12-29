@@ -6,7 +6,7 @@
 
 ## Context
 
-The SPR redesign needed one register file and one address space. The design record is docs/spec/top/LGPU_SPR_RV32_Design.md. The base was RV64IMAFD + Zfh through 2026-12-08 (ISA spec section 2 history note, as drafted).
+The SPR redesign needed one register file and one address space. The design record is docs/records/LGPU_SPR_RV32_Design.md. The base was RV64IMAFD + Zfh through 2026-12-08 (ISA spec section 2 history note, as drafted).
 
 ## Decision
 
@@ -18,7 +18,7 @@ Host addresses never appear in shader-visible registers. A 64-bit integer is an 
 
 ## Homes
 
-ISA spec section 2, section 3, section 6, section 9. Top set: docs/spec/top/LGPU_SPR_RV32_Design.md, docs/spec/top/LGPU_SPR_Slot_Table.md.
+ISA spec section 2, section 3, section 6, section 9. Design record: docs/records/LGPU_SPR_RV32_Design.md. Top set: docs/spec/top/LGPU_SPR_Slot_Table.md.
 
 ## Dependents
 

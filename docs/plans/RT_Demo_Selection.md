@@ -130,7 +130,7 @@ stack locals rendered an all-miss image.
   frozen `lvp_bvh_*` format. In block terms the build therefore
   lands in **SW** (REC/COMP issue the build; MEM owns the AS storage
   and scratch) with the LBVH kernels executing as **SH-C compute
-  dispatches** on the SH block — exactly the deep dive's staging.
+  dispatches** on the SH block — exactly the deep-dive record's staging.
   The RT block's function list starts at a built BVH in DRAM.
 - **Traversal is the RT block.** The FS ray queries become
   tex-class sends from the SH block to the RT block process — the

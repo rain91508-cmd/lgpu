@@ -1,3 +1,12 @@
+---
+kind: record
+date: 2026-12-08
+topic: spr-rv32-design
+queue-id: Q12
+blocks: []
+supersedes: []
+---
+
 # LGPU SPR + RV32 Design Record
 
 Status: RULED design, not yet implemented. All decisions in this record were
