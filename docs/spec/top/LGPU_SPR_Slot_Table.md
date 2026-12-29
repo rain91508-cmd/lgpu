@@ -1,114 +1,118 @@
 # LGPU SPR Slot Layout Table
 
-Companion to `docs/records/LGPU_SPR_RV32_Design.md`. The translator
-and the shader core code against this table. Provenance stands in
-ADR-0015 and the landing records.
+All statements in this file are requirements. This table defines the SPR
+slot layout of every texture form. The translator and the shader core
+use this table. The SPR design record is `docs/records/LGPU_SPR_RV32_Design.md`.
 
 ## 0. Conventions that govern every form
 
-- Slots are 32-bit. A form's source layout occupies the source
-  bank(s) in a fixed order; results occupy the destination bank.
-  Slots are numbered across the two-bank space: slots 0–7 are the
-  first bank, slots 8–15 the second consecutive bank (bank b+1).
-- A form's bank count is set by what it stages: the translator
-  asserts the second-bank flag only when the layout crosses slot 7.
-  The texture unit reads exactly the slots its (form, descriptor)
-  shape requires; every other slot in an occupied bank is undefined
-  and never read.
-- Coordinates come first, in dimension order (x, y, z as the form's
-  dimensionality requires), with the array layer immediately after
-  the last spatial coordinate. Sampled forms carry coordinates and
-  layer as floats (as NIR delivers them); fetch / load / store /
-  atomic forms carry integer coordinates, layer included.
-- After the coordinate block, scalar and vector operands follow one
-  canonical relative order in every form that has them:
-  lod/bias, then ddx, then ddy, then comparator, then min-lod,
-  then offsets. A form's absolute slot numbers follow from which
-  predecessors it carries; the table below gives them per form for
-  the worst case.
-- Types: lod, bias, comparator, min-lod and gradients are float
-  scalars (one gradient component per spatial dimension, per
-  direction). Offsets are integers, one per spatial dimension,
-  never one for the layer. The fetch/load level is an integer
-  scalar; a multisample sample index is an integer scalar.
-- A 64-bit value (the R64 image forms) occupies two consecutive
-  slots, low word first. **Ruled: no alignment constraint** — a
-  pair may start at any slot. (The even-start alternative, with a
-  pad slot after an odd-length coordinate block, was considered
-  and not taken: the iatom worst case in §8 has no slot to give.)
-- Destination layouts are one bank for every current form: the
-  result set never exceeds 5 slots. The encoding's second
-  destination bank is headroom no current form uses.
-- The descriptor-query instruction (size / levels / samples) is
-  not in this table: it uses no SPR banks (ruled 2026-12-08,
-  item 7(c)).
+- Each slot is 32 bits wide. A form source layout occupies the source
+  banks in a fixed order. Results occupy the destination bank.
+- Slots have numbers across the two-bank space. Slots 0 to 7 are the
+  first bank. Slots 8 to 15 are the second bank, bank b+1.
+- The staged data sets the bank count of a form. The translator asserts
+  the second-bank flag only for a layout past slot 7.
+- The texture unit reads only the slots of the form shape. The
+  descriptor also sets the shape. Every other slot in an occupied bank
+  is undefined. The texture unit never reads those slots.
+- Coordinates come first, in dimension order. The order is x, y, then z,
+  as the dimensionality requires. The array layer follows the last
+  spatial coordinate at once.
+- Sampled forms carry float coordinates and a float layer. Fetch, load,
+  store, and atomic forms carry integer coordinates. The layer of those
+  forms is also an integer.
+- Scalar and vector operands follow the coordinate block. Every form
+  uses one canonical relative order for them. The order is lod or bias,
+  ddx, ddy, comparator, min-lod, then offsets.
+- The predecessors in a form set its absolute slot numbers. The tables
+  below give the numbers for the worst case.
+- Lod, bias, comparator, and min-lod are float scalars. Gradients are
+  float scalars. Each gradient has one component for each spatial
+  dimension, in each direction.
+- Offsets are integers, one for each spatial dimension. No offset exists
+  for the layer. The fetch or load level is an integer scalar. A
+  multisample sample index is an integer scalar.
+- A 64-bit value occupies two consecutive slots. The low word is first.
+  The R64 image forms use such values. No alignment constraint applies
+  to the pair. A pair can start at any slot.
+- Destination layouts use one bank for every current form. The result
+  set has at most 5 slots. No current form uses the second destination
+  bank of the encoding.
+- The descriptor-query instruction uses no SPR banks. It is not in this
+  table. Its forms are size, levels, and samples.
 
 ## 1. tex.sample (funct3 0) — implicit derivatives
 
-Source, worst case 9 slots (3D array, shadow, min-lod, offset):
+Source, worst case 9 slots. The worst case is a 3D array form with
+shadow, min-lod, and offset.
 
 | slots | content |
 |---|---|
-| 0–2 | coordinates x, y, z (as dimensionality requires) |
-| 3 | array layer (array forms only) |
-| next | comparator (shadow forms only) |
-| next | min-lod (when present) |
-| next… | offset components, one per spatial dimension |
+| 0–2 | coordinates x, y, z, as dimensionality requires |
+| 3 | array layer, array forms only |
+| next | comparator, shadow forms only |
+| next | min-lod, when present |
+| next… | offset components, one for each spatial dimension |
 
-A plain 2D sample stages slots 0–1 (plus slot 2 for the layer in
-array forms) and nothing else — one bank, staged through the
-GPR window in a few moves or fewer (Landing 3: staging is
-window moves under spr.map, not transfers). Only the everything-at-once case crosses into the
+A plain 2D sample stages slots 0 and 1 only. An array form adds slot 2
+for the layer. The GPR window stages the operands under spr.map. No
+transfers stage the sample. Only the full worst case crosses into the
 second bank.
 
 Destination: §5.
 
 ## 2. tex.sample_lod (funct3 1) and tex.sample_bias (funct3 2)
 
-Source, worst case 10 slots (3D array, shadow, min-lod, offset):
+Source, worst case 10 slots. The worst case is a 3D array form with
+shadow, min-lod, and offset.
 
 | slots | content |
 |---|---|
 | 0–2 | coordinates |
 | 3 | array layer |
-| 4 | lod (sample_lod) or bias (sample_bias) |
-| next | comparator (shadow forms only) |
-| next | min-lod (when present) |
+| 4 | lod for sample_lod, bias for sample_bias |
+| next | comparator, shadow forms only |
+| next | min-lod, when present |
 | next… | offset components |
 
 Destination: §5.
 
 ## 3. tex.gather (funct3 3)
 
-The component selector stays in the instruction's aux field, as
-ruled for the sparse group — it is not a slot. Gather exists only
-for 2D textures (arrays included); there is no 3D gather.
+The component selector is in the aux field of the instruction. It is not
+a slot. Gather exists only for 2D textures. Arrays are included. No 3D
+gather form exists.
 
-Source, worst case 11 slots (2D array, four-offset form):
+Source, worst case 11 slots. The worst case is a 2D array form with four
+offsets.
 
 | slots | content |
 |---|---|
 | 0–1 | coordinates x, y |
 | 2 | array layer |
-| 3… | offsets: the base form carries one offset (2 components); the four-offset form carries four offsets (8 components), in texel order |
+| 3… | offsets in texel order |
 
-Destination: the four gathered values of the selected component
-at slots 0–3; sparse residency per §5.
+The base form carries one offset of 2 components. The four-offset form
+carries four offsets of 8 components in total.
+
+Destination: the four gathered values of the selected component are at
+slots 0 to 3. Sparse residency follows §5.
 
 ## 4. tex.fetch (funct3 4) and tex.load (funct3 5)
 
-Integer coordinates. Source, worst case 5 slots, always one bank:
+Coordinates are integers. Source, worst case 5 slots. The source is
+always one bank.
 
 | slots | content |
 |---|---|
-| 0–2 | coordinates (integer) |
+| 0–2 | integer coordinates |
 | 3 | array layer |
-| 4 | level (fetch, mipmapped load) **or** sample index (multisample fetch/load) |
+| 4 | level, or sample index for multisample forms |
 
-One slot serves both post-coordinate roles: whether slot 4 is a
-level or a sample index is a property of the image descriptor,
-not of the instruction — the same convention the fetch path uses
-today.
+Slot 4 serves both post-coordinate roles. It is a level for fetch and
+for a mipmapped load. It is a sample index for a multisample fetch or
+load. The image descriptor sets the role of slot 4. The instruction does
+not set the role.
 
 Destination: §5.
 
@@ -116,83 +120,93 @@ Destination: §5.
 
 | slots | content |
 |---|---|
-| 0–3 | texel components, format-expanded (missing channels filled by the format defaults, view swizzle applied) |
-| 4 | sparse residency code (stex forms only) |
+| 0–3 | texel components, format-expanded |
+| 4 | sparse residency code, stex forms only |
 | 5–7 | undefined |
 
-Shadow forms put the single compared result at slot 0; slots 1–3
-are undefined. For stex.gather, slot 4 carries the per-texel
-residency bitmask (one bit per gathered texel); for the other
-stex forms it carries the residency code for the one texel
-addressed. Plain (non-sparse) forms never write slot 4.
+Format expansion fills missing channels with format defaults. The view
+swizzle applies to the components. Shadow forms put the single compared
+result at slot 0. Slots 1 to 3 are undefined for shadow forms.
+
+For stex.gather, slot 4 carries a per-texel residency bitmask. The
+bitmask has one bit for each gathered texel. For the other stex forms,
+slot 4 carries one residency code. The code is for the one addressed
+texel. Plain forms never write slot 4.
+
+Plain forms are the non-sparse forms.
 
 ## 6. tex.store (funct3 6)
 
-No destination bank: the instruction's destination-bank field is
-unused and the operation creates no outstanding state.
+The form has no destination bank. The destination-bank field of the
+instruction is unused. The operation creates no outstanding state.
 
 Source, exactly one bank in all cases:
 
 | slots | content |
 |---|---|
-| 0–3 | integer coordinates, then array layer (unused coordinate slots undefined) |
+| 0–3 | integer coordinates, then array layer |
 | 4–7 | the four data components to store |
 
-**Ruled:** the data block is anchored at slots 4–7 for
-every dimensionality, rather than packed immediately after the
-coordinates. The store is the one form whose data has no other
-positional cue, and a fixed anchor gives the shader core a single
-shape to decode; the cost is up to three undefined slots for
-low-dimensional stores.
+Unused coordinate slots are undefined. The data block is at slots 4 to 7
+for every dimensionality. It is not packed after the coordinates. The
+store data has no other positional cue. The fixed anchor gives the
+shader core one shape to decode.
+
+Low dimensionality stores can have up to three undefined slots.
 
 ## 7. stex forms (tag 0x05, funct3 0–5)
 
-Source layouts are identical to the tex form of the same funct3,
-slot for slot. Destination layouts are §5 including the residency
-slot. There is no sparse store form.
+Source layouts are identical to the tex form of the same funct3. The
+identity is slot for slot. Destination layouts follow §5. The residency
+slot is included. No sparse store form exists.
 
 ## 8. iatom forms (tag 0x04)
 
-Source, worst case 8 slots — always exactly one bank:
+Source, worst case 8 slots. The source is always exactly one bank.
 
 | slots | content |
 |---|---|
 | 0–2 | integer coordinates |
 | 3 | array layer |
-| next… | the RMW value: 1 slot, or a pair for 64-bit forms (width from the image descriptor's format, as ruled) |
-| next… | the compare value (compare-exchange forms only): 1 slot, or a pair for 64-bit forms |
+| next… | the RMW value, 1 slot or a 64-bit pair |
+| next… | the compare value, compare-exchange forms only |
 
-Destination: the operation's old value at slot 0 — or the pair at
-slots 0–1 for 64-bit forms. No other destination slot is written.
+The image descriptor format sets the value width. The compare value is 1
+slot, or a pair for 64-bit forms.
 
-Worst-case check: 3D array coordinates (4 slots) + a 64-bit value
-pair + a 64-bit compare pair = 8 slots. The form fits its bank
-with nothing to spare, which is the bound the one-bank source
-guarantee for iatom rests on.
+Destination: the old value of the operation is at slot 0. For 64-bit
+forms, the pair is at slots 0 and 1. No other destination slot is
+written.
+
+Worst case: 3D array coordinates use 4 slots. A 64-bit value pair and a
+64-bit compare pair add 4 slots. The total is 8 slots. The form fits its
+bank with nothing to spare. This bound supports the one-bank source
+guarantee for iatom.
 
 ## 9. Gradient form — tex sample with explicit derivatives (txd)
 
-txd has no funct3 of its own in the current pin (funct3 space is
-exhausted; the form arrives with Landing 2's re-encoding, per the
-design record). Its layout is tabled here so the re-encoding is
-designed against it.
+txd has no funct3 of its own in the current pin. The funct3 space is
+exhausted. The form takes a funct3 in the re-encoding. This table gives
+its layout for that re-encoding.
 
-Source, worst case 15 slots (3D array, shadow, min-lod, offset):
+Source, worst case 15 slots. The worst case is a 3D array form with
+shadow, min-lod, and offset.
 
 | slots | content |
 |---|---|
 | 0–2 | coordinates |
 | 3 | array layer |
-| 4–6 | ddx, one component per spatial dimension |
-| next… | ddy, one component per spatial dimension |
-| next | comparator (shadow forms only) |
-| next | min-lod (when present) |
+| 4–6 | ddx, one component for each spatial dimension |
+| next… | ddy, one component for each spatial dimension |
+| next | comparator, shadow forms only |
+| next | min-lod, when present |
 | next… | offset components |
 
-2D forms stage 4 + 2 + 2 = 8 slots before the scalar tail —
-exactly one bank without the tail, two with it. 3D is the only
-texture form whose operand set fundamentally requires the second
-source bank, which is the case the two-bank source exists for.
+A 2D form stages 8 slots before the scalar tail. The count is 4 + 2 + 2
+slots. That is one bank without the tail. It is two banks with the tail.
+
+The 3D form requires the second source bank. It is the only texture form
+with that requirement. The two-bank source exists for that case.
 
 Destination: §5.
 
@@ -200,10 +214,10 @@ Destination: §5.
 
 | form | src banks | dst banks |
 |---|---|---|
-| sample / sample_lod / sample_bias | 1 (2 only in the everything case) | 1 |
+| sample / sample_lod / sample_bias | 1, or 2 in the full worst case | 1 |
 | gather | 1–2 | 1 |
 | fetch / load | 1 | 1 |
 | store | 1 | — |
 | txd | 1–2 | 1 |
-| stex (all) | as tex | 1 |
+| stex, all forms | as tex | 1 |
 | iatom | 1 | 1 |

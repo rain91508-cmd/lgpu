@@ -1,36 +1,29 @@
 # LGPU Bus Interface
 
-The unified bus-access API for the LGPU block model:
-`blocks/common/lgpu_bus.h`, with its logging companion
-`blocks/common/lgpu_log.h`. Every access a hardware block process
-makes to modeled memory — the host space, the GPU space, or the
-MMIO register page — goes through this one header, as a
-**transaction**: the bus hands out no raw data pointers.
+All statements in this file are requirements. This file specifies the
+unified bus-access API of the LGPU block model. The API header is
+`blocks/common/lgpu_bus.h`. Its logging companion is
+`blocks/common/lgpu_log.h`.
 
-History: v1 of this API (the 2026-12-03 conversion) replaced 34
-per-block `map_file()` copies and raw `GPU(off)` pointer
-arithmetic with a checked pointer accessor (`lgpu_bus_ptr`), typed
-scalar helpers, and register helpers. **v2** (this document)
-removes the pointer form entirely: all data movement is
-transactional and burst-limited like AXI/CHI, ordering goes
-through a bus fence transaction, and diagnostics move to
-gem5-style per-module debug flags. Block semantics — offsets,
-polling behavior, statistics, output bytes — are unchanged (the
-full M5 gate chain passes: see the v2 commit).
+Every block access to modeled memory uses this header. Modeled memory is
+the host space, the GPU space, and the MMIO register page. Each access
+is a transaction. The bus hands out no raw data pointers. One window
+exception exists.
 
-**Fabric stage 1** (2026-12-04) adds the stream-tunnel API to
-the same header (`lgpu_bus_stream_*`, below): fixed-type FIFO
-channels between block instances, programmed by the firmware
-through a binding table, moving records through fabric-private
-backing instead of a modeled space. It is an addition, not a
-change: the transactional API above is untouched, and the full
-M5 gate chain passes with the tunnels in place.
+Its section below gives the exception.
+
+All data movement is transactional. Bursts have a size limit, as in AXI
+and CHI. Order uses a bus fence transaction. Diagnostics use per-module
+debug flags in gem5 style. Stream tunnels and the watch unit stand in
+the same header.
+
+Their sections below give both APIs.
 
 ## The API
 
-Header-only: static inline functions over per-process globals.
-Exactly one translation unit per binary defines the globals by
-defining `LGPU_BUS_GLOBALS` before including the header.
+The API is header-only. It is static inline functions over per-process
+globals. Exactly one translation unit in each binary defines the
+globals. It defines `LGPU_BUS_GLOBALS` before the header include.
 
 ```c
 /* spaces */
@@ -61,7 +54,7 @@ void lgpu_bus_wr64(int space, uint64_t off, uint64_t v);
 uint32_t lgpu_bus_reg_rd(uint32_t off);
 void     lgpu_bus_reg_wr(uint32_t off, uint32_t v);
 
-/* the atomic transaction (bus-atomic landing, 2026-12-05) */
+/* the atomic transaction */
 uint64_t lgpu_bus_atomic(int space, uint64_t off, int op,
                          unsigned width, uint64_t operand);
 
@@ -71,129 +64,141 @@ bool lgpu_bus_range_ok(int space, uint64_t off, uint64_t len);
 uint8_t *lgpu_bus_window(int space, uint64_t off, uint64_t len);
 ```
 
-`lgpu_bus_init` maps exactly the spaces named in the mask (the
-other paths are ignored and may be NULL) and records the bases;
-it also runs the one-time debug-flag parse (see Logging).
+`lgpu_bus_init` maps exactly the spaces in the mask. Other paths are
+ignored. They can be NULL. The call records the bases. It also runs the
+one-time debug-flag parse.
+
+The logging section below gives the parse.
 
 ### The burst rule
 
-`LGPU_BUS_MAX_BURST` (bytes, `#ifndef`-guarded, **default 256**)
-caps a single bus transaction. `lgpu_bus_read` / `lgpu_bus_write`
-validate the whole `[off, off+len)` range once, then execute any
-length as a sequence of transactions of at most
-`LGPU_BUS_MAX_BURST` bytes each, in order; every burst is
-individually traceable under the BUS flag. `lgpu_bus_copy` moves
-data between spaces burst-by-burst through a bounded staging
-buffer of `LGPU_BUS_MAX_BURST` bytes — no unbounded intermediate
-storage anywhere. A failed bounds check is a hard fault (message
-+ abort), the codebase's style for a model bug.
+`LGPU_BUS_MAX_BURST` caps one bus transaction. The unit is bytes. An
+`#ifndef` guard protects the definition. The default is 256.
 
-Register accesses are 4-byte transactions on the REG space
-through the same primitives (with the v1 alignment check kept);
-inside the bus, REG bursts move byte-by-byte through a volatile
-loop so doorbell/status polling semantics are preserved exactly.
+`lgpu_bus_read` and `lgpu_bus_write` validate the full range once. The
+range is `[off, off+len)`. They execute any length as a transaction
+sequence. Each transaction has at most `LGPU_BUS_MAX_BURST` bytes.
+Transactions run in order.
+
+Each burst is traceable under the BUS flag.
+
+`lgpu_bus_copy` moves data between spaces burst by burst. A bounded
+staging buffer holds each burst. Its size is `LGPU_BUS_MAX_BURST` bytes.
+No unbounded intermediate storage exists. A failed bounds check is a
+hard fault.
+
+The fault prints a message and aborts. That form marks a model defect.
+
+Register accesses are 4-byte transactions on the REG space. They use the
+same primitives. An alignment check applies inside the bus. REG bursts
+move byte by byte through a volatile loop. Doorbell and status polling
+semantics stay exact.
+
 Typed scalar accesses are single small transactions.
 
 ### Ordering: the bus fence
 
-`lgpu_bus_fence()` is a full-barrier transaction: its
-implementation (in the bus) performs the barrier and emits a
-trace event under the BUS flag. It replaces every direct
-`__sync_synchronize` in the hardware blocks one-for-one at the
-same sites — ring publication (record write → fence → head
-advance) and consumption (head read → fence → record read) keep
-exactly the v1 ordering. No block calls `__sync_synchronize`
-itself.
+`lgpu_bus_fence()` is a full-barrier transaction. Its bus implementation
+performs the barrier. It emits a trace event under the BUS flag. Blocks
+call it at each ordering site. Ring publication is record write, fence,
+then head advance.
+
+Ring consumption is head read, fence, then record read. No block calls
+`__sync_synchronize` itself.
 
 ### The atomic transaction: `lgpu_bus_atomic`
 
-`lgpu_bus_atomic(space, off, op, width, operand)` performs one
-indivisible read-modify-write of a single naturally aligned
-word (width 4 or 8) and returns the old value (bus-atomic
-landing, 2026-12-05, rulings G1–G3). The ISA assigns a global
-AMO's RMW to the memory system — global addresses execute at
-the L2 atomic units, `.gpu` scope, "atomics live where the
-data is coherent" (ISA §5.5) — so the bus performs the RMW
-itself, in one place; an issuing block never splits an AMO
-into a bus read and a bus write. Before this landing the SH
-interpreter did exactly that split, and its correctness rested
-entirely on the harness running a single SH process.
+`lgpu_bus_atomic(space, off, op, width, operand)` does one
+read-modify-write. The operation is indivisible. The word is single and
+naturally aligned. Width is 4 or 8. The result is the old value.
 
-- **G1 — one generic primitive.** `op` is an
-  `enum lgpu_bus_atomic_op` whose values are the RISC-V
-  A-extension funct5[6:2] codes (add, swap, xor, or, and,
-  signed/unsigned min/max) — the same decode the SH
-  interpreter produces from the instruction, so an AMO passes
-  from decoder to bus with no remapping table.
-- **G2 — GPU space only.** Any other space faults, as do a bad
-  width, an unaligned address, and an out-of-range one (an AMO
-  is a single aligned word, never a burst). aq/rl are not
-  modeled, exactly as the interpreter treats them.
-- **G3 — the write snoops like a write.** After the RMW, the
-  atomic runs the shared watch evaluator
-  (`lgpu_watch_snoop`, address-only trips, fabric W5) over its
-  word, exactly as a write burst does — the snoop domain stays
-  "every GPU-side bus write", with no atomic-shaped hole.
+ISA section 5.5 assigns a global AMO to the memory system. Global
+addresses execute at the L2 atomic units. Scope is `.gpu`. Atomics live
+where the data is coherent. The bus therefore performs the RMW itself,
+in one place.
 
-Inside the bus the RMW is a host `__atomic` compare-exchange
-loop on the mapped word: per-address, and indivisible across
-the block *processes* sharing the MAP_SHARED backing, not just
-across threads. Directed coverage:
-`blocks/checker/bus_atomic_test.c` (every op × width against a
-sequential reference; eight processes hammering adds on one
-word with the exact old-value multiset checked; a live watch
-trip on an atomic's write; the HOST-space fault).
+An issuing block never splits an AMO into a bus read and a bus write.
+
+- **One generic primitive:** `op` is an `enum lgpu_bus_atomic_op` value.
+  Values are RISC-V A-extension funct5[6:2] codes. Ops are add, swap,
+  xor, or, and, and signed and unsigned min and max. The SH interpreter
+  decode produces the same codes. An AMO passes from decoder to bus with
+  no remapping table.
+- **GPU space only:** Any other space faults. A bad width faults. An
+  unaligned address faults. An out-of-range address faults. An AMO is a
+  single aligned word, never a burst.
+
+  The aq and rl bits have no model. The interpreter treats them the same
+  way.
+- **The write snoops like a write:** After the RMW, the atomic runs the
+  shared watch evaluator. The evaluator is `lgpu_watch_snoop`. Trips are
+  address-only. It runs over the atomic word. A write burst runs the
+  same evaluator.
+
+  The snoop domain is every GPU-side bus write. No atomic-shaped hole
+  exists in that domain.
+
+Inside the bus, the RMW is a host `__atomic` compare-exchange loop. It
+operates on the mapped word. Indivisibility is per address. It holds
+across block processes. Processes share the MAP_SHARED backing.
+
+It is not only across threads.
 
 ### Validation without data movement: `lgpu_bus_range_ok`
 
-`lgpu_bus_range_ok(space, off, len)` answers whether
-`[off, off+len)` lies inside a mapped space. It touches no
-memory. It exists for the Copy Engine's untrusted job
-descriptors: DMA pre-validates every job-driven range with it
-(exactly where v1 used the non-faulting `try_ptr`), keeping the
-`LGPU_JOB_ERROR` contract — a bad job faults the *request*, not
-the process. DMA additionally enforces its standing rule that
-jobs may name the HOST and GPU spaces only, never REG.
+`lgpu_bus_range_ok(space, off, len)` reports range validity. It answers
+for `[off, off+len)` inside a mapped space. It touches no memory. The
+Copy Engine uses it for untrusted job descriptors. DMA pre-validates
+every job-driven range with it.
+
+The `LGPU_JOB_ERROR` contract stays intact. A bad job faults the
+request, not the process. DMA jobs can name HOST and GPU spaces only.
+They can never name REG.
 
 ### The window exception: `lgpu_bus_window`
 
-One compiled-code path cannot transact per access and is the
-**only** permitted use of a checked raw pointer, granted once at
-setup time by `lgpu_bus_window(space, off, len)` (bounds-checked;
-a failed check is a hard fault):
+One compiled-code path cannot transact for each access. It is the only
+permitted checked raw pointer use. `lgpu_bus_window` grants it once at
+setup time. The call is `lgpu_bus_window(space, off, len)`. The grant is
+bounds-checked.
 
-1. **SH shell → interpreter fetch.** The shell resolves the
-   shader program pointer once at launch; the interpreter's
-   instruction fetch reads through it. Fetch is compiled-code
-   execution, not a guest memory access.
+A failed check is a hard fault.
 
-No other call site may use `lgpu_bus_window`; the header comment
-says so, and the grep proof lists exactly this one class (four
-SH sites — VS, FS, and the two compute launch paths).
+1. **SH shell to interpreter fetch:** The shell resolves the shader
+   program pointer once at launch. Interpreter instruction fetch reads
+   through it. Fetch is compiled-code execution. It is not a guest
+   memory access.
 
-The second v2 exception — the TEX shell's grant for the JIT
-sampler's texture bases — closed on 2026-12-04: the block's
-sampler is now a calculating sampler (plain C over the
-descriptor pair), and every texel fetch is an `lgpu_bus_read`
-transaction. See the audit's 2026-12-04 revision (F3).
+No other call site can use `lgpu_bus_window`. The header comment states
+that rule. Exactly this one class uses it. The class has four SH sites.
+They are VS, FS, and two compute launch paths.
 
-## Stream tunnels (fabric stage 1)
+The TEX sampler uses no window grant. It is a calculating sampler in
+plain C. It works over the descriptor pair. Every texel fetch is an
+`lgpu_bus_read` transaction.
 
-The fabric stream API (governing spec:
-`docs/spec/top/LGPU_Fabric_Communication_Spec.md` §3; shared definitions
-in `blocks/common/lgpu_stream.h`). A **channel type** is fixed
-by the architecture — one producer block type, one consumer
-block type, one pinned record format, one scope, one FIFO
-depth. The registry (`lgpu_stream_types`, 10 types) holds
-VS_DISPATCH1 / FS_STAMP1 / FRAG1, VS_DISPATCH2 / FS_STAMP2 /
-FRAG2, TEX_REQ / TEX_RESP, RT_REQ / RT_RESP — the record
-formats are the existing `lgpu_*_req` / `lgpu_*_resp` structs,
-unchanged. A **tunnel** is one bound instance of a type: the
-firmware writes the binding table (`LGPU_GPU_OFF_TUNTAB` in
-GPU space, 32-byte bindings) with `enable = 0`, completes the
-set, and rings the commit doorbell (`LGPU_REG_TUN_COMMIT` — a
-generation counter). Bindings are frozen while a run executes;
-a tunnel's ID is its binding-table index.
+## Stream tunnels
+
+Top Fabric section 3 governs the fabric stream API. Shared definitions
+stand in `blocks/common/lgpu_stream.h`. A channel type is fixed by the
+architecture. It has one producer block type and one consumer block
+type. It has one pinned record format, one scope, and one FIFO depth.
+
+The registry is `lgpu_stream_types`. It holds 10 types. Types are
+VS_DISPATCH1, FS_STAMP1, and FRAG1. They are VS_DISPATCH2, FS_STAMP2,
+and FRAG2. They are TEX_REQ and TEX_RESP.
+
+They are RT_REQ and RT_RESP. Record formats are the existing request and
+response structs. Their names follow the `lgpu_*_req` and `lgpu_*_resp`
+forms.
+
+A tunnel is one bound instance of a type. Firmware writes the binding
+table in GPU space. The table offset is `LGPU_GPU_OFF_TUNTAB`. Bindings
+are 32 bytes. Firmware writes them with `enable = 0`.
+
+It completes the set. It then rings the commit doorbell
+`LGPU_REG_TUN_COMMIT`. The doorbell is a generation counter. Bindings
+are frozen during a run. A tunnel ID is its binding-table index.
 
 ```c
 void     lgpu_bus_stream_push(uint32_t tunnel, const void *rec);
@@ -208,77 +213,94 @@ int      lgpu_bus_stream_try_pop_any(const uint32_t *tunnels,
                                      uint32_t *which);
 ```
 
-Push blocks while the tunnel's FIFO is full and pop blocks
-while it is empty (a bounded 100 µs sleep-retry inside the
-call; tunnel waits keep this form — the watch unit below
-covers the ring waits that remain). `pop_any` arbitrates round-robin over the
-caller's inbound set — the scan starts after the last-served
-tunnel — and the returned tunnel id is the record's source
-identity (records carry no requester field). The `try_*` forms
-exist for callers that multiplex several concerns in one loop
-and cannot hard-block on one tunnel: SH's interpreter
-callbacks (a full TEX_REQ parks the warp instead — blocking
-there could deadlock against TEX's response push), SH's warp
-scheduler (response collection interleaved with slice
-execution; graphics input likewise), and the TEX/RT/BE service
-loops (they poll their residue concerns alongside).
+Push blocks on a full tunnel FIFO. Pop blocks on an empty FIFO. The wait
+inside the call is a bounded sleep-retry. The bound is 100 µs. Tunnel
+waits keep this form.
 
-Tunnel records do **not** move through a modeled space. The
-FIFOs live in fabric-private shared memory: a backing file
-beside the GPU backing (`<gpu_path>.fab`), created and mapped
-by the stream layer on first use — the same file-per-space
-pattern as the modeled spaces, but no block can address it
-through `lgpu_bus_read` / `lgpu_bus_write`; only the stream
-calls reach it. The layout (header page, per-tunnel SPSC
-state, fixed-stride slot areas) is pinned in `lgpu_stream.h`
-because the Python supervisors drive tunnels through it
-directly when they impersonate a producer or consumer, exactly
-as they drove the memory rings. FIFO discipline is the rings'
-SPSC discipline: head written by the producer only, tail by
-the consumer only.
+The watch unit covers the ring waits that remain.
 
-Activation is lazy and idempotent. Every stream call first
-re-resolves the process's view if `LGPU_REG_TUN_COMMIT`
-changed (`lgpu_stream_sync`): the first process to observe a
-new generation claims the activation under `flock`, writing
-each bound tunnel's depth/record size into the fabric state
-(a rebind over live state resets the FIFO state wholesale —
-bindings change only on a quiesced system); a generation of 0
-means no set is active, and the try forms then report
-empty/full, so a block launched against an unconfigured
-fabric simply sees no tunnel traffic. Per-tunnel progress is
-mirrored into GPU space (`LGPU_GPU_OFF_TUNSTAT`: cumulative
-pushed/popped per tunnel, each written by its own side of the
-stream calls, plus the bound type/depth from activation), so
-the firmware can read tunnel occupancy through its DRAM
-window — EXEC's D2 drain discipline depends on it before
-posting FLUSH (fabric spec §5).
+`pop_any` arbitrates round-robin over the inbound set of the caller. The
+scan starts after the last-served tunnel. The returned tunnel id is the
+source identity of the record. Records carry no requester field.
 
-Stream transfers are traced under the BUS flag as their own
-kind (`stream push` / `stream pop` lines), distinct from the
-rd/wr lines: they move no modeled-space bytes. Hard errors in
-the stream layer fault through `LGPU_ERR` like bus faults.
-Under `LGPU_NO_LOG` the stream layer's logging compiles away
-with the rest of the log layer; the mechanism is unaffected.
+The `try_*` forms serve multiplexed callers. Such callers cannot
+hard-block on one tunnel. SH interpreter callbacks are one case. A full
+TEX_REQ parks the warp instead. A block there can deadlock against the
+TEX response push.
 
-## Watch unit (fabric stage 2)
+The SH warp scheduler is another case. Response collection interleaves
+with slice execution. Graphics input interleaves the same way. TEX, RT,
+and BE service loops also use try forms. They poll residue concerns
+beside tunnel traffic.
 
-The fabric watch API (governing spec:
-`docs/spec/top/LGPU_Fabric_Communication_Spec.md` §2; shared
-definitions in `blocks/common/lgpu_watch.h`). The watch unit
-snoops bus writes against a firmware-allocated table of
-address ranges; a write that overlaps an enabled entry trips
-it — the owner block's pending bit (in the owner's local
-slot numbering) is set in the register page and its
-per-block wake counter is bumped — so a block's wait returns
-the trips it was waiting for instead of polling the
-waited-on location itself. Entries are 32 bytes (`{owner,
-slot, space, enable, base, size}`; space is a bus space id),
-the table sits at `LGPU_GPU_OFF_WATCHTAB` in GPU space, and
-the pool is `LGPU_WATCH_TABLE_SIZE` (32). Per-block notify
-state is register-page state, not table state:
-`LGPU_REG_WATCH_STAT` holds one {pending u32, wake u32} pair
-per block id. SH's reallocation bound is published at
+Tunnel records do not move through a modeled space. FIFOs live in
+fabric-private shared memory. A backing file stands beside the GPU
+backing. Its name is `<gpu_path>.fab`. The stream layer creates
+and maps it on first use.
+
+The pattern is the file-per-space pattern of modeled spaces. No block
+can address the file through bus reads or writes. Only stream calls
+reach it.
+
+The layout is pinned in `lgpu_stream.h`. It has a header page. It has
+per-tunnel SPSC state. It has fixed-stride slot areas. Python
+supervisors drive tunnels through the layout directly.
+
+They impersonate a producer or a consumer. FIFO discipline is the SPSC
+discipline of the rings. The producer alone writes head. The consumer
+alone writes tail.
+
+Activation is lazy and idempotent. Each stream call checks
+`LGPU_REG_TUN_COMMIT`. A change triggers re-resolution of the process
+view. The mechanism is `lgpu_stream_sync`. The first process at a new
+generation claims activation.
+
+The claim uses `flock`. It writes depth and record size for each bound
+tunnel. Values go into fabric state.
+
+A rebind over live state resets FIFO state in full. Bindings change only
+on a quiesced system. Generation 0 means no active set. Try forms then
+report empty or full. A block on an unconfigured fabric sees no tunnel
+traffic.
+
+Per-tunnel progress mirrors into GPU space. The offset is
+`LGPU_GPU_OFF_TUNSTAT`. It holds cumulative pushed and popped counts for
+each tunnel. Each side writes its own count. It holds bound type and
+depth from activation.
+
+Firmware reads tunnel occupancy through its DRAM window. The EXEC drain
+discipline depends on occupancy before FLUSH. Top Fabric section 5 gives
+that discipline.
+
+Stream transfers trace under the BUS flag. Their kind is their own kind.
+Lines are `stream push` and `stream pop`. They differ from rd and wr
+lines. They move no modeled-space bytes.
+
+Hard errors in the stream layer fault through `LGPU_ERR`. Bus faults use
+the same path. Under `LGPU_NO_LOG`, stream logging compiles away. It
+compiles away with the rest of the log layer. The mechanism is
+unaffected.
+
+## Watch unit
+
+Top Fabric section 2 governs the fabric watch API. Shared definitions
+stand in `blocks/common/lgpu_watch.h`. The watch unit snoops bus writes.
+It checks a firmware-allocated table of address ranges. A write that
+overlaps an enabled entry trips the unit.
+
+A trip sets the pending bit of the owner block. Bit numbering is local
+to the owner slot. The bit stands in the register page. The trip bumps
+the per-block wake counter. A block wait then returns its trips.
+
+It does not poll the waited-on location itself.
+
+Entries are 32 bytes. Fields are owner, slot, space, enable, base, and
+size. Space is a bus space id. The table stands at
+`LGPU_GPU_OFF_WATCHTAB` in GPU space. The pool is
+`LGPU_WATCH_TABLE_SIZE`, which is 32.
+
+Per-block notify state is register-page state. It is not table state.
+`LGPU_REG_WATCH_STAT` holds one pair for each block id. A pair holds pending u32 and wake u32. The SH reallocation bound stands at
 `LGPU_CFG_SH_WATCH_MAX`.
 
 ```c
@@ -286,59 +308,66 @@ void     lgpu_bus_watch_set_self(uint32_t blk);
 uint32_t lgpu_bus_watch_wait(uint32_t interest_mask);
 ```
 
-`lgpu_bus_watch_wait` returns pending∩interest with
-implicit clear — exactly the returned bits are cleared — and
-returns at once if any are already pending. Otherwise it
-suspends on the caller's wake counter: the counter is
-snapshotted before the pending re-check, so a trip landing
-between the check and the sleep still wakes the wait (in
-the process model the suspension is a bounded 50 µs
-sleep-retry keyed on the counter value; the contract is the
-return semantics). A return of 0 is backstop expiry
-(`LGPU_WATCH_BACKSTOP_US`, 1000 µs): the block re-checks its
-condition and re-waits, so correctness never depends on the
-watch. An interest mask of 0 is the pure backstop form —
-DMA's job-ring wait, whose producer is host software and
-can hold no entry. A block names itself once with
-`lgpu_bus_watch_set_self` (its own writes are masked out of
-the snoop, and its notify registers are the ones its waits
-read); blocks learn their slot masks from the firmware's
-assignment, pinned in `lgpu_watch.h`.
+`lgpu_bus_watch_wait` returns pending bits in the interest mask. Clear
+is implicit. Exactly the returned bits clear. The call returns at once
+on pending bits. Otherwise it suspends on the wake counter of the
+caller.
 
-The snoop sits in the bus write path: every
-`lgpu_bus_write` burst, every register write, and the
-destination side of every `lgpu_bus_copy` burst is
-range-checked against the active table — address-only, any
-overlap trips, per transaction. The notify writes
-themselves go through the raw burst path so they cannot
-recurse into the snoop. Activation mirrors the tunnels'
-table+commit discipline (`LGPU_REG_WATCH_COMMIT` is a
-generation counter; a generation of 0 means no set is
-active), with one difference: the watch keeps no
-fabric-private state, so there is nothing to claim under
-flock — a generation change only re-reads the table into
-the process's view, and notify state is never reset by
-activation (a stale pending bit costs at most one spurious
-immediate return; the backstop is the guarantee). Trips are
-traced under the BUS flag as their own kind (`watch trip`
-lines); under `LGPU_NO_LOG` the watch layer's logging
-compiles away with the rest of the log layer, the mechanism
-unaffected.
+The counter snapshot precedes the pending re-check. A trip between check
+and sleep still wakes the wait.
 
-Firmware writes are snooped too, but not by this layer: the
-firmware runs on Spike, whose platform hook evaluates the
-same table on its shared-memory and register-page device
-stores (the riscv-isa-sim fork; the entry format is
-mirrored there with its source pinned to `lgpu_watch.h`).
-Host-originated writes remain unobservable in principle —
-the host sends the GPU no snoop information — which is why
-the one host-produced wait (DMA's) is backstop-only by
-design.
+In the process model, suspension is a bounded sleep-retry. The bound is
+50 µs. The retry keys on the counter value. The contract is the return
+semantics. A return of 0 is backstop expiry.
+
+The backstop is `LGPU_WATCH_BACKSTOP_US`, 1000 µs. The block re-checks
+its condition and waits again. Correctness never depends on the watch.
+
+An interest mask of 0 is the pure backstop form. The DMA job-ring wait
+uses it. Its producer is host software. Host software can hold no entry.
+A block names itself once with `lgpu_bus_watch_set_self`.
+
+Its own writes mask out of the snoop. Its notify registers serve its
+waits. Blocks learn slot masks from firmware assignment. The assignment
+is pinned in `lgpu_watch.h`.
+
+The snoop stands in the bus write path. Each `lgpu_bus_write` burst gets
+a range check. Each register write gets a check. The destination side of
+each copy burst gets a check. Checks run against the active table.
+
+Checks are address-only. Any overlap trips, for each transaction. Notify
+writes use the raw burst path. They cannot recurse into the snoop.
+
+Activation mirrors tunnel discipline. Table and commit form the
+discipline. `LGPU_REG_WATCH_COMMIT` is a generation counter. Generation
+0 means no active set. One difference applies.
+
+The watch keeps no fabric-private state. Nothing needs a flock claim. A
+generation change only re-reads the table. The new table enters the
+process view. Activation never resets notify state.
+
+A stale pending bit costs one spurious immediate return at most. The
+backstop is the guarantee.
+
+Trips trace under the BUS flag as their own kind. Lines are `watch trip`
+lines. Under `LGPU_NO_LOG`, watch logging compiles away. It compiles
+away with the rest of the log layer. The mechanism is unaffected.
+
+Firmware writes get snoop coverage outside this layer. Firmware runs on
+Spike. Its platform hook evaluates the same table. It evaluates
+shared-memory stores. It evaluates register-page device stores.
+
+The hook stands in the riscv-isa-sim fork. The entry format mirrors
+there. Its source pin is `lgpu_watch.h`. Host-originated writes are
+unobservable in principle. The host sends the GPU no snoop information.
+
+The one host-produced wait is therefore backstop-only. That wait is the
+DMA wait.
 
 ## Logging: module debug flags
 
-`blocks/common/lgpu_log.h` provides the model's only diagnostic
-channels:
+`blocks/common/lgpu_log.h` provides the diagnostic channels of the
+model. They are its only diagnostic channels.
 
 ```c
 LGPU_LOG(MODULE, fmt, ...)   /* flag-gated module diagnostics */
@@ -347,158 +376,180 @@ LGPU_PERROR(msg)             /* perror, excludable              */
 LGPU_AUDIT(stream, fmt, ...) /* DMA audit log: not flag-gated   */
 ```
 
-Modules are **BUS, TEX, SH, GEOM, RAST, BE, RT, DMA** (gem5
-style). `LGPU_LOG(MODULE, ...)` prints to stderr only when
-MODULE's flag is enabled. The enabled set is parsed **once**,
-inside `lgpu_bus_init`, from `getenv("LGPU_DEBUG")`:
-comma-separated module names, case-insensitive, `all` enables
-everything. That getenv is the only one in the model (v1's
-`LGPU_BUS_TRACE` and TEX's `LGPU_TEX_DEBUG` are gone; bus
-transaction tracing is the BUS module's `LGPU_LOG` output, in the
-v1 trace line format).
+Modules are BUS, TEX, SH, GEOM, RAST, BE, RT, and DMA. The style is gem5
+style. `LGPU_LOG(MODULE, ...)` prints to stderr only with its flag
+enabled. The enabled set parses once. Parse stands inside
+`lgpu_bus_init`.
 
-**Default state** (LGPU_DEBUG unset): every block module enabled,
-BUS disabled. The blocks' ready/info lines were unconditional in
-v1 and are part of the model's observable behavior, so they stay
-visible unless the operator opts into selectivity; the bus trace
-is firehose-class (one line per transaction) and stays opt-in,
-as it was under `LGPU_BUS_TRACE`. Setting LGPU_DEBUG to any list
-replaces the default wholesale (e.g. `LGPU_DEBUG=Sh,Tex`);
-setting it empty silences all `LGPU_LOG` output.
+The source is `getenv("LGPU_DEBUG")`. Names are comma-separated and
+case-insensitive. The name `all` enables every module. That getenv is
+the only one in the model. Bus transaction tracing is BUS module
+`LGPU_LOG` output.
 
-`LGPU_ERR` is the always-on sibling for hard-error lines (usage
-errors, bus faults, per-request faults): visible in every normal
-build regardless of flags. `LGPU_PERROR(msg)` is `perror(msg)`
-normally. DMA's audit-log writes are an always-on observability
-stream, not diagnostics: they go through `LGPU_AUDIT`, are not
-flag-gated, and keep their file-open/write structure from the
-audit-log landing.
+Default state has `LGPU_DEBUG` unset. Every block module is enabled. BUS
+is disabled. Ready and info lines of blocks stay visible. They are
+observable behavior of the model.
 
-`LGPU_NO_LOG` remains the compile-time total exclusion for the
-formal-equivalence build: under it, `LGPU_LOG` / `LGPU_ERR` /
-`LGPU_PERROR` / `LGPU_AUDIT` all compile away **and** the
-LGPU_DEBUG parse (the model's only getenv) is compiled out.
-Verified by nm: no `fprintf`, `perror`, or `getenv` undefined
-symbols in any hardware-block object built with
-`-DLGPU_NO_LOG`.
+An operator can opt into selectivity. The bus trace is firehose-class.
+It has one line for each transaction. It stays opt-in. Any `LGPU_DEBUG`
+list replaces the default in full.
+
+An example is `LGPU_DEBUG=Sh,Tex`. An empty value silences all
+`LGPU_LOG` output.
+
+`LGPU_ERR` is the always-on sibling for hard-error lines. Cases are
+usage errors, bus faults, and per-request faults. It is visible in every
+normal build. Flags do not affect it. `LGPU_PERROR(msg)` is
+`perror(msg)` in normal builds.
+
+DMA audit-log writes are an always-on observability stream. They are not
+diagnostics. They go through `LGPU_AUDIT`. Flags do not gate them. They
+keep their file-open and write structure.
+
+`LGPU_NO_LOG` is the compile-time total exclusion. The formal
+equivalence build uses it. Under it, all four macros compile away. They
+are `LGPU_LOG`, `LGPU_ERR`, `LGPU_PERROR`, and `LGPU_AUDIT`. The
+LGPU_DEBUG parse also compiles out.
+
+That parse holds the only getenv of the model. No `fprintf`, `perror`,
+or `getenv` symbol is undefined in that build. The check covers every
+hardware-block object with `-DLGPU_NO_LOG`. The nm tool verifies it.
 
 ## Space and permission model
 
-The modeled spaces are the ones pinned in
-`blocks/common/lgpu_block.h`: the host space (16 MiB), the GPU
-space (64 MiB), and the 4 KiB register page. Permissions follow
-the G1 audit, enforced by construction: a process maps only the
-spaces it may touch, and an access to an unmapped space faults at
-the accessor.
+Modeled spaces stand in `blocks/common/lgpu_block.h`. Top Formats
+section 1 gives their sizes. Spaces are host space, GPU space, and the
+register page. Permissions hold by construction. A process maps only
+spaces that it can touch.
+
+An access to an unmapped space faults at the accessor.
 
 | process | maps |
 |---|---|
 | GEOM, RAST, BE, SH, TEX, RT | GPU + REG |
 | Copy Engine (DMA) | HOST + GPU + REG |
-| firmware (EXEC) | — (runs on Spike; see exclusions) |
-| host SW (FE/COMP/MEM/SUBMISSION/WSI) | not converted (see exclusions) |
+| firmware (EXEC) | none. It runs on Spike. Exclusions below give the rule. |
+| host SW (FE, COMP, MEM, SUBMISSION, WSI) | no bus conversion. Exclusions below give the rule. |
 
 ## Conversion rules
 
-- **Structures** (rings, records, descriptor tables) are never
-  dereferenced in place. Ring headers are accessed field-wise
-  through the typed helpers at `offsetof` positions; records are
-  read into block-local copies with `lgpu_bus_read`, processed
-  locally, and published with `lgpu_bus_write`, with
-  `lgpu_bus_fence()` at exactly the points the v1 code fenced.
-- **Block-to-block records** on the converted channels (fabric
-  spec §4) move through the stream calls, not through rings:
-  producers push, consumers pop or pop-any, and no block reads
-  another channel's head/tail words. The remaining rings
-  (firmware/host-posted: Q_GEOM, Q_RAST, Q2_GEOM, Q2_RAST,
-  Q4_SH, Q_BE/Q2_BE residue, CT, DMA) keep the ring discipline
-  above.
-- **Statistics** counters (`struct lgpu_stats`, u64 lanes) are
-  maintained by typed 64-bit read-modify-write at
+- **Structures:** Rings, records, and descriptor tables have no in-place
+  dereference. Ring headers use field-wise access. Access uses typed
+  helpers at `offsetof` positions. Records enter block-local copies with
+  `lgpu_bus_read`. Local code processes them.
+
+  `lgpu_bus_write` publishes them. `lgpu_bus_fence()` stands at each
+  ordering point.
+- **Block-to-block records:** Converted channels move records through
+  stream calls. Top Fabric section 4 names the channels. Producers push.
+  Consumers pop or pop-any. No block reads head or tail words of another
+  channel.
+
+  Other rings keep ring discipline. They are firmware and
+  host-posted rings. Names are Q_GEOM, Q_RAST, Q2_GEOM, and Q2_RAST.
+  Names also include Q4_SH and Q_BE/Q2_BE residue. CT and DMA complete
+  the list.
+- **Statistics:** Counters are `struct lgpu_stats` u64 lanes. Typed
+  64-bit read-modify-write maintains them. The address form is
   `stats_base + offsetof(struct lgpu_stats, c) + 8*i`.
-- **Scalars and registers** go through the typed helpers, never
-  raw dereferences. Register polls (doorbells, status) call
-  `lgpu_bus_reg_rd()` on every iteration; nothing caches a
+- **Scalars and registers:** Typed helpers carry all accesses. Raw
+  dereferences do not occur. Register polls call `lgpu_bus_reg_rd()` on
+  every iteration. Polls cover doorbells and status. Nothing caches a
   register value across a poll boundary.
-- **memcpy/memset** remain only on block-internal memory — local
-  structs, warp state, staging buffers (including the DMA fill
-  stage and the bus's own copy staging). No modeled-space operand
-  is ever a memcpy/memset argument; modeled data moves only
-  through the primitives.
-- **Guest-visible values are offsets.** Where SH marshals values
-  a shader will dereference — vertex in/out bases, constant and
-  SSBO bases, the TLAS handle, CS descriptor-heap entries and
-  param qwords — the value published is the GPU offset, and the
-  interpreter reaches it through the bus. No raw host pointer to
-  GPU-space data enters a guest register or a GPU-space record.
+- **memcpy and memset:** They remain on block-internal memory only.
+  Examples are local structs and warp state. Buffers for staging are another example. DMA fill stage and bus copy staging are included. No
+  modeled-space operand is a memcpy or memset argument.
+
+  Modeled data moves only through primitives.
+- **Guest-visible values are offsets:** SH marshals values for shader
+  dereference. Examples are vertex in and out bases. Constant and SSBO
+  bases are examples. The TLAS handle is an example. CS descriptor-heap
+  entries and param qwords are examples.
+
+  The published value is the GPU offset. The interpreter reaches it
+  through the bus. No raw host address enters a guest register. None
+  enters a GPU-space record.
 
 ## The SH interpreter seam
 
-`blocks/sh/lp_lgpu_interp.c` routes its device-memory loads and
-stores through the bus via its existing `load_mem`/`store_mem`
-seam: the accessors it needs (`lp_lgpu_bus_load` /
-`lp_lgpu_bus_store`) are declared in `lp_lgpu_interp.h` and bound
-in the shell to `lgpu_bus_read` / `lgpu_bus_write` on the GPU
-space. Address classes, in order:
+`blocks/sh/lp_lgpu_interp.c` routes device-memory loads and stores
+through the bus. It uses its `load_mem` and `store_mem` seam. Accessors
+are `lp_lgpu_bus_load` and `lp_lgpu_bus_store`. Declarations stand in
+`lp_lgpu_interp.h`. The shell binds them to bus read and write on GPU
+space.
 
-1. **SLM aperture** — core-local SRAM; served directly from the
-   shell's SLM buffer, as before. Not bus memory. (In v2 the
-   buffer is a shell-local array; the GPU-space CS-SLM region has
-   no remaining consumer and is unused backing.)
-2. **Declared local windows** — the param block and the per-lane
-   stack arena are core-local launch state (the SLM class): the
-   shell declares each warp's two windows in the warp state, and
-   accesses inside them are served directly. These name
-   SH-private memory, never GPU-space data.
-3. **Everything else** is a GPU-space offset and goes through the
-   bus. The old identity-map fallback (a guest address
-   reinterpreted as a host pointer) is gone; an address in none
-   of these classes faults in the bus.
+Address classes stand in order.
 
-Instruction fetch is the window exception above: the shell
-grants the program pointer via `lgpu_bus_window` at launch.
+1. **SLM aperture:** This class is core-local SRAM. The shell SLM buffer
+   serves it directly. It is not bus memory. The buffer is a shell-local
+   array. The GPU-space CS-SLM region has no consumer.
 
-AMOs take the same seam (bus-atomic landing, 2026-12-05): the
-interpreter issues each lane's AMO as one atomic request
-(`amo_mem`) and never performs the RMW itself. A bus-class
-address goes to `lp_lgpu_bus_atomic`, which the shell forwards
-to `lgpu_bus_atomic` — the RMW is executed in the bus, at L2.
-A core-local address (SLM aperture or a declared local window)
-goes to `lp_lgpu_local_atomic` with the resolved pointer, and
-the shell performs the RMW on its own memory — the SLM unit
-executing. Killed lanes issue no request: they read the
-current value and lose the side effect, like stores.
+   It is unused backing.
+2. **Declared local windows:** The param block is one window. The
+   per-lane stack arena is another. Both are core-local launch state in
+   the SLM class. The shell declares both windows in warp state.
+   Declaration is for each warp.
 
-The block copy of the interpreter therefore diverges from the
-Mesa fork's sim copy by this seam (as it already did by the M3
-tex scoreboard); the divergence is noted in the file banner. The
-RT traversal core (`blocks/rt/lgpu_trav.c`) diverges from its
-fork copy the same way: its private read helpers are bus typed
-reads on the GPU space and its interface takes no base pointer.
+   Accesses inside them serve directly. They name SH-private memory.
+   They never name GPU-space data.
+3. **All other addresses:** Each one is a GPU-space offset. It goes
+   through the bus. No identity-map fallback exists. A guest address
+   never becomes a host address by reinterpretation. An address in no
+   class faults in the bus.
+
+Instruction fetch is the window exception above. The shell grants the
+program pointer at launch. The grant uses `lgpu_bus_window`.
+
+AMOs use the same seam. The interpreter issues each lane AMO as one
+atomic request. The request form is `amo_mem`. It never performs the RMW
+itself. A bus-class address goes to `lp_lgpu_bus_atomic`.
+
+The shell forwards it to `lgpu_bus_atomic`. The bus executes the RMW at
+L2.
+
+A core-local address goes to `lp_lgpu_local_atomic`. It carries the
+resolved pointer. Core-local means SLM aperture or a declared local
+window. The shell performs the RMW on its own memory. That action is the
+SLM unit in execution.
+
+Killed lanes issue no request. They read the current value. They lose
+the side effect, as stores do.
+
+The block interpreter copy diverges from the Mesa fork sim copy. This
+seam is the cause. The file banner notes the divergence. The RT
+traversal core diverges from its fork copy the same way. Its file is
+`blocks/rt/lgpu_trav.c`.
+
+Its private read helpers are bus typed reads on GPU space. Its interface
+takes no base pointer.
 
 ## Exclusions and residuals
 
-- **Firmware** (`blocks/firmware/`) — not converted. It runs as
-  RISC-V code on Spike; its bus is Spike's platform (the mmap
-  DRAM window and the register-page device), and its register
-  access already goes through its HAL.
-- **Host software** (`blocks/host/`, `blocks/submission/`) — not
-  converted, by decision. Host SW accesses its own memory
-  natively; it reaches GPU space only through DMA jobs and MMIO
-  doorbells, which its mappings already enforce (MEM and
-  SUBMISSION do not map GPU space at all). The bus models the
-  hardware blocks' memory system, not the host's.
-- **Checker tooling** (`blocks/checker/`, incl. `tex_refd` and
-  `m1_harness.c`) — testbench, not blocks; not converted.
-- **The TEX sampling service** — converted 2026-12-04, by
-  replacement: the block's sampler is now LGPU-owned
-  calculating code (`blocks/tex/lgpu_tex_sample.c`) that reads
-  texels through the bus; no window grant remains in the block.
-  The fork's gallivm JIT service (`lp_lgpu_tex.c`) is untouched
-  in the fork, where it serves the sim phase and the TEX
-  checker's reference driver. The block's service file is a
-  deliberate divergence from the fork mirror (recorded in the
-  audit's 2026-12-04 revision), in the same class as the
-  interpreter and traveller divergences above.
-- **Process-private heap memory** (malloc'd buffers inside the
-  blocks) is not modeled space and stays native.
+- **Firmware:** Firmware in `blocks/firmware/` has no bus conversion. It
+  runs as RISC-V code on Spike. Its bus is the Spike platform. That
+  platform is an mmap DRAM window. It is also a register-page device.
+
+  Register access goes through its HAL.
+- **Host software:** Host software has no bus conversion. Its trees are
+  `blocks/host/` and `blocks/submission/`. It accesses its own memory
+  natively. It reaches GPU space only through DMA jobs. MMIO doorbells
+  are the other path.
+
+  Its mappings enforce that rule. MEM and SUBMISSION map no GPU space at
+  all. The bus models the hardware block memory system. It does not
+  model the host memory system.
+- **Checker tooling:** Checker tooling has no bus conversion. It stands
+  in `blocks/checker/`. It includes `tex_refd` and `m1_harness.c`. It is
+  testbench code, not blocks.
+- **TEX sampling service:** The block sampler is LGPU-owned code that
+  calculates samples. Its file is `blocks/tex/lgpu_tex_sample.c`. It
+  reads texels through the bus. No window grant remains in the block.
+  The fork gallivm JIT service is `lp_lgpu_tex.c`.
+
+  It stays untouched in the fork. It serves the sim phase. It serves the
+  TEX checker reference driver. The block service file diverges from the
+  fork mirror by design. Its class matches the interpreter divergence.
+
+  It matches the traveller divergence.
+- **Process-private heap memory:** Heap buffers inside blocks are not
+  modeled space. Malloc buffers are the example. They stay native.

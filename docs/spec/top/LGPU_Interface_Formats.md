@@ -1,458 +1,563 @@
-# LGPU Interface Formats — consolidated documentation
+# LGPU Interface Formats
 
-Status: written at M6 (phase closure), consolidating the formats
-pinned at M0–M5. Governing document:
-`docs/plans/LGPU_Block_Validation_Plan.md` §5 (the contract surface).
+All statements in this file are requirements. The headers are normative.
+This file is the map to the headers. Each format below lives in a common
+header. Headers are `blocks/common/lgpu_block.h`, `lgpu_m1.h`, and
+`lgpu_m2.h`.
 
-**The headers are normative; this document is the map to them.**
-Every format below lives in `blocks/common/lgpu_block.h` (M0),
-`lgpu_m1.h`, `lgpu_m2.h`, `lgpu_m3.h`, `lgpu_m4.h`, `lgpu_m5.h` —
-fixed-width, little-endian, naturally aligned C structs, shared
-verbatim between host-native code, GPU block processes, and the
-RISC-V firmware. No format in those headers changed at M6; this
-document records what was pinned, the conventions that grew
-around the pinned bytes, and the limitations found. Formats the
-HW doc fixes (§6.1–§6.6) were consumed as-is and are listed in
-§14 with their owners.
+They also include `lgpu_m3.h`, `lgpu_m4.h`, and `lgpu_m5.h`.
+
+Formats are fixed-width C structs. Byte order is little-endian.
+Alignment is natural. Host-native code shares them verbatim. GPU block
+processes share them verbatim.
+
+RISC-V firmware shares them verbatim. This file records the pinned
+bytes. It records conventions in reserved words. It records limitations.
+
+Top HW sections 6.1 to 6.6 fix some formats. This file consumes those
+formats as they stand. Section 14 lists them with owners.
 
 ## 1. Conventions
 
-**Spaces and offsets.** Two memory spaces: host space (16 MiB)
-and GPU space (64 MiB), one backing store each. A GPU-space
-"address" in any block-visible structure is a **GPU-space
-offset**; each process translates offsets into its own mapping
-(the firmware sees offset `o` at DRAM base `0x80000000` + `o`).
-Host processes never map GPU space; GPU blocks never map host
-space; the Copy Engine maps both (G1).
+**Spaces and offsets.** Two memory spaces exist. Host space is 16 MiB.
+GPU space is 64 MiB. Each space has one backing store. A GPU-space
+address in a block-visible structure is an offset.
 
-**Offset form of block-visible values (F-M5-WINDOW, M5).**
-Memory values written by host SW into block-visible structures
-are GPU **offsets, not SH pointers** — a host process cannot
-mint addresses in another process's mapping. Two consumers
-forced the rule: LBVH kernel push arguments (buffer_reference
-addresses are offsets) and the FS's cbuf1 descriptor-set
-buffer, whose SSBO record the shader uses directly as its load
-base. SH therefore runs every warp (CS and graphics) under the
-interpreter's **offset window**: guest addresses below 64 MiB
-translate into GPU space; pointer-form launch state that SH
-itself publishes passes through. Pointers exist only inside
-one process; everything that crosses a block boundary is an
-offset. The one field that looks absolute, the BVH instance
-node's `bvh_ptr`, carries a GPU-space offset in block form
-(§12).
+Each process translates offsets into its own mapping. Firmware sees
+offset o at DRAM base `0x80000000` plus o. Host processes never map GPU
+space. GPU blocks never map host space. The Copy Engine maps both
+spaces.
 
-**Rings.** Every work queue has the CT shape of M0: a 64 B
-header (magic, version, entry count/size, volatile head/tail)
-followed by fixed-size entries; single producer per ring; wake
-by the consumer's doorbell register; completion by status
-registers or the stats/tileinfo regions. **Sizing rule
-(F-RING, M2):** a ring's region must hold the 64 B header
-**plus** n_entries × entry_size — the original Q2_BE/Q2_TEXREQ
-adjacency violated it and the 8,192nd BE entry overwrote the
-TEXREQ header. Producers throttle on the deep rings (Q2_SH,
-Q2_BE): wait while head − tail ≥ n_entries − 32.
+**Offset form of block-visible values.** Host SW writes memory values
+into block-visible structures. Those values are GPU offsets, not SH
+pointers. A host process cannot mint addresses in another process
+mapping. Two consumers force the rule. LBVH kernel push arguments are
+one consumer.
+
+Their buffer_reference addresses are offsets. The FS cbuf1
+descriptor-set buffer is the other consumer. Its SSBO record is the
+shader load base.
+
+SH runs every warp under the offset window of the interpreter. Warps are
+CS and graphics warps. Guest addresses below 64 MiB translate into GPU
+space. Pointer-form launch state from SH passes through. Pointers exist
+only inside one process.
+
+Every value across a block boundary is an offset. One field looks
+absolute. It is the `bvh_ptr` field of the BVH instance node. In block
+form, it carries a GPU-space offset. Section 12 gives the layout.
+
+**Rings.** Every work queue has the CT shape. A 64 B header comes first.
+It holds magic and version. It holds entry count and entry size. It
+holds volatile head and tail.
+
+Fixed-size entries follow the header. Each ring has a single producer.
+The consumer doorbell register wakes the consumer. Completion uses
+status registers. It can use stats and tileinfo regions.
+
+**Ring sizing rule.** A ring region holds the 64 B header. It also holds
+n_entries times entry_size. Producers throttle on deep rings. Deep rings
+are Q2_SH and Q2_BE. They wait while head minus tail is at least
+n_entries minus 32.
 
 **Structs are exactly entry-sized.** Ring entry structs carry
-`_Static_assert`s on their sizes (a stride mismatch corrupts
-every entry after the first — M1 bring-up).
+`_Static_assert` checks on size. A stride mismatch corrupts every later
+entry.
 
-**Statistics.** A per-block stats region (`lgpu_stats`, 16
-u64 counters per block id) carries the traffic evidence every
-gate audits; counter meanings are per block and documented in
-the headers (M1 §stats, M3 §stats, M5 §stats).
+**Statistics.** A per-block stats region carries traffic evidence. The
+struct is `lgpu_stats`. It has 16 u64 counters for each block id.
+Counter meanings are per block. Headers document the meanings.
 
-**Reserved-field conventions.** Three pinned structs grew by
-convention inside their reserved words, never by layout
-change; all three are part of the formats as built:
+**Reserved-field conventions.** Three pinned structs use reserved words
+by convention. Layout does not change. All three conventions are part of
+the formats.
 
-- the submission record's reserved[0..3] (§4);
-- the draw state's reserved[0..2] + chained extension records
-  (§8);
-- the CS descriptor's reserved0/reserved[0..2] push extension
-  (§11, F-M5-PUSH).
+- The submission record uses reserved[0..3]. Section 4 gives it.
+- The draw state uses reserved[0..2]. Chained extension records follow
+  it. Section 8 gives both.
+- The CS descriptor uses a push extension. Fields are reserved0 and
+  reserved[0..2]. Section 11 gives the convention.
 
-## 2. Register file (M0, `lgpu_block.h`)
+## 2. Register file (`lgpu_block.h`)
 
-One 4 KiB page, internal to the controller, MMIO to the host,
-format version `0x00010000`. Pending/mask/status semantics
-(G4): producers set `IRQ_PENDING` bits (EXEC, DMA, H2G); the
-firmware owns `IRQ_MASK` and maintains `IRQ_STATUS = PENDING &
-MASK` — interrupt aggregation lives in the firmware; there is
-no aggregator block. Contents: `MAGIC`/`VERSION`; boot
-(`BOOT_GO` host→fw releases the platform boot hold,
-`BOOT_ACK` fw→host); CT doorbells + status (H2G, G2H); DMA
-doorbell + `DMA_STATUS` (jobs completed — the watermark count
-of §11) + `DMA_SEQ_ACK`; per-block {doorbell, status} u32
-pairs for 16 block ids at `LGPU_REG_BLOCK_DB`; firmware
-heartbeat, state, and consumed/completed counters. The
-firmware waits only through its HAL (poll this phase); the
-host waits via OS events on page flags.
+The register file is one 4 KiB page. It is internal to the controller.
+It is MMIO to the host. Format version is `0x00010000`.
 
-## 3. CT mailbox (M0, `lgpu_block.h`)
+Producers set `IRQ_PENDING` bits. Producers are EXEC, DMA, and H2G.
+Firmware owns `IRQ_MASK`. It maintains the status relation `IRQ_STATUS = PENDING & MASK`. Interrupt aggregation lives in firmware.
 
-CT-style circular-buffer pair in GPU DRAM (G2, GuC CT shape):
-H2G ring at GPU offset `0x1000000`, G2H at `0x1010000`. Header
-(`lgpu_ct_header`, 64 B: magic `CTLG`, version, 64 entries,
-head/tail) + messages (`lgpu_ct_msg`, 128 B: type, seq,
-payload GPU offset + length, flags, completion-record offset,
-submitter token, status). Message types: SUBMIT, BOOT_CONFIG,
-COMPLETION (G2H only), FENCE.
+No aggregator block exists.
 
-**Enqueue realization (M0).** On GuC the CT buffer is
-host-mapped; here the host may not map GPU space, so posting
-is itself a Copy Engine job: CT_POST copies the payload to GPU
-staging and writes the message into the H2G ring (the Copy
-Engine is the ring head's single producer); CT_ACK advances
-the G2H tail. All crossed bytes remain inside logged DMA jobs.
+Contents include `MAGIC` and `VERSION`. Boot uses `BOOT_GO` and
+`BOOT_ACK`. `BOOT_GO` from host to firmware releases the boot hold.
+`BOOT_ACK` goes from firmware to host. CT doorbells and status cover H2G
+and G2H.
 
-**Doorbell-change semantics (F-M5-DOORBELL, M5).** EXEC's HAL
-wakes on doorbell **change**; a submission posted with a
-constant doorbell/seq value is never consumed. SUBMISSION
-therefore carries the per-submission token in both the CT
-message seq and the H2G doorbell value. The M0–M4
-single-submission flow masked this; multi-submission flows
-(the M5 build sequence) require it.
+DMA has a doorbell and `DMA_STATUS`. `DMA_STATUS` is the watermark count
+of §11. DMA also has `DMA_SEQ_ACK`.
 
-## 4. Submission payload + completion record (M0, `lgpu_block.h`)
+Per-block pairs stand at `LGPU_REG_BLOCK_DB`. Each pair is doorbell and
+status u32 values. Pairs cover 16 block ids. Contents also include
+firmware heartbeat and state. They include consumed and completed
+counters.
 
-`lgpu_submission` (64 B, magic `SUBM`): opcode, draw count,
-token, reserved[10]. Opcodes: NULL (M0), DRAW (M1), DRAW2
-(M2), DISPATCH (M4). Reserved-word conventions, all part of
-the format as built: **reserved[0..2]** carry the command
-stream's GPU offset (lo/hi) and length (M1); **reserved[3]**
-carries the **DMA watermark** for DISPATCH submissions (M4,
-§11); for DISPATCH, `n_draws` carries the expected executed
-item count (draws + dispatches), verified by the firmware.
+Firmware waits only through its HAL. The wait form is poll. The host
+waits through OS events on page flags.
 
-`lgpu_completion` (64 B, magic `DONE`): status, executed item
-count, echoed token, seq. Completion is signalled **in
-memory**; the G2H doorbell only wakes the consumer (G2).
+## 3. CT mailbox (`lgpu_block.h`)
 
-## 5. DMA job descriptor + completion + audit (M0; full form M4, `lgpu_block.h`, `lgpu_m4.h`)
+The mailbox is a CT-style circular-buffer pair in GPU DRAM. The shape is
+the GuC CT shape. The H2G ring is at GPU offset `0x1000000`. The G2H
+ring is at `0x1010000`.
 
-Job ring of 64 in host space. `lgpu_dma_job`: op, seq,
-src/dst space + offset, length, requester (SUBMISSION / MEM /
-HARNESS), volatile status, fill byte, and a 128 B payload area
-(the CT message for CT ops). Job set: COPY (1), FILL (2),
-CT_POST (3), CT_ACK (4) at M0; **COPY_PITCH (5)** completes
-the set at M4 (buffer↔image with pitch/layout conversion).
+The header is `lgpu_ct_header`, 64 B. It holds magic `CTLG` and version.
+It holds 64 entries and head and tail. Messages are `lgpu_ct_msg`, 128
+B. A message holds type and seq.
 
-**Extended parameter block convention (M4).** COPY_PITCH's
-parameters {row_bytes, rows, src_pitch, dst_pitch}
-(`lgpu_dma_pitch`, 16 B) ride in the job's ct_msg payload
-area, reinterpreted for non-CT ops; `job.len` = rows ×
-row_bytes so audit accounting stays exact. The descriptor
-does not grow — the same discipline as M3's tex.store
-marshaling inside the pinned tex request (§10). (Directed
-evidence: pitched host→GPU→host round trips byte-exact, gaps
-untouched.)
+It holds payload GPU offset and length. It holds flags. It holds a
+completion-record offset and a submitter token. It holds status. Message
+types are SUBMIT, BOOT_CONFIG, COMPLETION, and FENCE.
 
-**Completion** is the job's status field + the `DMA_STATUS` /
-`DMA_SEQ_ACK` registers. **Every job is appended to an audit
-log** (op, spaces, offsets, length, requester, result) — the
-phase's migration evidence: at every gate, requesters ⊆
-{SUBMISSION, MEM} and every cross-space byte is inside a
-logged job.
+COMPLETION is G2H only.
 
-## 6. Shader bundles (M1; trailer M2; CS forms M4/M5)
+**Enqueue form.** The host cannot map GPU space. A post is therefore a
+Copy Engine job. CT_POST copies the payload to GPU staging. It writes
+the message into the H2G ring. The Copy Engine is the single producer of
+the ring head.
 
-The only shader form in the pipeline (plan §4): COMP emits the
-bundle in host space, MEM places it in GPU space, every
-consumer reads it from GPU DRAM. No block ever sees a
-host-space shader or an in-process JIT product.
+CT_ACK advances the G2H tail. All crossed bytes stay inside logged DMA
+jobs.
 
-- **Graphics bundle** (`lgpu_bundle_hdr`, 64 B, magic `BNDL`):
-  VS/FS word offsets + counts (the translator's verbatim
-  .text), interp channel count, VS in/out slot counts.
-  M2 trailer convention: header reserved[0] = number of tex
-  slot records, reserved[1] = their byte offset (after the FS
-  words). Slot records (`lgpu_tex_slot_rec`, 16 B): kind 1 =
-  image, 2 = sampler (M2), **3 = acceleration structure**
-  (M5); cbuf/offset name the translator's source binding,
-  which FE/MEM turn into draw-state publications.
-- **CS bundle** (`lgpu_bundle4_hdr`, 64 B, magic `BND4`): CS
-  word offset + count; one kernel per slot of the bundle4
-  region (32 KiB slots, M4) or bundle5 region (128 KiB slots,
-  M5 — morton_sort's ~68 KiB word stream does not fit a
-  bundle4 slot). The launch shape lives in the CS descriptor
-  (§11), not the bundle — the same split as graphics (bundle =
-  words; draw/desc state = launch state).
-- **Sizing (M3):** the fractal bundle is ~79 KiB (FS 19,594
-  words), over the v2 64 KiB bundle regions; BUNDLE3 is a
-  dedicated 1 MiB region in each space. Sizing is region
-  configuration, not format.
+**Doorbell-change semantics.** The EXEC HAL wakes on doorbell change. A
+constant doorbell and seq value never wakes it. Such a submission is
+never consumed. SUBMISSION therefore carries the per-submission token in
+two places. Places are CT message seq and H2G doorbell value.
 
-## 7. Command-packet stream (M1; v2 M2; DISPATCH M4)
+Multi-submission flows require the token in both places.
 
-REC records the stream in host space with a fixup table; MEM
-resolves fixups into the GPU-resident stream the firmware
-decodes (the HW §6.1 role). Packet: `lgpu_packet` (32 B:
-opcode, arg0, three u64 fields a/b/c). Fixup entry (16 B):
-packet index, field (a/b/c), object id — objects: BUNDLE,
-VBUF (M1); IBUF, DRAWSTATE (field ← DSTATE base + a×128)
-(M2); CSDESC (field ← CS_DESC + idx×512) (M4).
+## 4. Submission payload and completion record (`lgpu_block.h`)
 
-- v1 set: END, SET_BUNDLE, SET_VBUF, SET_VIEWPORT, CLEAR,
-  DRAW.
-- v2 additions: SET_IBUF, SET_DRAWSTATE, SET_PASS (bit0:
-  depth attached), DRAW_INDEXED, DRAW, **SET_ELEMS** — a
-  format completion documented in `lgpu_m2.h`: no pinned
-  packet could convey the vertex element list `lgpu_geom2_req`
-  requires, so packet 11 carries the four packed element
-  records + count.
-- M4 addition: DISPATCH (a = GPU offset of the `lgpu_cs_desc`),
-  legal anywhere in a stream, interleaved with draw packets
-  at packet boundaries (D3).
+`lgpu_submission` is 64 B with magic `SUBM`. It holds opcode, draw
+count, and token. It holds reserved[10]. Opcodes are NULL, DRAW, DRAW2,
+and DISPATCH.
 
-## 8. Dispatch tokens, draw state, fragment records (M1; v2 M2; extensions M3/M5)
+Reserved-word conventions are part of the format. Words reserved[0..2]
+carry the command stream GPU offset and length. Offset form is lo and hi
+words. Word reserved[3] carries the DMA watermark for DISPATCH
+submissions. Section 11 gives the watermark.
 
-**Work rings** (GPU space; §1 ring shape): Q_GEOM / Q_RAST /
-Q_SH / Q_BE (M1) and the v2 set Q2_GEOM (16×128 B), Q2_RAST
-(256×128 B), Q2_SH (8192×320 B), Q2_BE (8192×512 B), plus
-Q4_SH for CS workgroups (§11) and the TEX/RT rings (§10/§12).
+For DISPATCH, `n_draws` carries the expected executed item count. Items
+are draws plus dispatches. Firmware verifies the count.
 
-- **GEOM request** (`lgpu_geom_req` 128 B; `lgpu_geom2_req`
-  128 B): bundle/vbuf(/ibuf) offsets, vertex counts/strides,
-  element list (v2), viewport scale/translate, arena + draw
-  state offsets.
-- **RAST request** (`lgpu_rast_req` / `lgpu_rast2_req`,
-  128 B): tile id + coords, setup-record offset (the D2 pull
-  queue's per-tile token; the queue itself is the arena tile
-  list, §9).
-- **SH request** (`lgpu_sh_req` 256 B; `lgpu_sh2_req` 320 B):
-  stage (VS/FS), bundle offset, VS record arrays, or one FS
-  4×4 stamp: lane-order coverage mask, interp coefficient
-  triples (v2: 4 channels), w triple, position z/w triples
-  (param qword 68 source, E-S5-1), facing, draw-state offset,
-  flags (SH2_DEPTH).
-- **BE request** (`lgpu_be_req` 384 B; `lgpu_be2_req` 512 B):
-  CLEAR / FRAG (v1); CLEAR2 / FRAG2 / **FLUSH** (v2). FRAG
-  carries per-lane rtwrite f32 bits (+ per-lane depth at v2).
-  FLUSH is a format completion documented in `lgpu_m2.h`: D2
-  interleaves prims, so only the firmware knows a tile's last
-  fragment; the token rides Q2_BE ordered after that tile's
-  FRAGs.
+`lgpu_completion` is 64 B with magic `DONE`. It holds status and
+executed item count. It holds echoed token and seq. Completion signals
+in memory. The G2H doorbell only wakes the consumer.
 
-**Draw state** (`lgpu_draw_state`, 128 B, per draw, in GPU
-space; written by MEM, read by firmware/GEOM/RAST/SH): image
-+ sampler table offsets and byte sizes, up to 8 published
-handles (param qword 4+slot values), scissor, depth mode word
-(`LGPU_DEPTH_MODE` pack; the func field carries the pipe func
-**+ 1** — the Vulkan-style encoding where 0 means "no func" —
-decoded by `LGPU_DEPTH_FUNC`; F-DEPTH-FUNC, M2). Reserved
-conventions: reserved[0..1] = the bundle GPU offset (MEM
-publishes it so RAST can fill SH fragment records — the rast2
-request carries no bundle field); reserved[2] = extension
-flags. **Extension records stack in milestone order** after
-the 128 B record: the M3 const ext (`lgpu_draw_state3_ext`,
-32 B; flag `LGPU_M3_DS_CONST`; the constants offset SH
-publishes at FS param qword 36) first, then the M5 RT ext
-(`lgpu_draw_state5_ext`, 104 B; flag `LGPU_M5_DS_RT`; TLAS
-offset + AS slot ordinal, FS SSBO offsets by binding —
-published at param qwords 52..67 — and the cbuf1
-descriptor-set buffer offset, published at qword 37).
+## 5. DMA job descriptor, completion, and audit
 
-## 9. Bin arena + setup records + tile info (M1; arena2 M2)
+Headers are `lgpu_block.h` and `lgpu_m4.h`. The job ring has 64 jobs in
+host space. `lgpu_dma_job` holds op and seq. It holds src and dst space
+and offset. It holds length and requester.
 
-The arena is the medium between GEOM's BIN write side and
-RAST's read side (HW §3.1/§3.2 split).
+Requesters are SUBMISSION, MEM, and HARNESS. It holds volatile status
+and a fill byte. It holds a 128 B payload area. The area holds the CT
+message for CT ops.
 
-- **Setup record** (`lgpu_setup_rec` 256 B; `lgpu_setup_rec2`
-  320 B): three fixed-point half-edge planes (`lgpu_plane`,
-  24 B: int64 c, dcdx, dcdy, eo), 8 channels of interp
-  coefficients (a0/dadx/dady), bbox, front-facing flag, tile
-  count; v2 adds scissor, draw-state offset, depth mode. The
-  coefficients are anchored at the primitive's original v0
-  (F-CLIP-COEF) and the orientation normalization of F2 is
-  part of the record's contract.
-- **Tile entries** (`lgpu_tile_entry`, 16 B: tx, ty, covered-
-  stamp cost) — the firmware's D2 pull queue sorts these
-  cost-descending, tile-id tiebreak. Arena2 form: per-prim
-  slots of 16 KiB under an `lgpu_arena2_hdr` prim count.
-- **Tile info** (`lgpu_tileinfo`, 64 B per tile): state
-  (EMPTY/OPEN/DONE), stamp count (published by RAST before
-  emission), fragments seen (BE) — the firmware's drain
-  counters.
+Job ops are COPY (1), FILL (2), CT_POST (3), and CT_ACK (4). COPY_PITCH
+(5) completes the set. It is buffer to image with pitch and layout
+conversion.
 
-## 10. Descriptor tables + tex request/response (M2; async discipline M3)
+**Extended parameter block convention.** COPY_PITCH parameters are
+row_bytes, rows, src_pitch, and dst_pitch. The struct is
+`lgpu_dma_pitch`, 16 B. Parameters ride in the ct_msg payload area of
+the job. Non-CT ops reinterpret that area. The length field `job.len` is
+rows times row_bytes.
 
-**Descriptor tables** (ISA section 5.3. GPU space, built by MEM,
-consumed by TEX/SH from DRAM): image descriptor
-(`lgpu_img_desc`, 32 B, one entry per mip level: level texel
-base offset, row/img strides, dims, raw pipe format/target
-bytes); sampler descriptor (`lgpu_samp_desc`, 16 B: raw pipe
-wrap/filter bytes — E-S3-1 enum pin — lod bias, lod clamps).
-Table bases + byte sizes are launch state (draw state →
-SH → FS param qwords 0–3); handles are per-slot table offsets
-published at qword 4+slot. **Handle rule:** a handle must be
-aligned to its descriptor size and lie fully inside the
-table's byte size; violations fault the warp.
+Audit accounting stays exact. The descriptor does not grow.
 
-**Tex request** (`lgpu_tex_req`, 1408 B, ring Q2_TEXREQ):
-funct3 (sample/lod/bias/gather/fetch/load/store/size), aux,
-**request_id** (the async correlation key, carried from the
-format's first pinning — M3 changed behavior, not format),
-table offsets + sizes, active/dead lane masks, per-lane image
-+ sampler handles, per-lane coordinates for the full 2×2 quad
-(derivatives and rho are computed sampler-side), per-lane
-lod/level operands. **Response** (`lgpu_tex_resp`, 1024 B):
-request_id, status (OK/FAULT), per-lane RGBA as raw f32 bit
-patterns, per-lane u64 size results, and — for stex-group
-requests (the sparse group tag 0x05, pinned 2026-12-07) — the
-per-lane residency codes in the `residency[32]` field claimed
-from the record's reserved words (the record stays 1024 B;
-the block TEX has no sparse path and leaves the field 0).
+Completion is the status field of the job. Registers `DMA_STATUS` and
+`DMA_SEQ_ACK` complete the form. Every job appends to an audit log. Log
+fields are op, spaces, offsets, length, requester, and result.
+Requesters are SUBMISSION and MEM at each gate.
 
-**Async contract (M3, part of the format's contract per plan
-§5):** per-warp outstanding queue bounded at depth 8 (≥ the
-ruled floor of 4); responses may complete out of order and
-are installed by request_id; stores drain at bar.wg / scoped
-fences / syncwarp / endpgm; the memory-model clause is in the
-ISA spec §7 (M6).
+Every cross-space byte stands inside a logged job.
 
-**Load/store marshaling convention (M3, in `lgpu_m3.h`):**
-tex.load/store data rides the pinned request's existing
-payload slots — LOAD: coords[0..1] = x/y bit patterns,
-coords[2..3] = z/w; STORE: coords[0..1] = x/y, coords[2] =
-data.r, coords[3] = data.g, lod slot = data.b, level slot =
-data.a bits. The struct did not change.
+## 6. Shader bundles
 
-## 11. CS dispatch formats (M4; push extension M5)
+COMP emits the bundle in host space. MEM places it in GPU space. Every
+consumer reads it from GPU DRAM. No block sees a host-space shader. No
+block sees an in-process JIT product.
 
-- **CS descriptor** (`lgpu_cs_desc`, 512 B, GPU DRAM, built by
-  MEM, fetched **in place** by EXEC and SH — G2's in-place
-  fetch of control structures, exercised deliberately): bundle
-  offset, grid, workgroup size, SLM bytes, up to 8 SSBO
-  bindings {GPU offset, num_elements}, push constants **in
-  place** (SH points CS param qword 32 at the record's own
-  push bytes; nothing copies them). 16 records at a 512 B
-  stride.
-- **Push-extension convention (F-M5-PUSH, M5).**
-  `lgpu_cs_desc.push` is 16 B; the LBVH build kernels take
-  40–72 B argument blocks. Convention: when
-  `desc.reserved0` has `LGPU_M5_DESC_PUSH_EXT` set, the push
-  bytes live in GPU space at the u64 offset in
-  `desc.reserved[0..1]`, with the byte length in
-  `desc.reserved[2]` (≤ 256); SH publishes a pointer to those
-  bytes at param qword 32 exactly as for the inline form. The
-  pinned struct is unchanged; this convention is part of the
-  CS descriptor format as built.
-- **Workgroup token** (`lgpu_sh4_req`, 256 B, ring Q4_SH):
-  one workgroup per request {desc offset, wgid, linear id} —
-  the bar.wg scope and the D3 batch unit. EXEC issues batches
-  of 256.
-- **CS status** (`lgpu_cs_stat`, 64 B): SH's counters
-  (wg_done — EXEC's drain counter — warps, bar.wg generation
-  releases, slices) + the firmware's watermark evidence
-  (watermark, DMA status at consume, at first dispatch, wait
-  polls).
-- **DMA watermark (F-M4-2).** MEM computes the watermark as
-  (DMA status after its synchronous staging placements) + 1
-  (the submission's own CT_POST) + (bulk migration jobs it
-  posts after the submission) and publishes it in the
-  submission's reserved[3]; EXEC waits at the first DISPATCH
-  until `LGPU_REG_DMA_STATUS` reaches it. This is how "Copy
-  Engine jobs ordered by the firmware" is realized without
-  the firmware posting jobs (it has no host-space access) or
-  the host timing them (racy by construction).
-- **SLM + descriptor heap:** SLM is a per-workgroup GPU-space
-  region reached through the ISA aperture
-  `0xFFFE_0000_0000 + [0, slmsize)`; the descriptor heap SH
-  builds per workgroup ({u64 base, u64 num_elements} per
-  binding, the lp_jit_buffer shape) is launch state in GPU
-  space, not a copied structure.
+- **Graphics bundle:** The header is `lgpu_bundle_hdr`, 64 B, magic
+  `BNDL`. It holds VS and FS word offsets and counts. Words are the
+  translator verbatim .text. It holds interp channel count. It holds VS
+  in and out slot counts.
 
-**Limitation — dispatch_unaligned (F-M5-UNALIGNED, M5).**
-lvp's `dispatch_unaligned` remainder-workgroup form (a final
-workgroup with a partial lane count and a grid base) has **no
-representation** in `lgpu_cs_desc`: the record has no
-grid-base field. MEM5 handles counts below the subgroup size
-8 exactly (every dispatch in the rtquery scene) and **fails
-loudly above** — it does not approximate. A grid-base
-convention or a desc extension is an open decision carried
-out of the phase (M6 report, open items).
+  Header reserved[0] is the tex slot record count. Header reserved[1] is
+  their byte offset after FS words. Slot records are
+  `lgpu_tex_slot_rec`, 16 B. Kind 1 is image. Kind 2 is sampler.
 
-## 12. RT request/response + the AS layout (M5)
+  Kind 3 is acceleration structure. Fields cbuf and offset name the
+  translator source binding. FE and MEM turn them into draw-state
+  publications.
+- **CS bundle:** The header is `lgpu_bundle4_hdr`, 64 B, magic `BND4`.
+  It holds CS word offset and count. One kernel stands in each bundle4
+  region slot. Slots are 32 KiB. One kernel stands in each bundle5
+  region slot.
 
-**RT rings** (GPU space; modeled on the TEX rings — single
-producer SH, single consumer RT, doorbell via the register
-file): RTREQ (64 × `lgpu_rt_req` 1088 B), RTRESP (64 ×
-`lgpu_rt_resp` 1088 B). A request carries the TLAS GPU offset,
-the query flags word (SPIR-V RayFlags values — corrected to
-the SPIR-V masks everywhere after F-M5-FLAGS), the 8-bit cull
-mask, the active lane mask, and per-lane rays
-(`lgpu_rt_lane_ray`, 32 B: origin, direction, tmin, tmax;
-inactive lanes carry tmax < tmin and are answered as misses
-without traversal). A response carries a status (OK /
-CANDIDATE / BAD_TLAS) and per-lane committed hit records
-(`lgpu_rt_hit`, 32 B: hit word — type in bits [1:0],
-front-face at bit 8 — t, barycentrics, primitive id,
-geometry id, instance custom index, instance node offset
-within the TLAS). CANDIDATE (an AABB or non-opaque candidate
-was reached) is outside the pinned opaque subset; SH treats
-it as a fault. The ISA side is `trace.query` (custom-1
-funct7 0x7F; errata E-M5-1/2/3): the response's hit record is
-exactly the 8-word summary the ISA pins for f[B..B+7] on
-completion.
+  Slots are 128 KiB. The morton_sort word stream is about 68 KiB. It
+  does not fit a bundle4 slot. Launch shape lives in the CS descriptor
+  of §11. It does not live in the bundle.
 
-**Async contract:** the G7 discipline mirrored — per-warp
-outstanding queue depth 8, scoreboard park on consumption
-only, responses installed by request_id, RT in-flight cap 16
-with out-of-order completion.
+  Graphics uses the same split. A bundle holds words. Draw and
+  descriptor state hold launch state.
+- **Sizing:** The fractal bundle is about 79 KiB. Its FS has 19,594
+  words. It exceeds the 64 KiB bundle regions. BUNDLE3 is a dedicated 1
+  MiB region in each space. Sizing is region configuration, not format.
 
-**AS layout** (the frozen Lavapipe BVH, HW §6.6; verified
-against the fork sources at M5): header 40 B (`bounds,
-compacted/serialization sizes, instance count, leaf offset`),
-box node 56 B, triangle node 48 B, AABB node 32 B, instance
-node 120 B. Node references are 32-bit (byte offset | type
-tag) within their AS buffer; the root ref is header_size |
-internal. The instance node's `bvh_ptr` is the one absolute
-field: in block form it carries a **GPU-space offset** (§1).
-AS residence: three 64 KiB slots in GPU space (BLAS0, BLAS1,
-TLAS) + a 128 KiB build-scratch region (the Vulkan runtime's
-IR BVH layout). Build/encode interleave (F-M5-INTERLEAVE):
-the TLAS leaf kernel reads the referenced BLASs' **encoded**
-headers, so the flow is build→encode per AS (four submissions
-at M5) — a sequencing fact about the format's consumers,
-recorded here because it constrains any future producer.
+## 7. Command-packet stream
 
-## 13. Host-space records (FE/COMP/MEM staging)
+REC records the stream in host space. A fixup table stands with it. MEM
+resolves fixups into the GPU-resident stream. Firmware decodes that
+stream. The stream fills the Top HW section 6.1 role.
 
-Host-space-only records (never block-visible across the
-HW/SW boundary in GPU form): the scene records (scene /
-scene2 / scene3 / scene4 / scene5 — FE's workload captures,
-including M5's `lgpu_build5` AS build descriptions), the
-packet area + fixup tables (§7), and the allocation tables
-(§8's producers). Their layouts are in the milestone headers
-alongside the GPU formats; the boundary rule is that a
-host-space record crosses only as a Copy Engine payload or
-not at all.
+A packet is `lgpu_packet`, 32 B. It holds opcode and arg0. It holds
+three u64 fields a, b, and c. A fixup entry is 16 B. It holds packet
+index and field a, b, or c.
 
-## 14. Formats owned by the HW doc (consumed as-is)
+It holds object id. Objects are BUNDLE and VBUF. They are IBUF and
+DRAWSTATE. The DRAWSTATE field is DSTATE base plus a×128. They are
+CSDESC.
 
-| Format | Owner | Phase use |
+The CSDESC field is CS_DESC plus idx×512.
+
+- The base packet set is END, SET_BUNDLE, and SET_VBUF. It is
+  SET_VIEWPORT, CLEAR, and DRAW.
+- Added packets are SET_IBUF and SET_DRAWSTATE. They are SET_PASS,
+  DRAW_INDEXED, and DRAW. SET_PASS bit0 means depth attached. SET_ELEMS
+  completes the format. Its definition stands in `lgpu_m2.h`.
+
+  No other packet conveys the vertex element list. `lgpu_geom2_req`
+  requires that list. Packet 11 therefore carries four packed element
+  records and a count.
+- DISPATCH is a packet. Its a field is the GPU offset of `lgpu_cs_desc`.
+  It is legal anywhere in a stream. It interleaves with draw packets at
+  packet boundaries.
+
+## 8. Dispatch tokens, draw state, and fragment records
+
+Work rings stand in GPU space. They have the §1 ring shape. Rings are
+Q_GEOM, Q_RAST, Q_SH, and Q_BE. The second set is Q2_GEOM at 16×128 B
+and Q2_RAST at 256×128 B. It is Q2_SH at 8192×320 B and Q2_BE at
+8192×512 B.
+
+Q4_SH serves CS workgroups under §11. TEX and RT rings stand in §10 and
+§12.
+
+- **GEOM request:** Structs are `lgpu_geom_req` and `lgpu_geom2_req`,
+  each 128 B. A request holds bundle and vbuf offsets. It can hold an
+  ibuf offset. It holds vertex counts and strides. The second form holds
+  an element list.
+
+  It holds viewport scale and translate. It holds arena and draw state
+  offsets.
+- **RAST request:** Structs are `lgpu_rast_req` and `lgpu_rast2_req`,
+  each 128 B. A request holds tile id and coordinates. It holds a
+  setup-record offset. It is the per-tile token of the pull queue. The
+  queue itself is the arena tile list of §9.
+- **SH request:** Structs are `lgpu_sh_req` at 256 B and `lgpu_sh2_req`
+  at 320 B. A request holds stage VS or FS. It holds a bundle offset. It
+  holds VS record arrays. Or it holds one FS 4×4 stamp.
+
+  Stamp data is a lane-order coverage mask. It is interp coefficient
+  triples. The second form has 4 channels. It is a w triple. It is
+  position z and w triples.
+
+  Param qword 68 is their source. It holds facing and a draw-state
+  offset. It is flags, with SH2_DEPTH.
+- **BE request:** Structs are `lgpu_be_req` at 384 B and `lgpu_be2_req`
+  at 512 B. Ops are CLEAR and FRAG. The second form adds CLEAR2, FRAG2,
+  and FLUSH. FRAG carries per-lane rtwrite f32 bits. The second form
+  adds per-lane depth.
+
+  FLUSH completes the format. Its definition stands in `lgpu_m2.h`. Only
+  firmware knows the last fragment of a tile. Primitives interleave in
+  the pull queue. The FLUSH token rides Q2_BE.
+
+  It stands after FRAG records of that tile.
+
+**Draw state.** `lgpu_draw_state` is 128 B for each draw. It stands in
+GPU space. MEM writes it. Firmware, GEOM, RAST, and SH read it. It holds
+image and sampler table offsets and byte sizes.
+
+It holds up to 8 published handles. Handle values stand at param qword
+4+slot. It holds scissor and a depth mode word. The pack form is
+`LGPU_DEPTH_MODE`. The func field carries the pipe func plus 1.
+
+Value 0 means no func in that encoding. `LGPU_DEPTH_FUNC` decodes it.
+
+Reserved words reserved[0..1] hold the bundle GPU offset. MEM publishes
+it for RAST. RAST fills SH fragment records from it. The rast2 request
+has no bundle field. Word reserved[2] holds extension flags.
+
+Extension records stack after the 128 B record. Stack order is fixed.
+The const extension is first. It is `lgpu_draw_state3_ext`, 32 B, flag
+`LGPU_M3_DS_CONST`. It holds the constants offset.
+
+SH publishes it at FS param qword 36. The RT extension is second. It is
+`lgpu_draw_state5_ext`, 104 B, flag `LGPU_M5_DS_RT`. It holds TLAS
+offset and AS slot ordinal. It holds FS SSBO offsets for each binding.
+
+They publish at param qwords 52..67. It holds the cbuf1 descriptor-set
+buffer offset. It publishes at qword 37.
+
+## 9. Bin arena, setup records, and tile info
+
+The arena is the medium between BIN and RAST. BIN is the write side in
+GEOM. RAST is the read side. Top HW sections 3.1 and 3.2 give the split.
+
+- **Setup record:** Structs are `lgpu_setup_rec` at 256 B and
+  `lgpu_setup_rec2` at 320 B. A record holds three fixed-point half-edge
+  planes. A plane is `lgpu_plane`, 24 B. Fields are int64 c, dcdx, dcdy,
+  and eo. It holds 8 channels of interp coefficients.
+
+  Coefficients are a0, dadx, and dady. It holds bbox and a front-facing
+  flag. It holds tile count. The second form adds scissor and draw-state
+  offset. It adds depth mode.
+
+  Coefficients anchor at original v0 of the primitive. Orientation
+  normalization is part of the record contract.
+- **Tile entries:** `lgpu_tile_entry` is 16 B. Fields are tx, ty, and
+  covered-stamp cost. The firmware pull queue sorts entries by cost
+  descending. Tile id breaks ties. The arena2 form has per-prim slots of
+  16 KiB.
+
+  An `lgpu_arena2_hdr` prim count stands over them.
+- **Tile info:** `lgpu_tileinfo` is 64 B for each tile. State is EMPTY,
+  OPEN, or DONE. Stamp count stands in the record. RAST publishes it
+  before emission. Fragments seen by BE stand in the record.
+
+  The fields are firmware drain counters.
+
+## 10. Descriptor tables and tex request/response
+
+Descriptor tables follow ISA section 5.3. They stand in GPU space. MEM
+builds them. TEX and SH consume them from DRAM. An image descriptor is
+`lgpu_img_desc`, 32 B.
+
+There is one entry for each mip level. It holds level texel base offset.
+It holds row and image strides and dims. It holds raw pipe format and
+target bytes. A sampler descriptor is `lgpu_samp_desc`, 16 B.
+
+It holds raw pipe wrap and filter bytes. It holds lod bias and lod
+clamps.
+
+Table bases and byte sizes are launch state. Path is draw state, then
+SH, then FS param qwords 0 to 3. Handles are per-slot table offsets.
+They publish at qword 4+slot. A handle aligns to its descriptor size.
+
+It lies fully inside the table byte size. Violations fault the warp.
+
+**Tex request.** `lgpu_tex_req` is 1408 B on ring Q2_TEXREQ. It holds
+funct3 and aux. Funct3 forms are sample, lod, bias, gather, fetch, load,
+store, and size. It holds request_id. That field is the async
+correlation key.
+
+It holds table offsets and sizes. It holds active and dead lane masks.
+It holds per-lane image and sampler handles. It holds per-lane
+coordinates for the full 2×2 quad. Derivatives and rho compute at the
+sampler.
+
+It holds per-lane lod and level operands.
+
+**Tex response.** `lgpu_tex_resp` is 1024 B. It holds request_id and
+status OK or FAULT. It holds per-lane RGBA as raw f32 bit patterns. It
+holds per-lane u64 size results. Stex-group requests use the sparse
+group tag 0x05.
+
+Their per-lane residency codes stand in the `residency[32]` field.
+Reserved words of the record supply that field. The record stays 1024 B.
+Block TEX has no sparse path. It leaves the field 0.
+
+**Async contract.** The per-warp outstanding queue has depth 8. The
+floor is 4. Responses can complete out of order. Request_id installs
+each response. Stores drain at bar.wg.
+
+They drain at scoped fences, syncwarp, and endpgm. ISA section 7 gives
+the memory-model clause.
+
+**Load/store marshaling convention.** The convention stands in
+`lgpu_m3.h`. Tex load and store data ride payload slots of the request.
+For LOAD, coords[0..1] hold x and y bit patterns. Coords[2..3] hold z
+and w. For STORE, coords[0..1] hold x and y.
+
+Coords[2] holds data.r. Coords[3] holds data.g. The lod slot holds
+data.b. The level slot holds data.a bits. The struct does not change.
+
+## 11. CS dispatch formats
+
+- **CS descriptor:** `lgpu_cs_desc` is 512 B in GPU DRAM. MEM builds it.
+  EXEC and SH fetch it in place. It holds bundle offset, grid, and
+  workgroup size. It holds SLM bytes.
+
+  It holds up to 8 SSBO bindings. A binding is GPU offset and
+  num_elements. Push constants stand in place. SH points CS param qword
+  32 at the push bytes of the record. Nothing copies them.
+
+  Sixteen records stand at a 512 B stride.
+- **Push-extension convention:** `lgpu_cs_desc.push` is 16 B. LBVH build
+  kernels take 40 to 72 B argument blocks. A set `LGPU_M5_DESC_PUSH_EXT`
+  bit in `desc.reserved0` selects the extension. Push bytes then live in
+  GPU space. Their u64 offset stands in `desc.reserved[0..1]`.
+
+  Byte length stands in `desc.reserved[2]`. Length is at most 256. SH
+  publishes a pointer to those bytes at param qword 32. Publication
+  matches the inline form. The pinned struct does not change.
+
+  The convention is part of the CS descriptor format.
+- **Workgroup token:** `lgpu_sh4_req` is 256 B on ring Q4_SH. One
+  workgroup stands in each request. Fields are desc offset, wgid, and
+  linear id. The token is the bar.wg scope unit. It is the batch unit.
+
+  EXEC issues batches of 256.
+- **CS status:** `lgpu_cs_stat` is 64 B. It holds SH counters. Counters
+  are wg_done, warps, and bar.wg generation releases. They include
+  slices. Wg_done is the EXEC drain counter.
+
+  It holds firmware watermark evidence. Evidence is watermark and DMA
+  status at consume. It is DMA status at first dispatch. It is wait
+  polls.
+- **DMA watermark:** MEM computes the watermark in three parts. Part one
+  is DMA status after synchronous staging placements. Part two is 1 for
+  the CT_POST of the submission. Part three is bulk migration jobs after
+  the submission. MEM publishes the sum in reserved[3] of the
+  submission.
+
+  EXEC waits at the first DISPATCH. It waits until `LGPU_REG_DMA_STATUS`
+  reaches the watermark. Firmware posts no jobs. It has no host-space
+  access. Host timing of jobs is racy by construction.
+
+  The watermark gives firmware order over Copy Engine jobs.
+- **SLM and descriptor heap:** SLM is a per-workgroup GPU-space region.
+  Access uses the ISA aperture. The aperture form is `0xFFFE_0000_0000 + [0, slmsize)`. SH builds a descriptor heap for each workgroup. Each
+  binding entry is u64 base and u64 num_elements.
+
+  The shape is the lp_jit_buffer shape. The heap is launch state in GPU
+  space. It is not a copied structure.
+
+**Limitation: dispatch_unaligned.** The lvp `dispatch_unaligned` form
+has no representation here. That form is a final workgroup with partial
+lane count and grid base. `lgpu_cs_desc` has no grid-base field. MEM
+handles counts below subgroup size 8 exactly. Every dispatch in the
+rtquery scene is such a count.
+
+Above that size, MEM fails loudly. It does not approximate. No grid-base
+convention exists. No descriptor extension for it exists.
+
+## 12. RT request/response and the AS layout
+
+RT rings stand in GPU space. They follow the TEX ring form. SH is the
+single producer. RT is the single consumer. The register file carries
+the doorbell.
+
+RTREQ has 64 records of `lgpu_rt_req`, 1088 B each. RTRESP has 64
+records of `lgpu_rt_resp`, 1088 B each.
+
+A request holds the TLAS GPU offset. It holds the query flags word. Flag
+values are SPIR-V RayFlags values. It holds the 8-bit cull mask and
+active lane mask. It holds per-lane rays.
+
+A ray is `lgpu_rt_lane_ray`, 32 B. Fields are origin, direction, tmin,
+and tmax. Inactive lanes carry tmax below tmin. They answer as misses
+without traversal.
+
+A response holds status OK, CANDIDATE, or BAD_TLAS. It holds per-lane
+committed hit records. A hit is `lgpu_rt_hit`, 32 B. The hit word holds
+type in bits [1:0]. It holds front-face at bit 8.
+
+Fields include t and barycentrics. They include primitive id and
+geometry id. They include instance custom index. They include instance
+node offset inside the TLAS.
+
+CANDIDATE means an AABB candidate. It can mean a non-opaque candidate.
+It is outside the pinned opaque subset. SH treats it as a fault. The ISA
+form is `trace.query`.
+
+Its encoding is custom-1 funct7 0x7F. The hit record is the 8-word
+summary of the ISA. Completion places it at f[B..B+7].
+
+**Async contract.** The per-warp outstanding queue has depth 8.
+Scoreboard park happens on consumption only. Request_id installs
+responses. The RT in-flight cap is 16. Completion can be out of order.
+
+**AS layout.** The layout is the frozen Lavapipe BVH. Top HW section 6.6
+gives the node format. The header is 40 B. Fields are bounds and
+compacted and serialization sizes. They are instance count and leaf
+offset.
+
+A box node is 56 B. A triangle node is 48 B. An AABB node is 32 B. An
+instance node is 120 B. Node references are 32-bit values inside the AS
+buffer.
+
+A reference is byte offset with type tag. The root reference is
+header_size with internal tag.
+
+The `bvh_ptr` field of the instance node looks absolute. In block form,
+it carries a GPU-space offset. Section 1 gives the offset rule. AS
+residence is three 64 KiB slots in GPU space. Slots are BLAS0, BLAS1,
+and TLAS.
+
+A 128 KiB build-scratch region stands with them. That layout is the
+Vulkan runtime IR BVH layout.
+
+Build and encode interleave per AS. The TLAS leaf kernel reads encoded
+headers of referenced BLASs. Flow is therefore build, then encode, for
+each AS. The flow constrains every future producer.
+
+## 13. Host-space records
+
+Host-space records never cross the HW/SW boundary in GPU form. They are
+scene records. Names are scene, scene2, scene3, scene4, and scene5. They
+are FE workload captures. They include `lgpu_build5` AS build
+descriptions.
+
+Host records also include the packet area and fixup tables of §7. They
+include allocation tables for producers of §8. Layouts stand in the
+milestone headers beside GPU formats.
+
+The boundary rule is exact. A host-space record crosses only as a Copy
+Engine payload. Otherwise it does not cross.
+
+## 14. Formats owned by Top HW
+
+| Format | Owner | Use in this set |
 |---|---|---|
-| Command packets | HW §6.1 | the role §7's stream fills; the pinned packet set is the block form |
-| Descriptor entries | HW §6.2 | realized as section 10 tables (ISA section 5.3) |
-| Setup records + bin entries | HW §6.3 | realized as §9's arena formats |
-| Page tables | HW §6.4 | **not produced in this phase** (MMU unmodelled, G2); MEM's function is derived/unexercised (function lists, MEM (9)) |
-| Image memory layout | HW §6.5 | texture/framebuffer regions follow it in shape (tightly packed rows at M2) |
-| BVH nodes | HW §6.6 | §12's layout, frozen from lvp and verified at M5 |
-| Descriptor tables + param block | ISA section 9 | param word map: 0–3 tables, 4+slot handles, 36 FS const base, 52..67 FS SSBO bases, 68+ position coefficients |
-| Shader bundle | SW doc §3 | §6's forms |
+| Command packets | Top HW section 6.1 | Stream of §7 fills this role. The packet set here is the block form. |
+| Descriptor entries | Top HW section 6.2 | Section 10 tables realize them. ISA section 5.3 also applies. |
+| Setup records and bin entries | Top HW section 6.3 | Arena formats of §9 realize them. |
+| Page tables | Top HW section 6.4 | No producer exists in this set. The MMU has no model. MEM function is derived and unexercised. |
+| Image memory layout | Top HW section 6.5 | Texture and framebuffer regions follow its shape. Rows are tightly packed. |
+| BVH nodes | Top HW section 6.6 | Layout of §12 applies. The form is frozen from lvp. |
+| Descriptor tables and param block | ISA section 9 | Param words 0 to 3 hold tables. Word 4+slot holds handles. Word 36 holds FS const base. Words 52..67 hold FS SSBO bases. Words 68 and up hold position coefficients. |
+| Shader bundle | Top SW section 3 | Forms of §6 apply. |
 
-## 15. Limitations and open format items (carried out of the phase)
+## 15. Limitations and open format items
 
-1. **F-M5-UNALIGNED** (§11): no grid-base in `lgpu_cs_desc`;
-   counts < 8 exact, louder failure above. Decision owed: a
-   grid-base convention or a desc extension.
-2. **Opaque-subset boundary** (§12): non-constant/non-Opaque
-   ray flags decline in COMP; AABB/non-opaque candidates
-   return CANDIDATE and fault at SH. Candidate flows would be
-   a translator + RT-format milestone, not a patch.
-3. **F5** (not a format, but the bundle's production path):
-   COMP's translator capture seam — see the function lists.
-4. **v1 GEOM coefficient deviation** (F-CLIP-COEF): the v1
-   setup record's coefficients carry the M1 orientation swap;
-   v2 records are the correct form. The v1 path is gated only
-   on its own (rounding-insensitive) workload.
+1. **No grid base:** `lgpu_cs_desc` has no grid-base field. Section 11
+   gives the limitation. Counts below 8 are exact. Counts above fail
+   loudly. No grid-base convention exists.
+
+   No descriptor extension exists.
+2. **Opaque-subset boundary:** Section 12 gives the boundary. COMP
+   declines non-constant ray flags. It declines non-Opaque ray flags.
+   AABB candidates return CANDIDATE. Non-opaque candidates return
+   CANDIDATE.
+
+   Both fault at SH. Candidate flows need translator and RT format work.
+3. **Bundle production path:** The COMP translator capture seam is the
+   production path. It is not a format. The function lists give the
+   seam.
+4. **First-form GEOM coefficient deviation:** Setup record coefficients
+   of the first form carry an orientation swap. Second-form records are
+   the correct form. The first-form path gates only on its own workload.
+   That workload is rounding-insensitive.
