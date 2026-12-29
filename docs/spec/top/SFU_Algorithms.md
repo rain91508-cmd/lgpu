@@ -1,41 +1,53 @@
 # SFU Algorithms
 
-The one algorithm per SFU op that the FL model implements and
-CL/RTL must reproduce **bit-for-bit** (ISA section 8). The
-executable reference is `tools/sfu_ref.py` (every step an exact
-binary32 operation on bit patterns). Measured errors are in section 9
-below, produced by `tools/sfu_validate.py`. If this document and
-`tools/sfu_ref.py` disagree, that is a bug in one of them — fix
-both together.
+All statements in this file are requirements. This file defines one
+algorithm for each SFU op. The FL model implements each algorithm. CL
+and RTL reproduce each algorithm bit-for-bit. The SFU contract stands in
+ISA section 8.
+
+The executable reference is `tools/sfu_ref.py`. Each step in the
+reference is an exact binary32 operation on bit patterns. Section 9
+gives the measured errors. The validator is `tools/sfu_validate.py`. A
+disagreement between this file and the reference is a defect in one of
+them.
+
+A fix changes both together.
 
 ## 1. Common rules
 
-- All arithmetic is f32 (IEEE-754 binary32, round-to-nearest-even).
-  `fmaf(a, b, c)` is a single-rounded fused multiply-add. The only
-  other operations are f32 add/sub/mul/div, integer bit operations,
-  and the constant tables in §8. **No double precision anywhere** —
-  that is what makes the algorithms reproducible in CL/RTL.
-- Polynomials are evaluated by Horner in fma form:
-  `p = c_n; p = fmaf(p, x, c_{n-1}); …; p = fmaf(p, x, c_0)`,
-  coefficients listed lowest-degree first.
-- Polynomial coefficients were fitted at 60-digit precision
-  (Chebyshev interpolation at Chebyshev–Lobatto nodes, which is
-  near-minimax, via mpmath) and rounded to f32. The errors in §9
-  are the **measured errors of the final f32 algorithms**, not of
-  the real-valued fits.
-- Any NaN input produces the canonical quiet NaN `0x7FC00000`.
-  Per-op special cases are tabulated in each section.
-- Error bounds (PTX `.approx` ceilings): `rcp`/`rsqrt`
-  ≤ 2 ULP; `exp2`/`log2` ≤ 2 ULP in the primary range;
-  `sin`/`cos` ≤ 2^-21.25 ≈ 4.241e-7 absolute error on [-π, π];
-  `sqrt.approx` ≤ 2 ULP. ULP is measured against the
+- All arithmetic is f32. The format is IEEE-754 binary32. The rounding
+  mode is round-to-nearest-even.
+- `fmaf(a, b, c)` is a single-rounded fused multiply-add. The other
+  operations are f32 add, sub, mul, and div. Integer bit operations and
+  the §8 constant tables complete the set.
+- No double precision exists in any algorithm. This rule makes the
+  algorithms reproducible in CL and RTL.
+- Polynomials use Horner evaluation in fma form. The form is `p = c_n`,
+  then repeated `p = fmaf(p, x, c_{n-1})` steps. The last step is `p = fmaf(p, x, c_0)`. Coefficient lists start at the lowest degree.
+- Coefficient fits use 60-digit precision. The fit method is Chebyshev
+  interpolation at Chebyshev–Lobatto nodes. The method is near-minimax.
+  Coefficients then round to f32.
+- Errors in §9 are errors of the final f32 algorithms. They are not
+  errors of the real-valued fits.
+- Any NaN input produces the canonical quiet NaN `0x7FC00000`. Each op
+  section tables its special cases.
+- Error bounds are the PTX `.approx` ceilings. ULP error is against the
   correctly rounded result.
+
+| Op | Bound |
+|---|---|
+| `rcp`, `rsqrt`, `sqrt.approx` | at most 2 ULP |
+| `exp2`, `log2` | at most 2 ULP in the primary range |
+| `sin`, `cos` on [-π, π] | at most 2^-21.25, about 4.241e-7 absolute |
 
 ## 2. sfu.rcp
 
-Seed + Newton, three iterations. (The two-iteration form leaves
-~110 ULP worst case — the seed's ~5% error needs the third
-quadratic step; measured §9.)
+The algorithm is a seed with three Newton iterations. Two iterations
+leave about 110 ULP in the worst case. The seed error is about 5
+percent.
+
+The third quadratic step is required. Section 9 gives the measured
+error.
 
 ```
 a = |x|                                   # sign applied at the end
@@ -48,20 +60,25 @@ if out != 1: y = y * out                              # fmul
 result = copysign(y, x)
 ```
 
-The high-side scaling is required: for `a >= 2^126` the result is
-denormal-range, and a denormal seed/Newton would lose the
-mantissa bits the 2-ULP bound is measured in.
+The high-side scaling is required. For `a >= 2^126`, the result is in
+the denormal range. A denormal seed loses mantissa bits. A denormal
+Newton step also loses mantissa bits. The 2-ULP bound uses those bits.
 
-Specials: `rcp(±∞) = ±0`; `rcp(±0) = ±∞`; `rcp(NaN) = NaN`.
-Negative inputs are the positive algorithm on `|x|` with the sign
-reapplied (exact symmetry).
+Special cases:
+
+- `rcp(±∞) = ±0`
+- `rcp(±0) = ±∞`
+- `rcp(NaN) = NaN`
+
+A negative input uses the positive algorithm on `|x|`. The sign then
+applies again. The symmetry is exact.
 
 ## 3. sfu.rsqrt
 
-Seed + Newton for `y ≈ 1/sqrt(x)`, four iterations. (Three
-iterations leave a 3-ULP tail; the fourth brings the worst case
-to the bound, §9.) With `h = 0.5 * xs` (exact), each iteration is
-exactly:
+The algorithm is a seed with four Newton iterations. It computes `y ≈ 1/sqrt(x)`. Three iterations leave a 3-ULP tail. The fourth iteration
+brings the worst case to the bound. Section 9 gives the measured error.
+
+The value `h = 0.5 * xs` is exact. Each iteration is exactly:
 
 ```
 t = y * y            # fmul
@@ -78,14 +95,20 @@ repeat 4 times: (the two steps above)
 if out != 1: y = y * out
 ```
 
-Specials: `rsqrt(+0) = +∞`; `rsqrt(-0) = -∞`;
-`rsqrt(+∞) = +0`; `rsqrt(x) = NaN` for `x < 0` (including `-∞`
-and `-0` is *not* in this case — see `-0` above);
-`rsqrt(NaN) = NaN`.
+Special cases:
+
+- `rsqrt(+0) = +∞`
+- `rsqrt(-0) = -∞`
+- `rsqrt(+∞) = +0`
+- `rsqrt(x) = NaN` for `x < 0`, with `-∞` included
+- `rsqrt(NaN) = NaN`
+
+The `-0` case is not in the `x < 0` case. Its result is `-∞`.
 
 ## 4. sfu.sqrt.approx
 
-One refinement step on the §3 result. Specials are exact.
+The algorithm is one refinement step on the §3 result. Special cases are
+exact.
 
 ```
 if x is a special: (table below)
@@ -95,14 +118,19 @@ e = fmaf(-s, s, x)                    # residual
 s = fmaf(0.5 * e, r, s)               # 0.5*e is an exact fmul
 ```
 
-Specials: `sqrt(±0) = ±0`; `sqrt(+∞) = +∞`; `sqrt(x) = NaN` for
-`x < 0` (including `-∞`); `sqrt(NaN) = NaN`.
+Special cases:
+
+- `sqrt(±0) = ±0`
+- `sqrt(+∞) = +∞`
+- `sqrt(x) = NaN` for `x < 0`, with `-∞` included
+- `sqrt(NaN) = NaN`
 
 ## 5. sfu.exp2
 
-Range reduction by an exact integer split, degree-6 minimax on
-`[-1/2, 1/2]`, scaling by bit construction. All scalings by powers
-of two are exact except the final denormal rounding.
+Range reduction uses an exact integer split. A degree-6 minimax
+polynomial covers `[-1/2, 1/2]`. Bit construction gives the scale.
+Powers of two scale exactly. The final denormal rounding is the only
+exception.
 
 ```
 n = round_to_nearest_even_int(x)      # exact (x is f32)
@@ -116,24 +144,33 @@ else:                                 # denormal-result range
                                       # second rounds once (denormal)
 ```
 
-Thresholds (verified against correct rounding of the true
-function): `x >= 128 → +∞`, because `2^128` itself rounds to
-`+∞` (it exceeds the largest finite f32 by more than half an ULP);
-`x <= -150 → +0`, because `2^-150` is exactly half the smallest
-denormal and the RNE tie goes to `+0`. The §8 starting values
-(129 / -151) were conservative; the exact thresholds are 128 /
--150 and the algorithm's own path agrees with them (n = 128 is
-handled above; n ∈ [-150, -126] takes the two-step scale).
-`exp2(+∞) = +∞`; `exp2(-∞) = +0`; `exp2(NaN) = NaN`.
+The thresholds match correct rounding of the true function. For `x >= 128`, the result is `+∞`. The value `2^128` rounds to `+∞`. It exceeds
+the largest finite f32 by over half an ULP.
+
+For `x <= -150`, the result is `+0`. The value `2^-150` is half the
+smallest denormal. The round-to-nearest-even tie goes to `+0`. The
+algorithm path agrees with both thresholds. The `n = 128` case has
+explicit handling above.
+
+Values of n from -150 to -126 take the two-step scale.
+
+Special cases:
+
+- `exp2(+∞) = +∞`
+- `exp2(-∞) = +0`
+- `exp2(NaN) = NaN`
 
 ## 6. sfu.log2
 
-`atanh` form on a √2-centred decomposition. The division for `s`
-is residual-corrected: `m + 1` is not exact in f32 (it drops m's
-low bit), and the uncorrected quotient injects up to ~1 ULP of
-error in `s`, which measured as 3-ULP results. The correction
-represents `m + 1` exactly as `hi + lo` and takes one
-residual step, giving `s` to ~0.1 ULP.
+The form is an `atanh` form. The decomposition centres on √2. A residual
+correction applies to the division for `s`. The sum `m + 1` is not exact
+in f32. It drops the low bit of m.
+
+An uncorrected quotient adds up to about 1 ULP of error in `s`.
+
+That error gives 3-ULP results. The correction writes `m + 1` exactly as
+`hi + lo`. It then takes one residual step. The result `s` is accurate
+to about 0.1 ULP.
 
 ```
 if x is denormal: xs = x * 2^32, e_adj = -32   # fmul, exact
@@ -155,78 +192,89 @@ t   = s * s                            # fmul
 result = fmaf(s, Q5(t), (f32)e)        # §8 coefficients
 ```
 
-`x = 1` gives exactly `+0` (m = 1, s = 0, e = 0). Specials:
-`log2(±0) = -∞`; `log2(x) = NaN` for `x < 0` (including `-∞`);
-`log2(+∞) = +∞`; `log2(NaN) = NaN`.
+For `x = 1`, the result is exactly `+0`. The values are m = 1, s = 0,
+and e = 0.
+
+Special cases:
+
+- `log2(±0) = -∞`
+- `log2(x) = NaN` for `x < 0`, with `-∞` included
+- `log2(+∞) = +∞`
+- `log2(NaN) = NaN`
 
 ## 7. sfu.sin / sfu.cos on [-π, π]
 
-Exact fold at π/2 using the f32 π (`PI = 0x40490FDB`,
-`HALF_PI = 0x3FC90FDB`): for `a = |x| > HALF_PI`,
-`y = PI - a` is exact (Sterbenz: `HALF_PI < a <= PI <= 2*PI`),
-`sin(x) = sign(x) * sin_poly(y)`, `cos(x) = -cos_poly(y)`;
-otherwise `y = a` and the signs are direct. With `t = y * y`
-(fmul):
+The fold at π/2 is exact. It uses the f32 π values `PI = 0x40490FDB` and
+`HALF_PI = 0x3FC90FDB`. For `a = |x| > HALF_PI`, the value `y = PI - a`
+is exact. The Sterbenz condition is `HALF_PI < a <= PI <= 2*PI`.
+
+In the fold case, `sin(x) = sign(x) * sin_poly(y)`. Also, `cos(x) = -cos_poly(y)`. Otherwise `y = a`. The signs are then direct. The value t
+is `y * y`, one fmul.
 
 ```
 sin_poly(y) = y * S6(t)      # §8, degree 6 in t
 cos_poly(y) = C6(t)          # §8, degree 6 in t
 ```
 
-Specials: `sin(±0) = ±0`; `cos(±0) = 1`; `sin(±∞) = cos(±∞) =
-NaN` (outside the hardware domain; the compiler reduces larger
-arguments in software, §8 of the ISA spec). Inputs with
-`|x| > PI` (the f32 value) are outside the contract.
+Special cases:
 
-## 8. Coefficients (f32 values; bit patterns in tools/sfu_ref.py)
+- `sin(±0) = ±0`
+- `cos(±0) = 1`
+- `sin(±∞) = NaN`
+- `cos(±∞) = NaN`
 
-exp2 `P6(f)`, f ∈ [-1/2, 1/2], degree 6:
-`1.0, 0.6931472420692444, 0.24022650718688965,
-0.05550297349691391, 0.009618030861020088, 0.0013410000829026103,
-0.00015469732170458883`
+Infinite inputs are outside the hardware domain. The compiler reduces
+larger arguments in software. ISA section 8 gives that rule. Inputs with
+`|x| > PI` are outside the contract. PI here is the f32 value.
 
-log2 `Q5(t)`, t ∈ [0, 0.02943725152285941] (t_max = (3-2√2)²),
-degree 5: `2.885390043258667, 0.9617967009544373,
-0.5770779848098755, 0.4122084677219391, 0.3199191093444824,
-0.28289660811424255`
+## 8. Coefficients
 
-sin `S6(t)`, t ∈ [0, (π/2)²], degree 6:
-`1.0, -0.1666666716337204, 0.008333333767950535,
--0.00019841267203446478, 2.7556970962905325e-06,
--2.50305571825038e-08, 1.5411323606162597e-10`
+The values below are f32 values. Bit patterns stand in
+`tools/sfu_ref.py`.
 
-cos `C6(t)`, t ∈ [0, (π/2)²], degree 6:
-`1.0, -0.5, 0.0416666679084301, -0.0013888884568586946,
-2.4801065592328086e-05, -2.7525101131686824e-07,
-1.990768216941774e-09`
+exp2 `P6(f)` has degree 6 on `f ∈ [-1/2, 1/2]`: `1.0,
+0.6931472420692444, 0.24022650718688965, 0.05550297349691391,
+0.009618030861020088, 0.0013410000829026103, 0.00015469732170458883`
 
-## 9. Measured validation (tools/sfu_validate.py)
+log2 `Q5(t)` has degree 5. The t range is `[0, 0.02943725152285941]`.
+The maximum t is `(3-2√2)²`. The coefficients are `2.885390043258667,
+0.9617967009544373, 0.5770779848098755, 0.4122084677219391,
+0.3199191093444824, 0.28289660811424255`.
 
-Method: exhaustive bulk scans (numpy; f32 ops emulated in
-float64 and rounded — see the validator header for the
-double-rounding caveat), with the worst 1000 candidates per op
-re-verified through the exact Fraction path against mpmath true
-values; specials checked exactly. The exact-recheck column is
-the number of record.
+sin `S6(t)` has degree 6 on `t ∈ [0, (π/2)²]`: `1.0,
+-0.1666666716337204, 0.008333333767950535, -0.00019841267203446478,
+2.7556970962905325e-06, -2.50305571825038e-08, 1.5411323606162597e-10`
 
-| Op | Inputs (exhaustive) | Worst error (exact recheck) | Bound | Verdict |
+cos `C6(t)` has degree 6 on `t ∈ [0, (π/2)²]`: `1.0, -0.5,
+0.0416666679084301, -0.0013888884568586946, 2.4801065592328086e-05,
+-2.7525101131686824e-07, 1.990768216941774e-09`
+
+## 9. Measured errors
+
+The method is an exhaustive bulk scan for each op. Bulk scans use numpy.
+They emulate f32 operations in float64, with rounding. The validator
+header gives the double-rounding caveat.
+
+The worst 1000 candidates for each op get an exact recheck. The recheck
+uses the exact Fraction path. True values come from mpmath. Special
+cases get exact checks. The exact-recheck column is the number of
+record.
+
+| Op | Inputs, exhaustive | Worst error, exact recheck | Bound | Verdict |
 |---|---|---|---|---|
-| rcp | 2,139,095,039 positive finite (+ specials/sign samples) | 1 ULP at bits 0x03000078 (bulk worst also 1 ULP, 0 over bound) | 2 ULP | PASS |
-| rsqrt | 2,139,095,039 positive finite (+ specials) | 2 ULP at bits 0x03E09F84 (bulk worst also 2 ULP, 0 over bound) | 2 ULP | PASS |
-| sqrt.approx | 2,139,095,039 positive finite (+ specials) | 2 ULP at bits 0x005E61B7 (bulk worst also 2 ULP, 0 over bound) | 2 ULP | PASS |
-| exp2 | 2,249,588,737 inputs with finite result + boundary bands | 1 ULP at bits 0x348A7FAB (bulk worst also 1 ULP, 0 over bound) | 2 ULP | PASS |
-| log2 | 2,139,095,039 positive finite (+ specials) | 2 ULP at bits 0x3F367E04 (bulk worst also 2 ULP, 0 over bound) | 2 ULP | PASS |
-| sin | 2,157,060,024 inputs in [-π, π] | 1.385e-7 abs at bits 0x3FC7B075 (bulk: 0 inputs over bound) | 4.241e-7 abs | PASS |
-| cos | 2,157,060,024 inputs in [-π, π] | 1.668e-7 abs at bits 0x3FDA709D (bulk: 0 inputs over bound) | 4.241e-7 abs | PASS |
+| rcp | 2,139,095,039 positive finite, plus specials and sign samples | 1 ULP at bits 0x03000078. Bulk worst is also 1 ULP. No input is over bound. | 2 ULP | PASS |
+| rsqrt | 2,139,095,039 positive finite, plus specials | 2 ULP at bits 0x03E09F84. Bulk worst is also 2 ULP. No input is over bound. | 2 ULP | PASS |
+| sqrt.approx | 2,139,095,039 positive finite, plus specials | 2 ULP at bits 0x005E61B7. Bulk worst is also 2 ULP. No input is over bound. | 2 ULP | PASS |
+| exp2 | 2,249,588,737 inputs with finite result, plus boundary bands | 1 ULP at bits 0x348A7FAB. Bulk worst is also 1 ULP. No input is over bound. | 2 ULP | PASS |
+| log2 | 2,139,095,039 positive finite, plus specials | 2 ULP at bits 0x3F367E04. Bulk worst is also 2 ULP. No input is over bound. | 2 ULP | PASS |
+| sin | 2,157,060,024 inputs in [-π, π] | 1.385e-7 absolute at bits 0x3FC7B075. No bulk input is over bound. | 4.241e-7 absolute | PASS |
+| cos | 2,157,060,024 inputs in [-π, π] | 1.668e-7 absolute at bits 0x3FDA709D. No bulk input is over bound. | 4.241e-7 absolute | PASS |
 
-Special cases (§2-§7 tables): all checked exactly — ALL OK.
+All special cases in §2 to §7 check exactly. All seven ops pass their
+bounds.
 
-First rsqrt run (before the §3 high-side scaling was added)
-measured 3 ULP at exactly one input, bits 0x7F7FFFFE; the scaling
-fixed that input class and the row above is the re-run.
+The sin and cos fit target is 1e-7 maximum absolute error. Measured
+errors are 1.385e-7 and 1.668e-7. The residue is f32 Horner rounding. It
+is not fit truncation. Both ops pass the 4.241e-7 bound.
 
-All seven ops PASS their bounds. Notes: the sin/cos
-fit target of 1e-7 max absolute error was not quite met
-(measured 1.385e-7 / 1.668e-7 — the residue is f32 Horner rounding,
-not fit truncation); both pass the 4.241e-7 bound with >2.5×
-margin.
+The margin is over 2.5 times.
