@@ -8,13 +8,13 @@ top-level folder.
 |---|---|---|---|
 | Top | top | `docs/spec/top/` | `Top` |
 | Block | block | `docs/spec/block/` | `Block` |
-| ISA | top (own set: block and top reference it; it references neither) | `docs/spec/isa/` | `ISA` |
+| ISA | top, own set. Block and Top reference it. It references neither. | `docs/spec/isa/` | `ISA` |
 
-Reference direction: a lower set references an upper set by set name
-plus section/identifier; an upper set references a lower set only as
-a decomposition pointer. Numbering is independent per file.
+A lower set references an upper set by set name plus section.
+A lower set can also reference an upper set by identifier.
+An upper set references a lower set only as a decomposition pointer.
+Each file has independent numbering.
 
-Structure conforms to the hw-dev spec-flow folder structure
-(2026-12-27, structure only). Content conformance (STE100, fact-once,
-provenance out of spec text) is deferred content work, queued in
-`docs/queue.md`.
+Structure follows the hw-dev spec-flow folder structure.
+Content follows STE100. Each fact stands once.
+Provenance stands outside spec text, in records and ADRs.

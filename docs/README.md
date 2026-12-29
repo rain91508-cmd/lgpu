@@ -1,11 +1,11 @@
 # docs/
 
-Structure follows the hw-dev spec-flow folder structure
-(structure-only restructure, 2026-12-27; content conformance queued
-in `queue.md`).
+Structure follows the hw-dev spec-flow folder structure.
+Content conformance (STE100, fact-once, provenance out) landed
+2026-12-28 (Q12, records/ste100-q12-2026-12-28.md).
 
 - `spec/top/` — top-level spec set: base model, HW/SW architecture,
-  fabric, bus, interface formats, SFU/SPR design specs.
+  fabric, bus, interface formats, SFU algorithms, SPR slot table.
 - `spec/block/` — block spec set: block function lists.
 - `spec/isa/` — ISA spec set (own set; see `spec/REQUIREMENTS.md`).
 - `spec/PROJECT_DICTIONARY.md`, `spec/REQUIREMENTS.md` — dictionary
