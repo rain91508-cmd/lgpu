@@ -1,168 +1,181 @@
 # LGPU Shader ISA Specification — RISC-V Base + Xlgpu Extension
 
-**Status:** v0.1 draft, 2026-11-28. Defines the instruction set executed
-by shader threads on the LAVA-GPU (LGPU) Xe-core, per
-`LGPU_Implementation_Plan.md` S0-1. References: the RISC-V unprivileged
-ISA; PTX ISA 8.3 and the CUDA Programming Guide (per
-`NVIDIA_SIMT_PTX_Study.md`); the AMD RDNA 2 / RDNA 3.5 ISA reference
-guides and LLVM AMDGPU documentation (per the 2026-11-28 AMD ISA
-study). Companion documents: `LAVA-GPU_HW_Architecture.md` (the
-hardware this ISA runs on; §6 formats), `Base_Model_Spec_LAVA-GPU.md`.
+This specification defines the instruction set for shader threads.
+Shader threads execute on the LGPU Xe-core.
+All statements in this file are requirements.
 
-**Conventions.** A *thread* is one scalar lane's worth of architectural
-state. A *warp* is 32 threads executed by one XVE under one PC. A
-*workgroup* is the set of warps launched together into one Xe-core,
-sharing SLM and `bar.wg`. "Must" statements about compiler output are
-ABI obligations (§9), not hardware checks, unless stated otherwise.
+**Conventions.** A *thread* is one scalar lane of architectural state.
+A *warp* is 32 threads under one PC in one XVE.
+A *workgroup* is the set of warps in one launch into one Xe-core.
+The warps of a workgroup share SLM and `bar.wg`.
+"Must" statements about compiler output are ABI obligations (§9).
+
+They are not hardware checks, unless a statement says otherwise.
 
 ---
 
-## 1. Execution model (normative summary)
+## 1. Execution model
 
-1. **Per-thread scalar semantics.** Every instruction is defined as if
-   executed by one thread on its own registers, in program order,
-   subject to the memory model (§7). This is the only semantic
-   contract; SIMT is an execution property (PTX §2.2.1 precedent).
-2. **Warp execution.** The XVE fetches, decodes, and issues one
-   instruction stream per warp. The architectural warp width is 32;
-   the *physical* SIMD width is an implementation parameter (≤ 32) —
-   a narrower datapath executes one warp instruction over several
-   cycles, lane-group by lane-group, with semantics defined per warp
-   instruction and identical for any physical width (the AMD
-   wave64-on-wave32 precedent). The v1 model configuration
-   uses physical width 16 (base spec `XVE_SIMD`): two passes per
-   warp instruction. An instruction takes effect only in
-   lanes whose bit is set in the warp's **execution mask**; masked-off
-   lanes produce no register writeback, no memory effect, and no
-   fault.
-3. **Divergence.** A base-ISA branch whose condition is not uniform
-   across the active mask is a *divergent branch*. The XVE serializes
-   the taken paths under sub-masks using a **hardware mask/PC stack**,
-   reconverging at the point named by the most recent `setrecon`
-   instruction (§5.1). The stack and mask are not addressable state;
-   a thread cannot observe them except through `activemask` and
-   timing. Reconvergence is **intra-warp only**; cross-warp
-   coordination exists solely as `bar.wg` (§5.5).
-4. **No predication.** Instructions carry no guard field (decided
-   2026-11-28: predication is a scalar convenience, not a SIMT
-   requirement). Selective execution = exec mask at the branch layer,
-   `csel`-style selects at the value layer.
-5. **No independent thread scheduling.** Threads of a warp cannot
-   make independent forward progress; intra-warp producer/consumer
-   synchronization through memory is not guaranteed to terminate
-   unless the producing and consuming lanes are active under the same
-   mask at a `syncwarp` (§5.1). All warp collectives take an explicit
-   member mask (Volta lesson, adopted from day one).
-6. **Latency interlock.** Loads and send-class instructions (§5.3,
-   §5.4) are asynchronous in issue but **scoreboard-interlocked at
-   first use**: the warp stalls if an instruction reads a register
-   with an outstanding producer. There are no compiler-managed wait
-   counters in v1 (AMD's `s_waitcnt` is the documented alternative;
-   rejected for v1 because the interlock keeps the FL model and the
-   ISA contract simpler, and wait counts are microarchitecture-shaped
-   state that does not belong in a first ISA).
-7. **Faults.** A faulting memory access or illegal instruction in any
-   active lane faults the *warp*: execution stops, the engine records
-   the fault against the launch, and the driver is notified. Shaders
-   never take traps; there is no shader-visible trap handler.
+### 1.1 Per-thread scalar semantics
+
+Every instruction has a definition for one thread.
+The thread executes the instruction on its own registers.
+Execution follows program order.
+The memory model (§7) applies to the execution.
+This definition is the only semantic contract.
+
+SIMT is an execution property.
+
+### 1.2 Warp execution
+
+The XVE fetches one instruction stream for each warp.
+The XVE decodes and issues the same stream.
+The architectural warp width is 32.
+The physical SIMD width is an implementation parameter.
+The physical width is at most 32.
+
+A narrower datapath executes one warp instruction in several cycles.
+It executes the instruction lane-group by lane-group.
+The semantics apply to the full warp instruction.
+The semantics are identical for every physical width.
+The v1 model configuration uses physical width 16.
+
+The base configuration parameter is `XVE_SIMD`.
+That configuration uses two passes for each warp instruction.
+An instruction takes effect only in lanes with a set mask bit.
+The mask is the warp execution mask.
+Masked-off lanes produce no register writeback.
+
+Masked-off lanes produce no memory effect and no fault.
+
+### 1.3 Divergence
+
+A divergent branch is a base-ISA branch with a non-uniform condition.
+The condition varies across the active mask.
+The XVE serializes the taken paths under sub-masks.
+A hardware mask/PC stack holds the saved state.
+The paths reconverge at the point from the latest `setrecon` (§5.1).
+
+The stack and the mask are not addressable state.
+A thread observes them only through `activemask` and timing.
+Reconvergence is intra-warp only.
+Cross-warp coordination exists only as `bar.wg` (§5.5).
+
+### 1.4 No predication
+
+Instructions carry no guard field.
+Selective execution uses the exec mask at the branch layer.
+Selective execution uses `csel`-style selects at the value layer.
+
+### 1.5 No independent thread scheduling
+
+Threads of a warp cannot make independent forward progress.
+Intra-warp synchronization through memory has no termination guarantee.
+The guarantee needs one condition on the two lane sets.
+The producing lanes and the consuming lanes are active together.
+They are active under the same mask at a `syncwarp` (§5.1).
+
+All warp collectives take an explicit member mask.
+
+### 1.6 Latency interlock
+
+Loads issue asynchronously.
+Send-class instructions (§5.3, §5.4) also issue asynchronously.
+The scoreboard interlock applies at first use.
+The warp stalls on a read of a register with an outstanding producer.
+No wait counter instruction exists in v1.
+
+### 1.7 Faults
+
+A faulting memory access faults the warp.
+An illegal instruction in an active lane also faults the warp.
+Execution stops at the fault.
+The engine records the fault against the launch.
+The engine notifies the driver.
+
+Shaders never take traps.
+No shader-visible trap handler exists.
 
 ## 2. Base ISA selection
 
-The shader core executes **RV32GC + Zicsr + Zba + Zbb + Zbs + Zacas
-+ Zfinx + Zdinx + Zhinx + Zhinxmin**, plus the **Xlgpu** custom
-extension (§5). March string:
+The shader core executes the extensions in the next list.
+The list is `RV32GC + Zicsr + Zba + Zbb + Zbs + Zacas`.
+The list continues with `Zfinx + Zdinx + Zhinx + Zhinxmin`.
+The Xlgpu custom extension (§5) is also present.
+The march string is as follows.
+
 `rv32imac_zicsr_zba_zbb_zbs_zacas_zfinx_zdinx_zhinx_zhinxmin_xlgpu`
-(spelled out: the G shorthand would drag in the separate-file F/D
-extensions, which the Zfinx family replaces).
+The march string spells out each extension.
+The G shorthand names the separate-file F and D extensions.
+The Zfinx family replaces those extensions.
+One 32-bit register file holds integers and FP bit patterns (§3).
 
-*History: the base was RV64IMAFD + Zfh through 2026-12-08. The
-SPR/RV32 design record (docs/records/LGPU_SPR_RV32_Design.md, ruled
-2026-12-08) pivoted it to the form below — one 32-bit register file
-holding integers and FP bit patterns alike, and one 32-bit GPU
-address space — and Landing 1 (2026-12-12) carried the pivot into
-the pin, this spec, and every executor.*
+Device addresses are 32-bit GPU addresses (§6).
 
-| Component | Verdict | Rationale |
+| Component | Verdict | Function |
 |---|---|---|
-| **RV32I** | **Required** | The scalar thread core. 32-bit because device addresses are 32-bit GPU addresses (§6) held in single per-lane registers; a 64-bit integer is a register pair, never an address. |
-| **M** | **Required** | Integer multiply/divide: addressing, loop math, and the integer half of real shaders. Division is rare but must exist architecturally. |
-| **A** | **Required, AMO subset** | AMO operations are the atomic primitive set (executed per §7). **LR/SC are excluded in v1**: a per-lane reservation under a shared warp PC has no clean meaning (lanes reserve independently but issue jointly; a failed SC in a subset re-opens divergence inside the retry loop), and neither PTX nor AMD exposes a load-linked primitive to shaders — both expose atomic *operations*. LR/SC encodings raise illegal-instruction in the shader environment. |
-| **Zacas** | **Required** | `AMOCAS.W` / `AMOCAS.D` (the .D form operates on an even–odd register pair) are the compare-and-swap primitives: the only 64-bit RMW with a standard encoding, and the mechanism the compiler's CAS retry loops for 64-bit and floating-point RMWs are built from (§5.5). |
-| **Zfinx** | **Required** | FP32 arithmetic including the FMA forms (`fmadd/fmsub/fnmadd/fnmsub`), executed on the **integer register file**: FP values are bit patterns in x-registers and there is no separate FP register file and no f↔x move instructions. FP32 is the graphics workhorse. Rounding follows the standard `fcsr` (which Zfinx retains); the default shader rounding mode is round-to-nearest-even, set at launch. |
-| **Zdinx (FP64)** | **Required** | Standard RISC-V double precision, full stop — no profile — in even–odd register pairs. Support is architectural; *throughput* is an implementation parameter (an implementation may give FP64 a narrow, multi-cycle datapath, e.g. 1/16 rate). |
-| **Zhinx / Zhinxmin (FP16)** | **Required** | Standard RISC-V scalar half precision, including converts to/from FP32/FP64, held in the low half of a 32-bit register (NaN-boxed per the Zhinx rules). **Packed `f16x2` forms are excluded** — no packed-half instruction group exists in Xlgpu; packed math, if ever wanted, is a future decision on throughput data. Throughput is an implementation parameter, as for FP64. |
-| **Zicsr** | **Required** | The CSR instruction mechanism itself; Xlgpu identity/config CSRs (§4) are accessed through it. |
-| **Zba** | **Required** | Address-generation shifts (`sh1add`–`sh3add`) — the single most common shader arithmetic pattern after FMA is base + index×scale. |
-| **Zbb** | **Required** | `clz/ctz/cpop` implement GLSL/SPIR-V `bitCount`, `findMSB`, `findLSB` in one instruction instead of library sequences; `andn/orn/xnor`, `rol/ror`, `rev8`, `sext` are all shader-common. |
-| **Zbs** | **Required** | Single-bit set/clear/invert/extract — flag and mask manipulation in shader control code. (Zba+Zbb+Zbs together are the ratified B extension set.) |
-| **Zca (C)** | **Required** | Compressed instructions for I-cache density. Fetch/decode is warp-shared, so the variable-length decode cost is paid once per warp, not per lane; code size is the binding constraint on shader I$ residency. (The Zfinx family has no compressed FP loads; Zcf does not apply.) |
-| **V (RVV)** | **Excluded** | The warp *is* the vector. A second, per-thread vector model would double the register state and contradict the SIMT design (plan S0-1, explicit). |
-| **H / privileged** | **Excluded** | Shaders execute in a single flat environment (§3). No paging, interrupts, or privilege transitions are visible to shader code. |
+| **RV32I** | **Required** | The scalar thread core. Device addresses are 32-bit GPU addresses (§6). One per-lane register holds one address. A 64-bit integer is a register pair. A 64-bit integer is never an address. |
+| **M** | **Required** | Integer multiply and divide. Division is rare. Division must exist architecturally. |
+| **A** | **Required, AMO subset** | AMO operations are the atomic primitive set. Section 7 states the execution rules. No LR/SC form exists in v1, and an LR/SC encoding raises illegal-instruction. |
+| **Zacas** | **Required** | `AMOCAS.W` and `AMOCAS.D` are the compare-and-swap primitives. The .D form operates on an even–odd register pair. It is the only 64-bit RMW with a standard encoding. The compiler builds CAS retry loops from it. The loops implement 64-bit and floating-point RMWs (§5.5). |
+| **Zfinx** | **Required** | FP32 arithmetic with the FMA forms `fmadd/fmsub/fnmadd/fnmsub`. Execution uses the integer register file. FP values are bit patterns in x-registers. No separate FP register file exists. No f↔x move instruction exists. Rounding follows the standard `fcsr`. Zfinx retains `fcsr`. The default shader rounding mode is round-to-nearest-even. Launch sets the default mode. |
+| **Zdinx (FP64)** | **Required** | Standard RISC-V double precision in even–odd register pairs. Support is architectural. Throughput is an implementation parameter. An implementation can use a narrow multi-cycle datapath. One example rate is 1/16. |
+| **Zhinx / Zhinxmin (FP16)** | **Required** | Standard RISC-V scalar half precision. The forms include converts to and from FP32 and FP64. A value sits in the low half of a 32-bit register. The Zhinx rules NaN-box the value. No packed `f16x2` form exists in Xlgpu. Throughput is an implementation parameter, as for FP64. |
+| **Zicsr** | **Required** | The CSR instruction mechanism. Xlgpu identity and config CSRs (§4) use the mechanism. |
+| **Zba** | **Required** | Address-generation shifts `sh1add` to `sh3add`. |
+| **Zbb** | **Required** | `clz/ctz/cpop` implement `bitCount`, `findMSB`, and `findLSB`. Each form is one instruction. The set also has `andn/orn/xnor` and `rol/ror`. The set also has `rev8` and `sext`. |
+| **Zbs** | **Required** | Single-bit set, clear, invert, and extract forms. Zba, Zbb, and Zbs together are the ratified B extension set. |
+| **Zca (C)** | **Required** | Compressed instructions. Fetch and decode are warp-shared. The decode cost applies once for each warp. The cost does not apply for each lane. The Zfinx family has no compressed FP loads. Zcf does not apply. |
+| **V (RVV)** | **Excluded** | The warp is the vector. No second per-thread vector model exists. |
+| **H / privileged** | **Excluded** | Shaders execute in one flat environment (§3). No paging is visible to shader code. No interrupt or privilege transition is visible to shader code. |
 
-**Environment.** Shader code runs with a flat 32-bit device VA (§6),
-translation performed by the MEM block's MMU/TLB, invisible except for
-faults (§1.7). There is no shader-visible timer, interrupt, or
-debug facility in v1.
+**Environment.** Shader code runs with a flat 32-bit device VA (§6).
+The MEM block MMU and TLB perform translation.
+Translation is invisible, except for faults (§1.7).
+No shader-visible timer facility exists in v1.
+No shader-visible interrupt or debug facility exists in v1.
 
 ## 3. Architectural state
 
-**Per lane (per thread):**
-- `x0–x31`: 32-bit general registers, standard RISC-V semantics;
-  `x0` reads 0. `x2` is `sp` by ABI (§9); the value is per-lane.
-  This is the only register file: under the Zfinx family, FP
-  values are bit patterns in these registers — an FP32 value in
-  one register, an FP64 value in an even–odd register pair (low
-  word in the even register), an FP16 value in the low half of a
-  register, NaN-boxed per the Zhinx rules. A 64-bit integer is
-  likewise an even–odd pair. The standard `fcsr` (rounding mode +
-  accrued flags) remains, per Zfinx; it is per-lane state with
-  warp-uniform values in practice.
-- The thread's private stack in device memory, addressed via `sp`.
+**Per lane.** The state below belongs to each thread.
 
-**Per warp (engine state; visible only as §5 defines):**
-- PC (shared), execution mask (32 bits), mask/PC stack (hardware;
-  depth = **the warp-width parameter** — 32 entries at warp width 32,
-  This is provably sufficient, not a heuristic: along any
-  chain of nested divergent regions each level's active mask is a
-  proper subset of its parent's (a divergent split produces two
-  non-empty parts), mask sizes strictly decrease from 32, and a
-  1-lane mask cannot split — so at most 31 entries are ever live for
-  two-way divergence, and multi-way dispatch stays within the bound
-  by deferring the union of the remaining lanes as one entry and
-  re-dispatching on pop. Overflow beyond the implementation's depth
-  faults the warp; at depth = warp width it is unreachable by
-  construction, an assertion rather than a policy, and the compiler
-  owes no depth accounting. Escape parking (pinned 2026-12-25)
-  adds parked entries beside the divergence frames — lanes parked
-  at a loop exit/continue point accumulate across iterations of an
-  elect-peeling loop — so the implementation bound must cover
-  frames plus parked sets (the FL sim bound is 128 entries;
-  overflow faults the warp), return-address
-  state for warp-level calls (§9), scoreboard state (§1.6), and the
-  launch context (stage, workgroup ID, stamp/primitive identity for
-  FS) from which the CSRs of §4 are derived.
+- `x0–x31` are 32-bit general registers with RISC-V semantics. `x0` reads 0. `x2` is `sp` by ABI (§9). The `sp` value is per-lane. This file is the only register file. Under the Zfinx family, FP values are bit patterns in these registers. An FP32 value occupies one register. An FP64 value occupies an even–odd register pair. The low word sits in the even register. An FP16 value occupies the low half of a register. The Zhinx rules NaN-box the FP16 value. A 64-bit integer is also an even–odd pair. The standard `fcsr` remains under Zfinx. It holds the rounding mode and the accrued flags. It is per-lane state. Its values are warp-uniform in practice.
+- The thread has a private stack in device memory. The `sp` register addresses the stack.
 
-**Per workgroup:** the SLM contents (§6), barrier arrival state.
+**Per warp.** The engine state below is visible only as §5 defines.
 
-**Register-count note.** Unlike PTX's unbounded virtual registers,
-Xlgpu threads have exactly the RISC-V architectural register files;
-register allocation is the compiler's problem at compile time, and
-occupancy (§1 of the PTX study) is set by the XVE's physical register
-file and allocation granularity — microarchitecture, Stage 2.
+- The PC is shared by the warp.
+- The execution mask has 32 bits.
+- The mask/PC stack is hardware state. Its depth equals the warp-width parameter. At warp width 32, the depth is 32 entries. Overflow beyond the implementation depth faults the warp. At depth equal to warp width, overflow is unreachable. The compiler owes no depth accounting.
+- Escape parking adds parked entries beside the divergence frames. Parked lanes sit at a loop exit or continue point. They accumulate across iterations of an elect-peeling loop. The implementation bound covers frames plus parked sets. The FL sim bound is 128 entries. Overflow faults the warp.
+- Return-address state serves warp-level calls (§9).
+- Scoreboard state implements the interlock (§1.6).
+- The launch context holds the stage and the workgroup ID. For FS, it also holds the stamp or primitive identity. The CSRs of §4 derive from the launch context.
+
+**Per workgroup.** The state is the SLM contents (§6).
+The state also includes barrier arrival state.
+
+**Register count.** Xlgpu threads have exactly the RISC-V architectural register files.
+Register allocation is a compiler task at compile time.
+Occupancy depends on the XVE physical register file.
+Occupancy also depends on allocation granularity.
+Both are microarchitecture parameters.
 
 ## 4. CSR map
 
-CSRs live in the RISC-V **custom** address space and are accessed with
-standard Zicsr instructions. Read-only CSRs raise illegal-instruction
-on write attempts. A CSR read returns the executing lane's value for
-per-lane CSRs, and the same value in every lane for uniform CSRs.
-Addresses below are v0.1 assignments.
+CSRs live in the RISC-V custom address space.
+Standard Zicsr instructions access the CSRs.
+A write to a read-only CSR raises illegal-instruction.
+A per-lane CSR read returns the executing lane value.
+A uniform CSR read returns one value in every lane.
+
+The addresses below are the v0.1 assignments.
 
 **Identity — per-lane, read-only:**
 | CSR | Name | Value |
 |---|---|---|
 | 0x8C0 | `lgpu.laneid` | Lane index within the warp, 0–31 |
-| 0x8C1–0x8C3 | `lgpu.tid.x/y/z` | Thread ID within the workgroup (CS); for FS, undefined |
+| 0x8C1–0x8C3 | `lgpu.tid.x/y/z` | Thread ID within the workgroup (CS). For FS, the value is undefined. |
 | 0x8CD | `lgpu.warpid` | Warp ID within the workgroup |
 
 **Identity — uniform, read-only:**
@@ -174,570 +187,731 @@ Addresses below are v0.1 assignments.
 | 0x8CE | `lgpu.coreid` | Xe-core ID within the chip |
 | 0x8CF | `lgpu.sliceid` | Slice ID |
 
-**Graphics — per-lane, read-only (stage-dependent):**
+**Graphics — per-lane, read-only, stage-dependent:**
 | CSR | Name | Stage | Value |
 |---|---|---|---|
 | 0x8D0 | `lgpu.pix.x` | FS | Pixel x within the render target |
 | 0x8D1 | `lgpu.pix.y` | FS | Pixel y within the render target |
-| 0x8D2 | `lgpu.primid` | FS | Primitive ID of the stamp's primitive |
-| 0x8D3 | `lgpu.sampleid` | FS | Sample index (MSAA); 0 when MSAA off |
-| 0x8D4 | `lgpu.facing` | FS | 1 = front-facing, 0 = back-facing |
-| 0x8D5 | `lgpu.helper` | FS | 1 = helper invocation (lane outside coverage, present for derivatives) |
+| 0x8D2 | `lgpu.primid` | FS | Primitive ID of the primitive for the stamp |
+| 0x8D3 | `lgpu.sampleid` | FS | Sample index (MSAA). The value is 0 when MSAA is off. |
+| 0x8D4 | `lgpu.facing` | FS | Value 1 means front-facing. Value 0 means back-facing. |
+| 0x8D5 | `lgpu.helper` | FS | 1 is a helper invocation. The lane is outside coverage. The lane is present for derivatives. |
 | 0x8D6 | `lgpu.vertexid` | VS | Vertex ID |
 | 0x8D7 | `lgpu.instanceid` | VS | Instance ID |
-| 0x8D8 | `lgpu.baseinstance` | VS | First instance of the draw (its start-instance parameter) |
+| 0x8D8 | `lgpu.baseinstance` | VS | First instance of the draw. The value is the start-instance parameter. |
 | 0x8D9 | `lgpu.viewindex` | VS/FS | Multiview view index of the draw |
-| 0x8DB | `lgpu.samplemaskin` | FS | Sample mask in: per-pixel coverage bitmask (`gl_SampleMaskIn`; bit s set iff sample s of the pixel is covered, 1 when not multisampled) |
-| 0x8DE | `lgpu.drawid` | VS | Draw ID within the multi-draw (gl_DrawID; 0 for a single draw) |
-| 0x8DF | `lgpu.firstvertex` | VS | First vertex of the draw (gl_FirstVertex; the draw's vertex_id_offset, capability tranche) |
-| 0x8E3–0x8E5 | `lgpu.tesscoord.x/y/z` | TES | Domain-point coordinates as f32 bit patterns (gl_TessCoord); z is the barycentric `1-u-v` for triangle domains, else 0 (stage execution landing 1) |
-| 0x8E6 | `lgpu.patchverticesin` | TES/TCS | Input patch vertex count (gl_PatchVerticesIn) |
+| 0x8DB | `lgpu.samplemaskin` | FS | Sample mask in, a per-pixel coverage bitmask. The source name is `gl_SampleMaskIn`. Bit s is set only if sample s is covered. The value is 1 in a non-multisampled target. |
+| 0x8DE | `lgpu.drawid` | VS | Draw ID within the multi-draw. The source name is `gl_DrawID`. The value is 0 for a single draw. |
+| 0x8DF | `lgpu.firstvertex` | VS | First vertex of the draw. The source name is `gl_FirstVertex`. The value is the `vertex_id_offset` of the draw. |
+| 0x8E3–0x8E5 | `lgpu.tesscoord.x/y/z` | TES | Domain-point coordinates as f32 bit patterns. The source name is `gl_TessCoord`. For triangle domains, z is the barycentric `1-u-v`. In other domains, z is 0. |
+| 0x8E6 | `lgpu.patchverticesin` | TES/TCS | Input patch vertex count. The source name is `gl_PatchVerticesIn`. |
 
 **Configuration — uniform, read-only:**
 | CSR | Name | Value |
 |---|---|---|
-| 0x8E0 | `lgpu.warpwidth` | 32 (the warp width; exposed, not hidden — PTX `WARP_SZ` precedent) |
-| 0x8E1 | `lgpu.stage` | Shader stage enum: 0 VS, 1 FS, 2 CS, 3 TES, 4 TCS, 5 GS, 6 MESH, 7 TASK (TES/TCS/GS/MESH/TASK pinned at stage execution landing 1; a value names the launch stage, execution lands per stage) |
-| 0x8E2 | `lgpu.slmsize` | SLM size in bytes available to this workgroup |
+| 0x8E0 | `lgpu.warpwidth` | 32, the warp width. The value is exposed. |
+| 0x8E1 | `lgpu.stage` | Shader stage enum. The values are 0 VS, 1 FS, and 2 CS. The values continue with 3 TES, 4 TCS, and 5 GS. The last values are 6 MESH and 7 TASK. A value names the launch stage. |
+| 0x8E2 | `lgpu.slmsize` | SLM size in bytes for this workgroup |
 
-**State — per-lane, read-only through Zicsr** (changed only by
-its own instruction):
+**State — per-lane, read-only through Zicsr:**
 | CSR | Name | Value |
 |---|---|---|
-| 0x8DA | `lgpu.sprmap` | SPR window base bank (0..29, reset 0); changed only by `spr.map` (§5.3) |
+| 0x8DA | `lgpu.sprmap` | SPR window base bank, 0..29, reset 0. Only `spr.map` (§5.3) changes the value. |
 
-**Dynamic counters — uniform at any instant, read-only** (the
-value changes over time, so two reads need not agree):
+**Dynamic counters — uniform at any instant, read-only:**
+The value changes over time.
+Two reads can therefore differ.
+
 | CSR | Name | Value |
 |---|---|---|
 | 0x8DC | `lgpu.clock.lo` | Shader clock, low word |
 | 0x8DD | `lgpu.clock.hi` | Shader clock, high word |
 
-The shader clock is the host monotonic clock in nanoseconds —
-the quantity the reference JIT's time hook returns
-(`clockARB` / `OpReadClockKHR`) — read as two 32-bit halves; a
-reader that needs the 64-bit value reads lo first, then hi, so
-the assembled pair is monotonic. The clock CSRs are kept, not
-removed (Q10 census, 2026-12-28): the translator emits them
-for `nir_intrinsic_shader_clock`, every stage shim serves them
-live, the device advertises `shader_clock`, and 12 executed
-`glsl.shader_clock` CTS cases (compute/fragment/vertex) sit in
-the strict `glsl.` group — removal would decline executed
-cases or fabricate the value. Note the queue's "0x8DB–0x8DD"
-range conflated two allocations: 0x8DB is `lgpu.samplemaskin`
-(above), not clock; only 0x8DC/0x8DD are the clock.
+The shader clock is the host monotonic clock in nanoseconds.
+The quantity equals the `clockARB` quantity.
+The quantity also equals the `OpReadClockKHR` quantity.
+A reader reads the value as two 32-bit halves.
+A reader for the 64-bit value reads lo first.
 
-No writable Xlgpu CSRs exist in v1. FP control is the standard `fcsr`.
+The reader then reads hi.
+The assembled pair is then monotonic.
+
+No writable Xlgpu CSR exists in v1.
+FP control is the standard `fcsr`.
 
 ## 5. The Xlgpu extension — instruction groups
 
-Xlgpu occupies the RISC-V custom opcode space (§8). Operands named
-*mask* are 32-bit lane sets carried in the low bits of an x-register.
-Unless stated otherwise, an instruction's *participants* are the
-lanes in (current exec mask ∩ member mask argument).
+Xlgpu occupies the RISC-V custom opcode space (§8).
+A mask operand is a 32-bit lane set.
+The set sits in the low bits of an x-register.
+Unless a statement says otherwise, participants have a fixed definition.
+Participants are the lanes in the current exec mask.
+
+Participants are also in the member mask argument.
 
 ### 5.1 Divergence and mask control
 
 | Instruction | Semantics |
 |---|---|
-| `setrecon target` | **Reconvergence marker** (SSY analogue). Declares that the reconvergence point of the next divergent branch executed by this warp is `target` (a code address, assembler-resolved label). Must dominate the branch it serves and name its immediate post-dominator. The hardware pushes {restore mask, `target`} when that branch diverges. A `setrecon` whose branch turns out uniform is a no-op. The compiler must emit `setrecon` before every potentially divergent branch (ABI obligation, §9); a divergent branch with no live `setrecon` reconverges at warp end (defined, but a compiler bug in practice). |
-| `setrecon.far target` | **Wide-reach form of `setrecon`**. Identical semantics; only the target offset field is wider (18 bits, §8), for shaders whose reconvergence point sits beyond the base form's ±4 KiB reach (large shaders — the S5 fractal FS is ~78 KiB). Encoders must emit the base form whenever its offset fits and `setrecon.far` only when it cannot reach; decoders accept both. |
-| `setrecon.xfar target` | **Third reach tier of `setrecon`**. Identical semantics and the `setrecon.far` split layout, but the 18-bit field is a signed **word** offset (byte offset >> 2), range −524288..524284 step 4 — the `.far` family already requires 4-byte-aligned targets, so scaling loses nothing. Encoders must emit the narrowest form that reaches (base, then `.far`, then `.xfar`), so every previously encodable program is bit-identical; decoders accept all tiers, and an older decoder faults cleanly on the new funct7 values rather than misdecoding. `.break.xfar` / `.continue.xfar` companions mirror the escape forms. |
-| `setrecon.wide target` | **Fourth reach tier of `setrecon`**. Two words: `setrecon.wide.hi` arms the executor pending-hi state with `offset[35:18]` (sign-extended imm18, `.far` split layout), and the immediately following `setrecon.wide` / `.break.wide` / `.continue.wide` consumes it with `offset[17:0]`, forming a signed 36-bit byte offset relative to the consumer word's PC (range −2³⁵..2³⁵−4 step 4). Identical merge/escape semantics to the single-word tiers; the consumer clears pending-hi (0 at program start, preserved across warp slice suspend/resume). Encoders emit the pair only when no single-word tier reaches, so every previously encodable program is bit-identical; older decoders fault cleanly on the new funct7 values. |
-| `setrecon.break target` / `setrecon.continue target` | **Escape-point companions to `setrecon`** (pinned 2026-12-25, reconvergence maximal landing). A divergent branch inside a loop names, beside its merge reconvergence point, the loop exit (`break`) and the loop continue point (`continue`: the continue-construct block, else the header) its lanes may escape to; the companions follow the merge `setrecon`, which clears escape points armed for an earlier branch. Lanes arriving at an escape point park there until the remaining lanes reconverge at that point — a partial loop escape (arm lanes split between breaking out and falling through to the merge) reconverges with the deferred arm at the merge while the broken lanes rejoin only at the exit, and continued lanes rejoin at the continue point for the next iteration (or run it alone if every remaining lane breaks). The compiler emits both companions for every branch inside a loop, even when neither arm escapes, so the executor can tell deferred lanes still in the loop from a deferred arm outside it. Parked lanes are not subgroup participants (`groupmask` excludes them). Wide-reach `.far` forms mirror `setrecon.far`. |
-| `syncwarp rs1` | **Explicit convergence + ordering.** Participants = lanes named in `rs1` ∩ live lanes. Each participating lane waits until all participants have arrived, then all proceed with the exec mask restored to the participant set. Acts as an acquire+release fence among the participating lanes. This is the `bar.warp.sync` analogue; it is the *only* guaranteed reconvergence point other than a `setrecon` IPDOM. **Mask uniformity:** the `rs1` value must be identical in all participating lanes — a compiler obligation, discharged by construction (legal masks originate from `ballot`/`activemask`/`vote`, whose results agree across participants). If the values nevertheless differ, the value presented by the **lowest-numbered participating lane** defines the rendezvous (deterministic in FL/CL/RTL; not undefined behavior). |
-| `activemask rd` | `rd` = the warp's current execution mask (identical value in every active lane). |
-| `groupmask rd` | `rd` = the subgroup participant mask (identical value in every active lane): the execution mask of the innermost `setrecon` region — divergence not named by a `setrecon` (compiler-created branches, e.g. an expanded select) does not remove lanes — minus exited lanes and, outside full-quads launch mode, dead/helper lanes. Pinned 2026-12-25 (subgroups fix landing): partial subgroups and fragment helper lanes are not subgroup participants (in full-quads mode helper lanes are participants, matching gallivm's group-op mask), and a deferred lane of a compiler-created branch still is. |
-| `ballot rd, rs1` | `rd` (in every active lane) = mask of participants whose `rs1` ≠ 0. Participants = the `groupmask` lanes; a participant lane's `rs1` is read whether or not it is currently executing (deferred-kill data flow, as for `shfl`). |
-| `vote.all rd, rs1` / `vote.any` / `vote.uni` | `rd` (uniform result in every active lane) = AND / OR / (all-equal) of (`rs1` ≠ 0) across participants = the `groupmask` lanes. |
-| `kill` | **Discard** (FS; a no-op in other stages). Marks the executing lanes *dead*: they produce no further memory effects, no `rtwrite` contribution, and no barrier participation. **Deferred-kill semantics** (the AMD whole-quad lesson): a dead lane's register values remain readable by `shfl`/derivative lowering and its quad still completes derivative computations; the lane is removed from side effects, not from the warp's data flow. |
+| `setrecon target` | **Reconvergence marker.** The instruction declares the reconvergence point of the next divergent branch. The point is `target`, a code address. The target is an assembler-resolved label. The marker must dominate the branch it serves. The marker must name the immediate post-dominator of the branch. The hardware pushes the restore mask and `target` at divergence. A uniform branch makes the marker a no-op. The compiler must emit `setrecon` before a branch. That duty covers every potentially divergent branch. The obligation is an ABI obligation (§9). A divergent branch can have no live `setrecon`. It then reconverges at warp end. That behavior is defined. |
+| `setrecon.far target` | **Wide-reach form of `setrecon`.** The semantics are identical to `setrecon`. Only the target offset field is wider. The field has 18 bits (§8). The form reaches beyond the base form reach. The base reach is ±4 KiB. Encoders must emit the base form when its offset fits. Encoders must emit `setrecon.far` only when the base cannot reach. Decoders accept both forms. |
+| `setrecon.xfar target` | **Third reach tier of `setrecon`.** The semantics are identical to `setrecon`. The split layout is the `setrecon.far` layout. The 18-bit field is a signed word offset. The word offset is the byte offset shifted right by 2. The byte range is −524288..524284 in steps of 4. The `.far` family requires 4-byte-aligned targets. Encoders must emit the narrowest form that reaches. The order is base, then `.far`, then `.xfar`. Decoders accept all tiers. A decoder without this tier faults cleanly on its funct7 values. It does not misdecode the values. The `.break.xfar` and `.continue.xfar` companions mirror the escape forms. |
+| `setrecon.wide target` | **Fourth reach tier of `setrecon`.** The form has two words. `setrecon.wide.hi` arms the executor pending-hi state. It carries `offset[35:18]` as a sign-extended imm18. The layout is the `.far` split layout. The next word consumes the pending-hi state. The consumer is `setrecon.wide`, `.break.wide`, or `.continue.wide`. The consumer carries `offset[17:0]`. The pair forms a signed 36-bit byte offset. The offset is relative to the consumer word PC. The range is −2³⁵..2³⁵−4 in steps of 4. Merge and escape semantics match the single-word tiers. The consumer clears pending-hi. Pending-hi is 0 at program start. Suspend and resume of a warp slice preserve pending-hi. Encoders emit the pair only under one condition. No single-word tier reaches the target. A decoder without this tier faults cleanly on its funct7 values. |
+| `setrecon.break target` / `setrecon.continue target` | **Escape-point companions to `setrecon`.** A divergent branch in a loop names three points. It names its merge reconvergence point. It also names the loop exit and the loop continue point. The exit name is `break`. The continue point is the continue-construct block. Without that block, the continue point is the header. Lanes can escape to the exit or the continue point. The companions follow the merge `setrecon`. The merge `setrecon` clears escape points for an earlier branch. Lanes at an escape point park there. They park until the remaining lanes reconverge at that point. A partial loop escape has two lane groups. One group breaks out of the loop. One group falls through to the merge. The fall-through group reconverges with the deferred arm at the merge. The broken lanes rejoin only at the exit. Continued lanes rejoin at the continue point. They rejoin for the next iteration. They can also run the iteration alone. That case needs every remaining lane to break. The compiler emits both companions for each loop branch. It emits them even when neither arm escapes. The executor then separates two deferred lane kinds. One kind is still in the loop. One kind is a deferred arm outside the loop. Parked lanes are not subgroup participants. `groupmask` excludes parked lanes. Wide-reach `.far` forms mirror `setrecon.far`. |
+| `syncwarp rs1` | **Explicit convergence and ordering.** Participants are the lanes in `rs1`. Participants are also live lanes. Each participant waits for all participants to arrive. All participants then proceed together. The exec mask then equals the participant set. The instruction is an acquire and release fence. The fence covers the participating lanes. It is the only guaranteed reconvergence point of its kind. The other kind is a `setrecon` IPDOM. The `rs1` value must be identical in all participants. That uniformity is a compiler obligation. Legal masks come from `ballot`, `activemask`, or `vote`. Those results agree across participants. The values can still differ in a faulty program. The lowest-numbered participant value then defines the rendezvous. The result is deterministic. The behavior is not undefined. |
+| `activemask rd` | `rd` receives the current execution mask of the warp. The value is identical in every active lane. |
+| `groupmask rd` | `rd` receives the subgroup participant mask. The value is identical in every active lane. The mask is the exec mask of the innermost `setrecon` region. Divergence without a `setrecon` name does not remove lanes. A compiler-created branch is one example. An expanded select is another example. The mask excludes exited lanes. Outside full-quads launch mode, it excludes dead lanes. Outside that mode, it also excludes helper lanes. Partial subgroups are not subgroup participants. Fragment helper lanes are not subgroup participants. In full-quads mode, helper lanes are participants. A deferred lane of a compiler-created branch is a participant. |
+| `ballot rd, rs1` | `rd` receives a mask in every active lane. The mask names participants with `rs1` ≠ 0. Participants are the `groupmask` lanes. The hardware reads a participant `rs1` value in all cases. It reads the value even without current execution. Deferred-kill data flow applies, as for `shfl`. |
+| `vote.all rd, rs1` / `vote.any` / `vote.uni` | `rd` receives one uniform result in every active lane. The result is AND, OR, or all-equal over participants. The tested value is `rs1` ≠ 0. Participants are the `groupmask` lanes. |
+| `kill` | **Discard.** The instruction applies in FS. It is a no-op in other stages. It marks the executing lanes dead. Dead lanes produce no further memory effects. Dead lanes produce no `rtwrite` contribution. Dead lanes take no part in a barrier. **Deferred-kill semantics** apply to dead lanes. A dead lane register value remains readable. `shfl` and derivative lowering can read the value. The quad still completes derivative computations. The lane leaves the side effects only. The lane stays in the data flow of the warp. |
 
-Branch semantics under Xlgpu (base-ISA branches, restated): if the
-branch condition is uniform across the active mask, the branch is a
-plain warp branch — no stack action. Otherwise the hardware pushes
-the live `setrecon` entry, executes the taken side under its
-sub-mask, on reaching the reconvergence PC executes the deferred
-side under the complementary sub-mask, and on its reaching the same
-PC restores the saved mask and continues (the two-arrival pop of the
-study, Part 1 §1.2). A side may instead arrive at a named escape
-point (`setrecon.break` / `setrecon.continue`, pinned 2026-12-25):
-those lanes park at the loop exit / continue point and rejoin the
-active mask only when the remaining lanes arrive there, so merge
-code runs with exactly the lanes that fell through to it. Calls (`jal/jalr`) behave identically: the
-return address is warp state; a callee executes under the caller's
-mask at the call point, and divergent control flow inside the callee
-uses the same stack.
+Branch semantics under Xlgpu follow the rules below.
+A uniform branch condition gives a plain warp branch.
+The condition is uniform across the active mask.
+No stack action occurs for a uniform branch.
+A divergent branch pushes the live `setrecon` entry.
+
+The hardware executes the taken side under its sub-mask.
+At the reconvergence PC, it executes the deferred side.
+The deferred side runs under the complementary sub-mask.
+At the same PC, the hardware restores the saved mask.
+Execution then continues under the restored mask.
+
+A side can arrive at a named escape point instead.
+The escape forms are `setrecon.break` and `setrecon.continue`.
+Those lanes park at the loop exit or continue point.
+They rejoin the active mask at one time only.
+The remaining lanes must arrive at that point.
+
+Merge code then runs with the fall-through lanes only.
+
+Calls behave in the same way.
+The call forms are `jal` and `jalr`.
+The return address is warp state.
+A callee executes under the caller mask at the call point.
+Divergent control flow in the callee uses the same stack.
 
 ### 5.2 Lane data exchange (collectives)
 
-All collectives take an explicit **member mask** operand; lanes
-outside (exec mask ∩ member mask) do not participate and read
-undefined source values. Result registers of non-participants are
-unchanged.
+All collectives take an explicit member mask operand.
+Lanes outside the participant set do not participate.
+The participant set is the exec mask and the member mask intersection.
+Non-participants read undefined source values.
+Result registers of non-participants stay unchanged.
 
 | Instruction | Semantics |
 |---|---|
-| `shfl.idx rd, rs1, rs2, rs3(mask)` | Each participant lane *i* receives the `rs1` value of participant lane `rs2[i]` (per-lane source index, PTX `shfl.sync.idx` semantics). x-register form. |
-| `shfl.f.idx rd, rs1, rs2, rs3(mask)` | As above; the moved value is an f32 bit pattern (under Zfinx both forms move x-register values — the class bit is retained in the encoding). |
-| `shfl.up / shfl.down rd, rs1, rs2(delta), rs3(mask)` | Source = own lane ∓ delta, within aligned segments of `width` lanes (segment width in a format field; width = 32 = whole warp; width = 4 = within quad — the derivative lowering). Out-of-segment sources return the lane's own value. x- and f-forms. |
-| `shfl.bfly rd, rs1, rs2(xormask), rs3(mask)` | Source = own lane XOR xormask, segmented as above. x- and f-forms. Derivatives lower to `shfl.f.bfly` with width = 4 plus `fsub.s` (no dedicated derivative opcode — NVIDIA and AMD both reach derivatives this way; AMD uses DPP under whole-quad mode). |
-| `redux.op rd, rs1, rs2(mask)` | Reduction of `rs1` across participants, result broadcast to every participant's `rd`. `op` ∈ {add, min, max} × {f32, s32, u32} and {and, or, xor} × {s32}. FP add reduction order is implementation-defined (documented non-determinism, as in PTX `redux.sync`). |
+| `shfl.idx rd, rs1, rs2, rs3(mask)` | Each participant lane i receives one `rs1` value. The source is participant lane `rs2[i]`. The source index is per-lane. This row is the x-register form. |
+| `shfl.f.idx rd, rs1, rs2, rs3(mask)` | The form matches `shfl.idx`. The moved value is an f32 bit pattern. Under Zfinx, both forms move x-register values. The class bit stays in the encoding. |
+| `shfl.up / shfl.down rd, rs1, rs2(delta), rs3(mask)` | The source is the own lane minus or plus delta. The source stays in an aligned segment of width lanes. A format field holds the segment width. Width 32 is the whole warp. Width 4 is one quad, for derivative lowering. An out-of-segment source returns the own lane value. The group has x-forms and f-forms. |
+| `shfl.bfly rd, rs1, rs2(xormask), rs3(mask)` | The source is the own lane XOR xormask. Segmentation matches the `shfl.up` form. The group has x-forms and f-forms. Derivatives lower to `shfl.f.bfly` with width 4. The lowering adds `fsub.s`. No dedicated derivative opcode exists. |
+| `redux.op rd, rs1, rs2(mask)` | The instruction reduces `rs1` across participants. It broadcasts the result to each participant `rd`. The op set has add, min, and max. Those ops take f32, s32, and u32 types. The op set also has and, or, and xor. Those ops take the s32 type. FP add reduction order is implementation-defined. That non-determinism is documented. |
 
 ### 5.3 Texture and image access (send class)
 
-Descriptors are memory objects in the HW formats (HW doc §6): an
-**image descriptor** (32 B) and a **sampler descriptor** (16 B).
-Instructions reference them by **handle** (the NVIDIA
-bindless model): two **resident descriptor tables** — one image,
-one sampler — live in device memory, allocated and populated by
-the driver; their base addresses and sizes are launch state set by
-the CS, not instruction operands. A handle is an opaque 32-bit
-value in an x-register: the byte offset of the descriptor within
-its table. The sampler unit forms the descriptor address as
-table base + handle and **bounds-checks the handle against the
-table size** (out of range faults the warp); descriptors are
-therefore always driver-built and driver-validated, never
-shader-shaped. Handles are ordinary data — the driver publishes
-them in the param block for static bindings, and in handle arrays
-in memory for descriptor indexing, where a shader loads the handle
-it needs (per-lane handles are legal and are how non-uniform
-indexing works; warp-uniform handles are the fast path).
-Coordinates and results occupy consecutive x-registers starting at
-the named base register. These instructions are *sends*: they
-issue to the sampler unit and complete asynchronously under the
-§1.6 interlock.
+Descriptors are memory objects.
+Top HW section 6.2 states the descriptor byte formats.
+An image descriptor has 32 B.
+A sampler descriptor has 16 B.
+Instructions reference descriptors by handle.
 
-**Pinned encoding (S3, erratum E-S3-1):** all tex ops are custom-1
-with funct7 = (aux<<5)|0x03 and funct3 selecting the op; the rd
-field names the single x-register group base `B` used in the table
-below (coordinates and results share the group, in place), and the
-handles are x-register operands in rs1/rs2. The descriptor byte
-formats and the param-block handle area are pinned in
-isa/lgpu_isa.py (IMG_DESC_FIELDS / SAMP_DESC_FIELDS,
-PARAM_*_W).
+Two resident descriptor tables live in device memory.
+One table holds image descriptors.
+One table holds sampler descriptors.
+The driver allocates and populates the tables.
+Table bases and sizes are launch state.
+
+The CS sets that launch state.
+Table bases and sizes are not instruction operands.
+
+A handle is an opaque 32-bit value in an x-register.
+The value is the descriptor byte offset in its table.
+The sampler unit forms the descriptor address from two values.
+The address is the table base plus the handle.
+The sampler unit bounds-checks the handle against the table size.
+
+An out-of-range handle faults the warp.
+Descriptors are therefore driver-built and driver-validated.
+Descriptors are never shader-shaped.
+Handles are ordinary data.
+The driver publishes handles in the param block for static bindings.
+
+The driver also publishes handles in handle arrays in memory.
+Handle arrays serve descriptor indexing.
+A shader loads the handle it needs from an array.
+Per-lane handles are legal.
+Per-lane handles implement non-uniform indexing.
+
+Warp-uniform handles are the fast path.
+Coordinates and results occupy consecutive x-registers.
+The sequence starts at the named base register.
+These instructions are sends.
+They issue to the sampler unit.
+
+They complete asynchronously under the interlock in §1.6.
+
+All tex ops are custom-1.
+The funct7 value is `(aux<<5)|0x03`.
+The funct3 value selects the op.
+The rd field names the x-register group base `B`.
+Coordinates and results share the group in place.
+
+The handles are x-register operands in rs1 and rs2.
+Three constants pin the descriptor formats and handle area.
+The constants are `IMG_DESC_FIELDS` and `SAMP_DESC_FIELDS`.
+The third constant family is `PARAM_*_W`.
 
 | Instruction | Operands | Result |
 |---|---|---|
-| `tex.sample xB, rs1(imghandle), rs2(samphandle)` | coords = x[B..B+3]: (u, v, w/layer, —) per dimensionality in the descriptor; LOD computed by the sampler from derivatives the hardware derives from the warp's quad values (implicit LOD, FS) or 0 (CS) | x[B..B+3] = (r, g, b, a) filtered texels, per lane (in place) |
-| `tex.sample.lod … ` | as `sample`, explicit per-lane LOD in x[B+4] | as above |
-| `tex.sample.bias … ` | as `sample`, LOD bias in x[B+4] added | as above |
-| `tex.fetch xB, rs1(imghandle)` | integer texel coords in x[B..B+3] (as bit patterns), no filtering, no sampler | x[B..B+3] raw texel (converted per descriptor format) |
-| `tex.gather xB, rs1, rs2, comp` | as `sample`; `comp` (the aux field, 0–3) selects the component gathered from the 2×2 footprint | x[B..B+3] = the four footprint values of `comp` |
-| `tex.load xB, rs1(imghandle)` | storage-image load (no sampler, no filtering); texel coords in x[B..B+3] as bit patterns | x[B..B+3] |
-| `tex.store xB, rs1(imghandle)` | storage-image store: texel coords in x[B..B+3], data = x[B+4..B+7] | — |
-| `tex.size rd, rs1(imghandle), rs2(lod)` | image dimensions query | `rd` = packed (width, height, depth/layers) fields; `tex.levels rd, rs1` gives mip count; `tex.samples rd, rs1` gives the sample count (rs2 unused) |
+| `tex.sample xB, rs1(imghandle), rs2(samphandle)` | Coords are x[B..B+3]. The coord tuple is u, v, w or layer, and —. The descriptor dimensionality selects the axes. The sampler computes LOD from hardware derivatives. The derivatives come from the quad values of the warp. That implicit LOD applies in FS. In CS, the LOD is 0. | x[B..B+3] receives r, g, b, and a per lane. The texels are filtered. The result is in place. |
+| `tex.sample.lod … ` | The form matches `sample`. An explicit per-lane LOD sits in x[B+4]. | The result matches `sample`. |
+| `tex.sample.bias … ` | The form matches `sample`. The sampler adds the LOD bias in x[B+4]. | The result matches `sample`. |
+| `tex.fetch xB, rs1(imghandle)` | Integer texel coords sit in x[B..B+3] as bit patterns. No filtering applies. No sampler applies. | x[B..B+3] receives the raw texel. The descriptor format converts the texel. |
+| `tex.gather xB, rs1, rs2, comp` | The form matches `sample`. The `comp` aux field has values 0–3. It selects one component from the 2×2 footprint. | x[B..B+3] receives the four footprint values of `comp`. |
+| `tex.load xB, rs1(imghandle)` | The form is a storage-image load. No sampler applies. No filtering applies. Texel coords sit in x[B..B+3] as bit patterns. | x[B..B+3] receives the texel. |
+| `tex.store xB, rs1(imghandle)` | The form is a storage-image store. Texel coords sit in x[B..B+3]. Data sits in x[B+4..B+7]. | No result register exists. |
+| `tex.size rd, rs1(imghandle), rs2(lod)` | The form queries image dimensions. | `rd` receives packed width, height, and depth or layers fields. `tex.levels rd, rs1` gives the mip count. `tex.samples rd, rs1` gives the sample count. The rs2 operand is unused in those two forms. |
 
-Image atomics are the **iatom group** (pinned 2026-12-07, user
-ruling (a')): a sibling send group beside tex on custom-1, with
-funct7 = (aux<<5)|0x04 — the low-5 tag 0x04 was free on custom-1
-(interp 0x01, gfxio 0x02, tex 0x03, trace 0x7F) — a fresh funct3
-space for the atomic ops, and tex's operand format shared
-unchanged: `rs1` = image handle, `rs2` unused/0, and the rd field
-names the x-register group base `B`. Coordinates are read from
-x[B..B+3] as integer bit patterns on the descriptor axes (as for
-`tex.store`), the value operand from x[B+4] and the
-compare-exchange operand from x[B+5]; the OLD texel value is
-written back to x[B]. The atomic applies to the FIRST component
-of the addressed texel (the GLSL / SPIR-V rule for image atomics)
-at the level the handle names (storage handles name one level;
-there is no lod operand). funct3 names the op family and aux the
-form within it: ADD (0 = iadd, 1 = fadd, 2 = inc_wrap,
-3 = dec_wrap), SUB (0 = isub), MIN (0 = imin, 1 = umin, 2 = fmin),
-MAX (0 = imax, 1 = umax, 2 = fmax), AND / OR / XOR (0), XCHG
-(0 = exchange, 1 = cmpxchg, 2 = fcmpxchg); all other (funct3,
-aux) combinations are reserved. inc_wrap computes
-`(old == operand) ? 0 : old + 1` and dec_wrap
-`(old == 0) ? operand : old - 1`. The RMW itself is performed by
-the texture unit as one indivisible operation at the texel (the
-§5.5 rule: atomics live where the data is coherent). Render-target
-atomics still do not exist in this architecture — ROP blending is
-a backend function, not a shader atomic.
+Image atomics are the iatom group.
+The group is a sibling send group beside tex on custom-1.
+The funct7 value is `(aux<<5)|0x04`.
+The group has a fresh funct3 space for the atomic ops.
+The operand format matches the tex format.
 
-Sparse texture and image access is the **stex group** (pinned
-2026-12-07, user rulings: residency at x[base+4] on the sparse
-forms only, sibling group tag): a sibling send group beside tex
-and iatom on custom-1, with funct7 = (aux<<5)|0x05 — the low-5
-tag 0x05 was free (interp 0x01, gfxio 0x02, tex 0x03, iatom
-0x04, trace 0x7F). A flag bit inside tex was not available:
-tex.gather's aux is the component selector (both bits), so
-sparseness is the group tag instead. The funct3 space mirrors
-tex for the forms that have sparse variants — sample,
-sample.lod, sample.bias, gather, fetch, load — with aux
-mirroring tex per funct3 (gather's aux is the component
-selector 0–3); there is no sparse store or size query, so
-funct3 6/7 are reserved. Operands are tex's unchanged: `rs1` =
-image handle, `rs2` = sampler handle (unused/0 for fetch and
-load), and the rd field names the x-register group base `B`;
-coordinates are read from x[B..B+3] and the texel result is
-written back to x[B..B+3] in place, as for tex. The one new
-result: **every stex form writes the per-lane residency code
-to x[B+4] on completion** — the code the sparse result carries
-beside the texel (nonzero = resident; codes from several ops
-combine by AND, the lavapipe NIR convention). The write lands
-after the op's inputs are consumed, so on the forms whose
-x[B+4] first carries an input (sample.lod's LOD, sample.bias's
-bias, fetch/load's level) it overwrites that input. Plain tex
-ops never write x[B+4] as a result; the fifth destination
-exists only in this group. On the device record side, the TEX
-response carries the per-lane codes in the `residency[32]`
-field claimed from its reserved words (the M2 header,
-`lgpu_tex_resp`); the block model's TEX has no sparse path and
-produces no codes — the field reads 0 there.
+The `rs1` operand is the image handle.
+The `rs2` operand is unused and is 0.
+The rd field names the x-register group base `B`.
 
-Two further custom-1 groups serve the scratchpad register
-space (256 registers of 32 bits, 32 banks of 8 slots) that
-the SPR redesign makes the texture unit's operand space:
-the **spr window switch group** (funct7 = (aux<<5)|0x06) and
-the **spr push/pop group** (funct7 = (aux<<5)|0x07). The
-switch group was the spr transfer group from its 2026-12-08
-pin through Landing 2; **Landing 3 (user ruling 2026-12-14)
-retired the transfers and reused tag 0x06 for the switch**
-(docs/records/LGPU_SPR_RV32_Design.md §1.2 as amended). All 256 SPR
-words carry absolute names (spr0..spr255); spr0..spr23 alias
-x8..x31 — banks 0–2 are the GPR window's home banks. A
-window of 3 consecutive banks backs x8..x31; the mapped
-triple is per-lane architectural state in CSR `lgpu.sprmap`
-(0x8DA, reset base 0), changed only by `spr.map`: `rs1` =
-target base bank (0..29; 30/31 are illegal), aux bit 0 =
-wait (`spr.map.sync` stalls until the target triple is idle,
-then remaps — a pure wait when the target is the current
-mapping), aux bit 1 = divergent-context marker (translator
-elimination-pass metadata; executors ignore it). Push/pop
-save and restore 1 or 2 consecutive banks (aux = banks − 1)
-to and from the per-lane stack: funct3 0 = `spr.push`, 1 =
-`spr.pop`, `rs1` = first bank; push/pop name banks
-absolutely and are unchanged by Landing 3.
+Coordinates come from x[B..B+3] as integer bit patterns.
+The coordinates use the descriptor axes, as for `tex.store`.
+The value operand comes from x[B+4].
+The compare-exchange operand comes from x[B+5].
+The old texel value goes back to x[B].
+
+The atomic applies to the first component of the texel.
+The texel level is the level in the handle.
+Storage handles name one level.
+No lod operand exists.
+The funct3 field names the op family.
+
+The aux field names the form in the family.
+The ADD family has 0 iadd, 1 fadd, 2 inc_wrap, and 3 dec_wrap.
+The SUB family has 0 isub.
+The MIN family has 0 imin, 1 umin, and 2 fmin.
+The MAX family has 0 imax, 1 umax, and 2 fmax.
+
+The AND, OR, and XOR families have form 0.
+The XCHG family has 0 exchange, 1 cmpxchg, and 2 fcmpxchg.
+All other funct3 and aux combinations are reserved.
+The inc_wrap form computes `(old == operand) ? 0 : old + 1`.
+The dec_wrap form computes `(old == 0) ? operand : old - 1`.
+
+The texture unit performs the RMW at the texel.
+The RMW is one indivisible operation.
+Section 5.5 states the atomic placement rule.
+No render-target atomic exists in this architecture.
+ROP blending is a backend function.
+
+ROP blending is not a shader atomic.
+
+Sparse texture and image access is the stex group.
+The group is a sibling send group beside tex and iatom.
+The group is on custom-1.
+The funct7 value is `(aux<<5)|0x05`.
+The funct3 space mirrors tex for sparse forms.
+
+The sparse forms are sample, sample.lod, and sample.bias.
+The sparse forms also include gather, fetch, and load.
+The aux field mirrors tex for each funct3.
+The gather aux field is the component selector 0–3.
+No sparse store form exists.
+
+No sparse size query form exists.
+Funct3 values 6 and 7 are therefore reserved.
+
+The operands match the tex operands.
+The `rs1` operand is the image handle.
+The `rs2` operand is the sampler handle.
+For fetch and load, `rs2` is unused and is 0.
+The rd field names the x-register group base `B`.
+
+Coordinates come from x[B..B+3].
+The texel result goes back to x[B..B+3] in place.
+That placement matches tex.
+Every stex form writes one new result on completion.
+The result is the per-lane residency code in x[B+4].
+
+The code sits beside the texel in the sparse result.
+A nonzero code means resident.
+Codes from several ops combine by AND.
+The write lands after the op consumes its inputs.
+On some forms, x[B+4] first carries an input.
+
+Those forms are sample.lod, sample.bias, fetch, and load.
+The inputs are LOD, bias, and level values.
+The residency write overwrites that input.
+Plain tex ops never write x[B+4] as a result.
+The fifth destination exists only in this group.
+
+On the device record side, one field carries the codes.
+The TEX response carries the per-lane codes.
+The field name is `residency[32]` in `lgpu_tex_resp`.
+The block model TEX has no sparse path.
+It produces no codes.
+
+The field reads 0 in the block model.
+
+Two further custom-1 groups serve the scratchpad register space.
+The space has 256 registers of 32 bits.
+The space has 32 banks of 8 slots.
+The SPR design makes the space the texture unit operand space.
+The spr window switch group has funct7 `(aux<<5)|0x06`.
+
+The spr push/pop group has funct7 `(aux<<5)|0x07`.
+All 256 SPR words have absolute names, spr0 to spr255.
+Words spr0 to spr23 alias x8 to x31.
+Banks 0–2 are the home banks of the GPR window.
+A window of 3 consecutive banks backs x8 to x31.
+
+The mapped triple is per-lane architectural state.
+The state sits in CSR `lgpu.sprmap` at 0x8DA.
+The reset base is 0.
+Only `spr.map` changes the mapped triple.
+The `rs1` operand is the target base bank, 0..29.
+
+Banks 30 and 31 are illegal targets.
+Aux bit 0 is the wait bit.
+The `spr.map.sync` form stalls until the target triple is idle.
+It then remaps the window.
+It is a pure wait for the current mapping as target.
+
+Aux bit 1 is the divergent-context marker.
+The marker is translator elimination-pass metadata.
+Executors ignore the marker.
+Push and pop save and restore consecutive banks.
+The count is 1 or 2 banks.
+
+The aux value is the bank count minus 1.
+The stack is the per-lane stack.
+Funct3 0 is `spr.push`.
+Funct3 1 is `spr.pop`.
+The `rs1` operand is the first bank.
+
+Push and pop name banks absolutely.
 
 ### 5.4 Graphics I/O
 
 | Instruction | Semantics |
 |---|---|
-| `interp rd, attr, mode` | **Interpolated attribute fetch** (FS). `attr` = attribute index (imm, 0–31). Returns in `rd` (an f32 bit pattern) this lane's interpolated value of the attribute for the current primitive, computed by the INTERP unit from the stamp's plane equations. `mode` bits: perspective-correct (default) / no-perspective, flat (provoking-vertex value broadcast), centroid, at-sample. The p1/p2 split of AMD's form is microarchitecture here; the ISA presents one operation. In non-FS stages this is an illegal instruction. |
-| `rtwrite rs1(rtidx), datbase` | **Render-target write** (FS). Send-class. Delivers, for the warp's stamp: per-lane color x[datbase..datbase+3] (datbase occupies the rd-position field), the stamp identity (from launch context), and each lane's live/dead state to the slice backends (ZS/ROP path). `rtidx` is the x-register named by rs1, holding the target index 0–7. A lane dead by `kill` contributes nothing. Executed once per written target in the shader epilogue; ordering against `zwrite` and other targets follows program order per stamp. |
-| `zwrite datreg` | **Depth override** (FS, `gl_FragDepth`). Sets this lane's depth for the stamp to the f32 bit pattern in x[datreg] (datreg occupies the rd-position field), replacing the interpolated depth in the backend path. Must precede the stamp's `rtwrite`s in program order to take effect for them. |
-| `endpgm` | **Thread exit.** The executing lanes terminate (equivalent to PTX `exit` / AMD `s_endpgm`). In FS, lanes that have not executed their `rtwrite`s contribute nothing. The warp retires when all its lanes have exited or the warp PC passes the shader's final instruction with all lanes dead. |
+| `interp rd, attr, mode` | **Interpolated attribute fetch** in FS. The `attr` operand is an attribute index immediate, 0–31. `rd` receives an f32 bit pattern. The value is the interpolated attribute value for this lane. The attribute belongs to the current primitive. The INTERP unit computes the value from stamp plane equations. The `mode` bits select perspective-correct or no-perspective. Perspective-correct is the default. The bits also select flat, centroid, and at-sample. Flat mode broadcasts the provoking-vertex value. The ISA presents one operation. In non-FS stages, the instruction is illegal. |
+| `rtwrite rs1(rtidx), datbase` | **Render-target write** in FS. The instruction is send-class. It delivers data for the stamp of the warp. The data is per-lane color in x[datbase..datbase+3]. The datbase value occupies the rd-position field. It also delivers the stamp identity from launch context. It also delivers the live or dead state of each lane. The destination is the slice backend ZS and ROP path. The `rtidx` value is the x-register in rs1. It holds the target index 0–7. A lane dead by `kill` contributes nothing. Execution is once for each written target. Execution sits in the shader epilogue. The order against `zwrite` follows program order for the stamp. The order against other targets also follows program order. |
+| `zwrite datreg` | **Depth override** in FS, for `gl_FragDepth`. It sets the depth of this lane for the stamp. The depth is the f32 bit pattern in x[datreg]. The datreg value occupies the rd-position field. The value replaces the interpolated depth in the backend path. The instruction must precede the stamp `rtwrite` forms. Program order gives that precedence. Only then does it take effect for them. |
+| `endpgm` | **Thread exit.** The executing lanes terminate. In FS, one lane case contributes nothing. That case is a lane without its `rtwrite` forms. The warp retires under two conditions. All lanes have exited, or one PC condition holds. The warp PC passes the final shader instruction. All lanes are dead in that second case. |
 
-**Fragment-warp composition.** A fragment warp covers **two 4×4
-stamps of one primitive**: lanes 0–15 are stamp A, lanes 16–31 stamp
-B, and the launch context carries both stamp identities (so
-`interp` and `rtwrite` route per half-warp). Quads never cross the
-stamp boundary, so derivatives are unaffected. A primitive with only
-one stamp in flight launches with the second half inactive — the
-standard small-primitive occupancy cost, identical in kind to
-NVIDIA's.
+**Fragment-warp composition.** A fragment warp covers two stamps.
+Each stamp is 4×4.
+Both stamps belong to one primitive.
+Lanes 0–15 are stamp A.
+Lanes 16–31 are stamp B.
 
-Vertex-shader outputs deliberately have **no export instruction**
-in v1: the VS writes position and varyings with ordinary stores to
-its per-vertex output slot (§9 ABI), which the clip/setup path reads
-from L2. AMD's EXP exists to stream outputs into a parameter cache
-without a memory round trip; in the LGPU data flow the vertex output
-buffer is already the designed hand-off (base spec, SETUP inputs),
-so a streaming export would optimize a path that is not on the
-critical list for v1. Revisit if Stage 2 profiles say otherwise.
+The launch context carries both stamp identities.
+The `interp` and `rtwrite` forms therefore route per half-warp.
+Quads never cross the stamp boundary.
+Derivatives are therefore unaffected.
+A primitive can have one stamp in flight.
+
+It then launches with the second half inactive.
+
+Vertex-shader outputs have no export instruction in v1.
+The VS writes position and varyings with ordinary stores.
+The stores go to the per-vertex output slot (§9).
+The clip and setup path reads the slot from L2.
 
 ### 5.5 Synchronization and ordering
 
 | Instruction | Semantics |
 |---|---|
-| `bar.wg` | **Workgroup barrier.** All warps of the workgroup resident in this Xe-core must arrive before any proceeds. Includes an acquire+release fence at `.wg` scope (§7) covering SLM and global accesses of the workgroup's threads. Lanes dead by `kill` or exited do not block arrival (their warps arrive with their live lanes). |
-| `fence.acq.scope` / `fence.rel.scope` / `fence.acqrel.scope` | Scoped fences; `scope` ∈ {`wg`, `gpu`, `sys`} encoded in the instruction. `gpu` orders at L2, the device coherence point; `sys` orders with respect to host/peer-visible memory. Extends RVWMO ordering with PTX-style scopes (§7). |
-| base AMOs (`amo*.w` and Zacas `amocas.w/d`, `.aq/.rl` forms) | Execute **at the scope of the address**: SLM addresses → the core's SLM unit, `.wg` scope; global addresses → L2 atomic units, `.gpu` scope (HW doc / deep-dive R8). Ordering bits follow RVWMO. This address-determined scope matches how the hardware is built (atomics live where the data is coherent) and avoids a scoped-AMO encoding explosion. |
+| `bar.wg` | **Workgroup barrier.** All resident warps of the workgroup must arrive. The warps are resident in this Xe-core. No warp proceeds before all arrivals. The barrier includes an acquire and release fence. The fence scope is `.wg` (§7). The fence covers SLM and global accesses. The accesses belong to the workgroup threads. Lanes dead by `kill` do not block arrival. Exited lanes also do not block arrival. Their warps arrive with their live lanes. |
+| `fence.acq.scope` / `fence.rel.scope` / `fence.acqrel.scope` | Scoped fences. The `scope` value is `wg`, `gpu`, or `sys`. The instruction encodes the scope. The `gpu` scope orders at L2. L2 is the device coherence point. The `sys` scope orders against host-visible memory. It also orders against peer-visible memory. The forms extend RVWMO ordering with scopes (§7). |
+| base AMOs (`amo*.w` and Zacas `amocas.w/d`, `.aq/.rl` forms) | The forms execute at the scope of the address. An SLM address goes to the SLM unit of the core. That scope is `.wg`. A global address goes to the L2 atomic units. That scope is `.gpu`. The ordering bits follow RVWMO. Atomics live where the data is coherent. |
 
 ## 6. Address spaces and the device VA map
 
-One flat 32-bit VA per launch context, translated by the MEM MMU.
-Every shader-visible address — buffer bases, stack pointers,
-buffer-device-address values — is a GPU address in this one space;
-host addresses never appear in shader-visible registers. The
-*kind* of an access is determined by its address:
+One flat 32-bit VA serves each launch context.
+The MEM MMU translates the VA.
+Every shader-visible address is a GPU address in this space.
+Buffer bases are GPU addresses.
+Stack pointers are GPU addresses.
+
+Buffer-device-address values are GPU addresses.
+Host addresses never appear in shader-visible registers.
+The address determines the kind of an access.
 
 | Range | Space | Properties |
 |---|---|---|
-| All other VAs | **Global** (device DRAM via L2) | Cached in L1/L2; the default for loads, stores, AMOs, descriptor fetches, stacks. |
-| `0xFFFE_0000 + [0, slmsize)` | **SLM aperture** | Core-local shared memory: accesses never leave the executing Xe-core, are not L1-cached (the SLM *is* the storage), and AMOs to them execute in-core. The aperture base is a fixed architectural constant; each core maps its own SLM there (AMD FLAT-aperture precedent). Only the low `lgpu.slmsize` bytes are valid; beyond → fault. |
-| Per-lane stack ranges | **Private** | Ordinary global addresses by construction (the driver allocates per-thread stack slots in DRAM); "private" is an allocation convention, not an address space — exactly PTX's `.local` realization. Guest-visible stack addresses are logical and contiguous per lane (`sp` arithmetic, frame offsets and private-array addressing are ordinary); the physical backing of one warp slice is **transposed SoA**: the 4-byte word at logical offset o in lane l sits at physical offset (o/4)·128 + l·4 within the slice, so same-offset accesses from all 32 lanes touch one contiguous 128-byte row and coalesce in L1 (Q13, the CUDA local-memory interleave form). The interleave is below the guest address, in the memory path: it changes no shader-visible address or value, and word-crossing accesses gather/scatter through the same mapping. |
+| All other VAs | **Global**, device DRAM through L2 | The space is cached in L1 and L2. It is the default for loads and stores. It is the default for AMOs and descriptor fetches. It is also the default for stacks. |
+| `0xFFFE_0000 + [0, slmsize)` | **SLM aperture** | The space is core-local shared memory. Accesses never leave the executing Xe-core. Accesses are not L1-cached. The SLM itself is the storage. AMOs to the aperture execute in-core. The aperture base is a fixed architectural constant. Each core maps its own SLM at the base. Only the low `lgpu.slmsize` bytes are valid. An access beyond those bytes faults. |
+| Per-lane stack ranges | **Private** | The ranges are ordinary global addresses. The driver allocates per-thread stack slots in DRAM. Private is an allocation convention. Private is not an address space. Guest-visible stack addresses are logical per lane. They are contiguous per lane. `sp` arithmetic is ordinary arithmetic. Frame offsets are ordinary offsets. Private-array addressing is ordinary addressing. The physical backing of one warp slice is transposed SoA. One word sits at logical offset o in lane l. Its physical offset is `(o/4)·128 + l·4` in the slice. The word size is 4 bytes. Same-offset accesses from all 32 lanes touch one row. The row is contiguous and has 128 bytes. Those accesses coalesce in L1. The interleave sits below the guest address. It sits in the memory path. It changes no shader-visible address or value. Accesses across a word boundary use the same mapping. They gather and scatter through the mapping. |
 
-An access to an address that belongs to no mapped object is a
-**clean fault**: the access traps with the faulting GPU address
-and the access kind (load / store / AMO) recorded, and the launch
-fails diagnosably. It is never zero-filled and never satisfied
-from unrelated memory. (In the functional simulator the mapping
-is the launch's region table: the driver registers every object
-a launch can touch, and the interpreter's memory path translates
-through it — the same discipline the block model's bus applies
-to GPU-space addresses.)
+An unmapped address access is a clean fault.
+The address belongs to no mapped object in that case.
+The access records the faulting GPU address.
+The access also records the access kind.
+The kinds are load, store, and AMO.
 
-Texture/image accesses do not use this map from the shader's point
-of view (they name descriptors, §5.3) and are outside the memory
-model (§7), as in PTX.
+The launch then fails with a diagnosis.
+The access is never zero-filled.
+No unrelated memory satisfies the access.
+In the functional simulator, the mapping is a region table.
+The table belongs to the launch.
 
-## 7. Memory model (summary)
+The driver registers every object a launch can touch.
+The interpreter memory path translates through the table.
+The block model bus applies the same discipline.
+It applies the discipline to GPU-space addresses.
 
-The base model is **RVWMO** applied per thread, extended with PTX-
-style **scopes**, because a GPU's synchronization domains are the
-machine hierarchy, not the whole system:
+Texture and image accesses do not use this map.
+From the shader view, they name descriptors (§5.3).
+They are outside the memory model (§7).
 
-- Scopes: `.wg` (the workgroup, within one Xe-core) ⊂ `.gpu` (the
-  whole device, ordered at L2) ⊂ `.sys` (host and peer devices).
-- Strong operations are `fence.*.scope`, `bar.wg` (`.wg` scope),
-  `syncwarp` (warp scope), and AMOs with `.aq/.rl`. Plain loads and
-  stores are relaxed.
-- **Moral strength, adopted from PTX §8.7:** two operations
-  synchronize only if they are program-order related, or both strong
-  with scopes that include each other's thread. A `.wg`-scoped
-  release in one workgroup and a `.wg`-scoped acquire in another do
-  not synchronize — silently, by construction. Compilers must emit
-  scope from the source language's synchronization domain
-  (workgroup ↔ `.wg`, device ↔ `.gpu`, host-shared ↔ `.sys`).
-- Texture/image accesses (§5.3) and `rtwrite` are outside this model:
-  their ordering is by pipeline construction (a pass's outputs are
-  visible to later passes through the pass-boundary synchronization
-  in the packet stream, HW doc §6.1), not by fences.
-- **Tex store visibility (implicit synchronization only).** There
-  is no tex wait or drain instruction: the §1.6 scoreboard
-  interlock is the whole synchronization mechanism for tex
-  *results*. Memory is different. A warp's `tex.store` is not
-  visible to its own later loads until a sync point intervenes:
-  `bar.wg`, a scoped fence (§5.5), or `endpgm` implicitly drains
-  the warp's outstanding tex stores before taking effect, and a
-  load issued after the sync point observes the store. The
-  scoreboard park on a pending result register orders the
-  operation's *value*, not memory — it does not make an
-  outstanding store visible. This is the Vulkan image-coherence
-  rule, adopted deliberately: an invocation's image stores are
-  not coherent with its own later reads without an intervening
-  barrier.
-- Within a warp, a lane's own accesses are program-ordered; accesses
-  of *different lanes* to the same address are ordered only through
-  the synchronization above — never by lockstep timing (§1.5).
+## 7. Memory model
 
-The full axiomatic treatment is deferred to the FL model stage,
-where this summary becomes executable litmus tests (Stage 1 exit
-criteria include the standard RVWMO + scope litmus set).
+The base model is RVWMO for each thread.
+Scopes extend the base model.
+The scopes are the machine hierarchy domains.
+
+- The `.wg` scope is the workgroup in one Xe-core. The `.gpu` scope is the whole device, ordered at L2. The `.sys` scope covers host and peer devices. The `.wg` scope sits inside the `.gpu` scope. The `.gpu` scope sits inside the `.sys` scope.
+- Strong operations have four forms. The forms are `fence.*.scope` and `bar.wg` at `.wg` scope. The forms also include `syncwarp` at warp scope. AMOs with `.aq` or `.rl` are also strong. Plain loads and stores are relaxed.
+- **Moral strength** governs synchronization. Two operations synchronize under two cases only. They are program-order related, or both are strong. In the strong case, each scope includes the other thread. A `.wg` release and a `.wg` acquire can fail to synchronize. That case needs two different workgroups. The failure is silent by construction. Compilers must emit scope from the source domain. The workgroup domain maps to `.wg`. The device domain maps to `.gpu`. The host-shared domain maps to `.sys`.
+- Texture and image accesses (§5.3) are outside this model. The `rtwrite` form is also outside this model. Pipeline construction orders those accesses. Pass outputs are visible to later passes. Pass-boundary synchronization gives that visibility. The synchronization sits in the packet stream. Top HW section 6.1 states the packet stream.
+- **Tex store visibility** uses implicit synchronization only. No tex wait instruction exists. No tex drain instruction exists. The scoreboard interlock in §1.6 covers tex results. It is the whole synchronization mechanism for results. Memory follows a different rule. A `tex.store` from a warp has limited visibility. It is not visible to later loads of the same warp. A sync point must intervene for visibility. The sync point can be `bar.wg`. It can be a scoped fence (§5.5). It can also be `endpgm`. The `endpgm` form drains outstanding tex stores implicitly. The drain occurs before `endpgm` takes effect. A load after the sync point observes the store. The scoreboard park orders the operation value. The park is on a pending result register. It does not make an outstanding store visible. An image store has no coherence with later reads. That rule covers reads from the same invocation. An intervening barrier is necessary for coherence.
+- A lane has program-ordered accesses within a warp. Different lanes can access the same address. Only the synchronization above orders those accesses. Lockstep timing never orders those accesses (§1.5).
 
 ## 8. Encoding plan
 
-Xlgpu uses the standard RISC-V custom opcodes: **custom-0
-(`0x0B`)** for warp/collective/control instructions and **custom-1
-(`0x2B`)** for send-class instructions (texture, graphics I/O).
-Two format families:
+Xlgpu uses the standard RISC-V custom opcodes.
+Custom-0 is `0x0B` for warp, collective, and control instructions.
+Custom-1 is `0x2B` for send-class instructions.
+Send-class instructions cover texture and graphics I/O.
+Two format families exist.
 
-- **XW format** (custom-0): R4-type field layout — `rs3` carries the
-  member mask for collectives; `funct7` selects the operation,
-  `funct3` the data type/variant.
-- **XS format** (custom-1): `rd`/`fs1` name *base* registers of
-  register groups (coords, results); `rs1/rs2` name descriptor
-  handles; `funct3` selects the operation, immediate fields carry
-  small indices (attribute, RT, component).
+- **XW format** is the custom-0 format. The field layout is R4-type. The `rs3` field carries the member mask for collectives. The `funct7` field selects the operation. The `funct3` field selects the data type or variant.
+- **XS format** is the custom-1 format. The `rd` and `fs1` fields name base registers. The bases start register groups for coords and results. The `rs1` and `rs2` fields name descriptor handles. The `funct3` field selects the operation. Immediate fields carry small indices. The indices cover attribute, RT, and component values.
 
-v0.1 funct assignments (stability not yet guaranteed — this table is
-the reservation, bit-level polish is Stage 2 work):
+The table states the v0.1 funct assignments.
+Stability is not yet guaranteed.
+The table is the reservation.
 
 | Opcode | funct7/funct3 | Instructions |
 |---|---|---|
-| custom-0 | f7=0x00 | `setrecon` (13-bit target offset in bits [24:12]) |
-| custom-0 | f7=0x04 | `setrecon.far` (18-bit target offset: imm[12:0] in bits [24:12], imm[17:13] in bits [11:7]) |
-| custom-0 | f7=0x01 | `syncwarp`, `bar.wg` (f3 distinguishes) |
-| custom-0 | f7=0x02 | `activemask` (f3=0), `ballot` (f3=1), `vote.all/any/uni` (f3=2/3/4), `groupmask` (f3=5, pinned 2026-12-25); rs1 = predicate, rd = result, rs2 = 0; ballot/vote participants = groupmask lanes (pinned M5, E-M5-3) |
-| custom-0 | f7=0x03 | `kill`, `endpgm` (f3) |
-| custom-0 | f7=0x05–0x07 | `shfl.idx` (f7=0x05), `shfl.up`/`shfl.down` (f7=0x06, f3 bit 0 = down), `shfl.bfly` (f7=0x07); f3 bit 1 = f class (the moved value is an f32 bit pattern; under Zfinx both classes move x-register values), rs2 = source selector (absolute lane / delta / xor mask), rd = destination; participants = current exec mask, segment width = warp (pinned M5, E-M5-3) |
-| custom-0 | f7=0x08 | `redux.*` (f3 = op/type) |
-| custom-0 | f7=0x09 / 0x0A | `setrecon.break` / `setrecon.continue` (13-bit target offset in bits [24:12]) (pinned 2026-12-25) |
-| custom-0 | f7=0x0B / 0x0C | `setrecon.break.far` / `setrecon.continue.far` (18-bit target offset, `setrecon.far` layout) (pinned 2026-12-25) |
-| custom-0 | f7=0x0D | `setrecon.xfar` (18-bit signed word offset, `setrecon.far` layout; byte range −524288..524284) |
-| custom-0 | f7=0x0E / 0x0F | `setrecon.break.xfar` / `setrecon.continue.xfar` (word-offset layout as `setrecon.xfar`) (pinned 2026-12-27) |
-| custom-0 | f7=0x13 | `setrecon.wide.hi` (imm18 = offset[35:18], `setrecon.far` layout; arms pending-hi) |
-| custom-0 | f7=0x14 / 0x15 / 0x16 | `setrecon.wide` / `setrecon.break.wide` / `setrecon.continue.wide` (imm18 = offset[17:0]; signed 36-bit byte offset relative to the consumer PC) (pinned 2026-12-27) |
-| custom-0 | f7=0x10–0x12 | `fence.acq/rel/acqrel` (f3 = scope) |
-| custom-0 | f7=0x20–0x26 | `sfu.rcp/rsqrt/sqrt.approx/sin/cos/exp2/log2` (f-reg R-type) (funct3=0, rs2=0; pinned S5, E-S5-2) |
-| custom-1 | f7=(aux<<5)+0x03, f3=0x0–0x3 | `tex.sample`, `tex.sample.lod`, `tex.sample.bias`, `tex.gather` (pinned S3, E-S3-1) |
-| custom-1 | f7=(aux<<5)+0x03, f3=0x4–0x6 | `tex.fetch`, `tex.load`, `tex.store` |
-| custom-1 | f7=(aux<<5)+0x03, f3=0x7 | `tex.size`, `tex.levels`, `tex.samples` (aux distinguishes: 0 = size, 1 = levels, 2 = samples) |
-| custom-1 | f7=(aux<<5)+0x04 | `iatom.*` — image atomic RMW (f3 = op family, aux = form; rs1 = image handle, rs2 = 0, rd = f-group base: coords f[B..B+3], value f[B+4], compare f[B+5], old value out at f[B]) (pinned 2026-12-07, user ruling (a')) |
-| custom-1 | f7=(aux<<5)+0x05 | `stex.*` — sparse tex/image access (f3 mirrors tex: sample, sample.lod, sample.bias, gather, fetch, load; aux mirrors tex per f3; rs1 = image handle, rs2 = sampler handle, rd = f-group base: texel in place at f[B..B+3], residency code out at f[B+4]) (pinned 2026-12-07, user rulings) |
-| custom-1 | f7=(aux<<5)+0x06 | `spr.map` / `spr.map.sync` — SPR window switch (rs1 = target base bank 0..29, 30/31 illegal; aux bit 0 = wait/stall-until-idle, bit 1 = divergent-context marker; window base in CSR lgpu.sprmap 0x8DA) (Landing 3, ruling 2026-12-14; replaces the retired spr.st/spr.ld transfer group of the 2026-12-08 pin) |
-| custom-1 | f7=(aux<<5)+0x07 | `spr.push` / `spr.pop` (f3) — SPR bank save/restore to the per-lane stack (aux = banks − 1: 1 or 2 consecutive banks; rs1 = first bank, rs2/rd = 0) (encoding pinned 2026-12-08, execution reserved) |
-| custom-1 | f7=0x01 | `interp` (mode in imm) |
-| custom-1 | f7=0x02 | `rtwrite`, `zwrite` (f3) |
-| custom-1 | f7=0x7F | `trace.query` — ray query send (RTU): rs1 = TLAS handle, rs2 = packed query word (ray flags [15:0], cull mask [23:16]), rd = f-group base (ray in, committed hit record out, in place) (pinned M5, E-M5-1) |
+| custom-0 | f7=0x00 | `setrecon`, with a 13-bit target offset in bits [24:12] |
+| custom-0 | f7=0x04 | `setrecon.far`, with an 18-bit target offset. Bits [24:12] hold imm[12:0]. Bits [11:7] hold imm[17:13]. |
+| custom-0 | f7=0x01 | `syncwarp` and `bar.wg`. The f3 field distinguishes the forms. |
+| custom-0 | f7=0x02 | `activemask` has f3=0. `ballot` has f3=1. `vote.all/any/uni` has f3=2, 3, and 4. `groupmask` has f3=5. The rs1 field is the predicate. The rd field is the result. The rs2 field is 0. Ballot and vote participants are the groupmask lanes. |
+| custom-0 | f7=0x03 | `kill` and `endpgm`. The f3 field distinguishes the forms. |
+| custom-0 | f7=0x05–0x07 | `shfl.idx` has f7=0x05. `shfl.up` and `shfl.down` have f7=0x06. F3 bit 0 selects down. `shfl.bfly` has f7=0x07. F3 bit 1 is the f class. The moved value is then an f32 bit pattern. Under Zfinx, both classes move x-register values. The rs2 field is the source selector. The selector is an absolute lane, delta, or xor mask. The rd field is the destination. Participants are the current exec mask. The segment width is the warp. |
+| custom-0 | f7=0x08 | `redux.*`, with f3 as the op and type |
+| custom-0 | f7=0x09 / 0x0A | `setrecon.break` and `setrecon.continue`. Each form has a 13-bit target offset in bits [24:12]. |
+| custom-0 | f7=0x0B / 0x0C | `setrecon.break.far` and `setrecon.continue.far`. Each form has an 18-bit target offset. The layout is the `setrecon.far` layout. |
+| custom-0 | f7=0x0D | `setrecon.xfar`, with an 18-bit signed word offset. The layout is the `setrecon.far` layout. The byte range is −524288..524284. |
+| custom-0 | f7=0x0E / 0x0F | `setrecon.break.xfar` and `setrecon.continue.xfar`. The word-offset layout matches `setrecon.xfar`. |
+| custom-0 | f7=0x13 | `setrecon.wide.hi`, with imm18 as offset[35:18]. The layout is the `setrecon.far` layout. The form arms pending-hi. |
+| custom-0 | f7=0x14 / 0x15 / 0x16 | `setrecon.wide`, `setrecon.break.wide`, and `setrecon.continue.wide`. Each form carries imm18 as offset[17:0]. The pair forms a signed 36-bit byte offset. The offset is relative to the consumer PC. |
+| custom-0 | f7=0x10–0x12 | `fence.acq/rel/acqrel`, with f3 as the scope |
+| custom-0 | f7=0x20–0x26 | `sfu.rcp/rsqrt/sqrt.approx/sin/cos/exp2/log2` in f-reg R-type. The funct3 value is 0. The rs2 value is 0. |
+| custom-1 | f7=(aux<<5)+0x03, f3=0x0–0x3 | `tex.sample`, `tex.sample.lod`, and `tex.sample.bias`. The group also has `tex.gather`. |
+| custom-1 | f7=(aux<<5)+0x03, f3=0x4–0x6 | `tex.fetch`, `tex.load`, and `tex.store` |
+| custom-1 | f7=(aux<<5)+0x03, f3=0x7 | `tex.size`, `tex.levels`, and `tex.samples`. Aux 0 is size. Aux 1 is levels. Aux 2 is samples. |
+| custom-1 | f7=(aux<<5)+0x04 | `iatom.*` is the image atomic RMW group. The f3 field is the op family. The aux field is the form. The rs1 field is the image handle. The rs2 field is 0. The rd field is the f-group base. Coords sit in f[B..B+3]. The value sits in f[B+4]. The compare value sits in f[B+5]. The old value goes to f[B]. Section 5.3 states the semantics. |
+| custom-1 | f7=(aux<<5)+0x05 | `stex.*` is the sparse tex and image access group. The f3 field mirrors tex. The forms are sample, sample.lod, and sample.bias. The forms also include gather, fetch, and load. The aux field mirrors tex for each f3. The rs1 field is the image handle. The rs2 field is the sampler handle. The rd field is the f-group base. The texel sits in place at f[B..B+3]. The residency code goes to f[B+4]. Section 5.3 states the semantics. |
+| custom-1 | f7=(aux<<5)+0x06 | `spr.map` and `spr.map.sync` switch the SPR window. The rs1 field is the target base bank, 0..29. Banks 30 and 31 are illegal. Aux bit 0 is the wait bit. The wait form stalls until the target is idle. Aux bit 1 is the divergent-context marker. The window base sits in CSR `lgpu.sprmap` at 0x8DA. Section 5.3 states the semantics. |
+| custom-1 | f7=(aux<<5)+0x07 | `spr.push` and `spr.pop` use the f3 field. The forms save and restore SPR banks. The stack is the per-lane stack. Aux is the bank count minus 1. The count is 1 or 2 consecutive banks. The rs1 field is the first bank. The rs2 and rd fields are 0. Execution is reserved. Section 5.3 states the semantics. |
+| custom-1 | f7=0x01 | `interp`, with the mode in imm |
+| custom-1 | f7=0x02 | `rtwrite` and `zwrite`. The f3 field distinguishes the forms. |
+| custom-1 | f7=0x7F | `trace.query` is the ray query send to the RTU. The rs1 field is the TLAS handle. The rs2 field is the packed query word. Ray flags sit in bits [15:0]. The cull mask sits in bits [23:16]. The rd field is the f-group base. The ray goes in through the group. The committed hit record comes out in place. |
 
-The `setrecon` forms (pinned in `isa/lgpu_isa.py`): all are
-custom-0 with the target carried as a signed byte offset relative
-to the instruction's own PC, and decoders match on funct7 alone
-(the offset's low bits occupy the funct3 position, E-S4-2). The
-base form (f7=0x00) carries a 13-bit offset in bits [24:12] with
-bits [11:7] = 0, range −4096..4094. `setrecon.far` (f7=0x04)
-splits an 18-bit offset across bits [24:12] (imm[12:0]) and bits
-[11:7] (imm[17:13]), range −131072..131068. The escape companions
-share these layouts: `setrecon.break` (f7=0x09) and
-`setrecon.continue` (f7=0x0A) are the 13-bit forms,
-`setrecon.break.far` (f7=0x0B) and `setrecon.continue.far`
-(f7=0x0C) the 18-bit forms (pinned 2026-12-25). The third tier reuses the 18-bit split layout with the field scaled by 4 — a signed word offset:
-`setrecon.xfar` (f7=0x0D), `setrecon.break.xfar` (f7=0x0E),
-`setrecon.continue.xfar` (f7=0x0F), byte range
-−524288..524284 step 4. The fourth tier is two words: `setrecon.wide.hi`
-(f7=0x13) carries imm18 = offset[35:18] (sign-extended) in the `.far` split
-layout and arms the executor pending-hi state; the immediately
-following consumer — `setrecon.wide` (f7=0x14),
-`setrecon.break.wide` (f7=0x15) or `setrecon.continue.wide`
-(f7=0x16) — carries imm18 = offset[17:0] and clears pending-hi.
-The signed 36-bit byte offset is relative to the consumer word's
-PC, range −2³⁵..2³⁵−4 step 4; pending-hi is 0 at program start
-and preserved across warp slice suspend/resume. Encoders choose
-the narrowest tier that reaches; the wide pair is emitted only
-when no single-word tier can reach.
+The `setrecon` forms are all custom-0.
+The target is a signed byte offset.
+The offset is relative to the PC of the instruction.
+Decoders match on funct7 alone.
+The low offset bits occupy the funct3 position.
 
-SFU precision contract (PTX-form): the ISA publishes
-per-op error bounds, adopting PTX's documented `.approx` bounds —
-`rcp/rsqrt` ≤ 2 ULP; `exp2/log2` ≤ 2 ULP in the primary range;
-`sin/cos` ≤ 2⁻²¹·²⁵ absolute error on inputs in [−π, π];
-`sqrt.approx` ≤ 2 ULP. The FL model implements **one specific
-algorithm per op** and CL/RTL must match it **bit-for-bit**: SFU
-results stay inside the bitwise-compare set across our own models
-and are excluded only when comparing against llvmpipe (plan S0-5).
-The hardware trig domain is [−π, π]; for larger arguments the
-**compiler** emits software range reduction before the SFU op (no
-shipping GPU builds full-range reduction in hardware). The bound
-numbers are frozen as the FL implementation lands them, within the
-adopted PTX ceilings. Precise forms: `fsqrt` from F; the rest via
-library sequences on the SFU seeds (the PTX `.approx` vs `.rn`
-split, adopted). The one algorithm per op that the FL model
-implements (and CL/RTL reproduce bit-for-bit) is specified in
-docs/spec/top/SFU_Algorithms.md, with its reference implementation in
-tools/sfu_ref.py (pinned S5, E-S5-2).
+The base form has f7=0x00.
+It carries a 13-bit offset in bits [24:12].
+Bits [11:7] are 0 in the base form.
+The base range is −4096..4094.
+The `setrecon.far` form has f7=0x04.
+
+It splits an 18-bit offset across two fields.
+Bits [24:12] hold imm[12:0].
+Bits [11:7] hold imm[17:13].
+The far range is −131072..131068.
+
+The escape companions share these layouts.
+The `setrecon.break` form has f7=0x09.
+The `setrecon.continue` form has f7=0x0A.
+Those two forms are the 13-bit forms.
+The `setrecon.break.far` form has f7=0x0B.
+
+The `setrecon.continue.far` form has f7=0x0C.
+Those two forms are the 18-bit forms.
+The third tier reuses the 18-bit split layout.
+The field scale is 4, as a signed word offset.
+The `setrecon.xfar` form has f7=0x0D.
+
+The `setrecon.break.xfar` form has f7=0x0E.
+The `setrecon.continue.xfar` form has f7=0x0F.
+The byte range is −524288..524284 in steps of 4.
+
+The fourth tier has two words.
+The `setrecon.wide.hi` form has f7=0x13.
+It carries imm18 as offset[35:18], sign-extended.
+The layout is the `.far` split layout.
+It arms the executor pending-hi state.
+
+The consumer word follows immediately.
+The consumer is `setrecon.wide` with f7=0x14.
+The consumer can also be `setrecon.break.wide` with f7=0x15.
+The consumer can also be `setrecon.continue.wide` with f7=0x16.
+The consumer carries imm18 as offset[17:0].
+
+The consumer clears pending-hi.
+The signed 36-bit byte offset is relative to the consumer PC.
+The range is −2³⁵..2³⁵−4 in steps of 4.
+Pending-hi is 0 at program start.
+Suspend and resume of a warp slice preserve pending-hi.
+
+Encoders choose the narrowest tier that reaches.
+The wide pair appears only under one condition.
+No single-word tier reaches the target.
+
+The SFU precision contract publishes per-op error bounds.
+The `rcp` and `rsqrt` bounds are at most 2 ULP.
+The `exp2` and `log2` bounds are at most 2 ULP.
+That bound applies in the primary range.
+The `sin` and `cos` bound is an absolute error bound.
+
+The bound is at most 2⁻²¹·²⁵ on inputs in [−π, π].
+The `sqrt.approx` bound is at most 2 ULP.
+The FL model implements one specific algorithm for each op.
+CL and RTL must match that algorithm bit-for-bit.
+SFU results stay in the bitwise-compare set for LGPU models.
+
+Exclusion applies only in a comparison against llvmpipe.
+The hardware trig domain is [−π, π].
+For larger arguments, the compiler emits range reduction.
+The reduction is software code before the SFU op.
+The bound numbers stand within the adopted ceilings.
+
+Precise forms use two sources.
+The `fsqrt` form comes from F.
+The rest use library sequences on the SFU seeds.
+Top SFU Algorithms states the one algorithm for each op.
+CL and RTL reproduce that algorithm bit-for-bit.
 
 ## 9. Launch ABI and calling convention
 
-**Intra-thread code** follows the standard RISC-V psABI (ILP32
-conventions with the Zfinx family: integer and FP arguments alike
-ride in `a0–a7` as values / bit patterns, FP64 and 64-bit integer
-arguments in even–odd register pairs), `sp` = x2 per-lane
-stack pointer, `ra` = x1. A call executes under the caller's current
-mask; the return address value is identical in all participating
-lanes. Callee-saved registers are per-lane state and are saved to
-the per-lane stack by ordinary code. There is no separate scalar
-register file in v1 (no uniform unit — plan S0-1), so uniform values
-simply occupy per-lane registers with identical contents.
+Intra-thread code follows the standard RISC-V psABI.
+The conventions are ILP32 with the Zfinx family.
+Integer arguments ride in `a0–a7` as values.
+FP arguments ride in `a0–a7` as bit patterns.
+FP64 arguments use even–odd register pairs.
 
-**Entry state** (set by hardware at launch; all other registers
-undefined):
+64-bit integer arguments also use even–odd register pairs.
+The `sp` register is x2, the per-lane stack pointer.
+The `ra` register is x1.
+A call executes under the current mask of the caller.
+The return address value is identical in all participants.
+
+Callee-saved registers are per-lane state.
+Ordinary code saves them to the per-lane stack.
+No separate scalar register file exists in v1.
+Uniform values occupy per-lane registers.
+The contents are identical in each lane.
+
+**Entry state.** Hardware sets the entry state at launch.
+All other registers are undefined at launch.
 
 | Stage | a0 | a1 | a2 | a3 | sp |
 |---|---|---|---|---|---|
 | CS | param block ptr | workgroup linear ID | — | — | per-lane stack top |
 | VS | param block ptr | vertex input (attribute) buffer ptr | per-vertex output slot base | output slot stride (bytes) | per-lane stack top |
 | FS | param block ptr | — | — | — | per-lane stack top |
-| TES | param block ptr | patch input array ptr (`[32][slots][4]` f32, shared by all lanes; patch inputs at vertex row 0) | per-lane output record base | output slot stride (bytes) | per-lane stack top |
-| TCS | param block ptr | patch input array ptr (`[32][slots][4]` f32, shared by all lanes; patch inputs at vertex row 0) | shared output array ptr (`[32][slots][4]` f32; patch outputs, tessellation levels included, at vertex row 0) | output slot stride (bytes) | per-lane stack top |
-| GS | param block ptr | per-lane input array ptr (`[6][slots][4]` f32; adjacency rows included) | per-lane current-vertex output record ptr (`[slots][4]` f32) | per-lane emit state record ptr (header, per-stream counters, primitive-length log; names the emit log) | per-lane stack top |
-| MESH | param block ptr | workgroup linear ID | output array ptr (`[rows][slots][4]` f32, rows = align8(max(max_vertices_out, max_primitives_out)), shared by all lanes) | state record ptr (vertex/primitive counts, payload record GPU address + declared size, maxima) | per-lane stack top |
-| TASK | param block ptr | workgroup linear ID | payload record GPU address (grid xyz in words 0..2, payload data at +12) | state record ptr (payload record GPU address + declared size; mesh count/maxima words unused) | per-lane stack top |
+| TES | param block ptr | patch input array ptr. The array is `[32][slots][4]` f32. All lanes share the array. Patch inputs sit at vertex row 0. | per-lane output record base | output slot stride (bytes) | per-lane stack top |
+| TCS | param block ptr | patch input array ptr. The array is `[32][slots][4]` f32. All lanes share the array. Patch inputs sit at vertex row 0. | shared output array ptr. The array is `[32][slots][4]` f32. Patch outputs sit at vertex row 0. Tessellation levels are in the patch outputs. | output slot stride (bytes) | per-lane stack top |
+| GS | param block ptr | per-lane input array ptr. The array is `[6][slots][4]` f32. Adjacency rows are in the array. | per-lane current-vertex output record ptr. The record is `[slots][4]` f32. | per-lane emit state record ptr. The record has a header and per-stream counters. It also has a primitive-length log. It names the emit log. | per-lane stack top |
+| MESH | param block ptr | workgroup linear ID | output array ptr. The array is `[rows][slots][4]` f32. The row count is `align8(max(max_vertices_out, max_primitives_out))`. All lanes share the array. | state record ptr. The record has vertex and primitive counts. It has a payload record GPU address and declared size. It also has the maxima. | per-lane stack top |
+| TASK | param block ptr | workgroup linear ID | payload record GPU address. Grid xyz sits in words 0..2. Payload data sits at +12. | state record ptr. The record has a payload record GPU address. It also has a declared size. Mesh count and maxima words are unused. | per-lane stack top |
 
-TES lanes are tessellation domain points (batches of 32); TCS lanes
-are the patch invocations (one warp per patch, `vertices_out`
-lanes, so `lgpu.laneid` is `gl_InvocationID` and a `bar.wg` arrival
-is trivially complete — every invocation is a lane of the one warp,
-and shared memory is the patch's SLM buffer); GS lanes are the
-input primitives of one draw-stage call (at most 4, one call per
-GS invocation, so `gl_InvocationID` is uniform per call and rides
-the a3 state record's invocation word; `gl_PrimitiveID` is the
-per-lane `lgpu.primid` CSR). The tessellator is TG, the dedicated scalar fixed-function
-generator per slice (ADR-0016); TES lanes consume its streamed
-domain points. TES/TCS/GS outputs are ordinary stores to the
-output record/array (§5.4 precedent — no export instruction);
-GS emit/end-primitive are shim memory carriage on the a3 state
-record (emit copies the current-vertex record into the per-lane
-emit log `[4 streams][primitive_boundary][slots][4]`, with the
-native clamp semantics: a stream past the shader's stream count
-is a no-op, emit past `max_output_vertices` per stream lands in
-the sink slot without advancing the counters, end-primitive with
-no current vertices records nothing, and the shim applies the
-implicit final end-primitive per stream at shader end before
-scattering the log into the native per-stream vertex regions);
-Mesh lanes are the workgroup invocations (as CS, ISA 8-lane
-subgroups); per-vertex/per-primitive outputs are ordinary stores
-to the a2 output array (channel-linear addressing, primitive
-indices and cull-primitive ordinary per-primitive slots), the
-set-count stores land in the a3 state record predicated to local
-invocation 0 (the native scalar semantics), and task-payload
-accesses are ordinary memory accesses at the payload record
-named by the a3 record, +12+offset (grid words first). The shim
-zero-initializes the array and converts it into the native io
-layout after the workgroup, counts clamped to the declared
-maxima. Task lanes are the workgroup invocations (as CS/mesh);
-task-payload accesses are ordinary memory accesses at the payload
-record named by the a3 record, +12+offset, and the launch stores
-the mesh grid into the record's words 0..2 predicated to local
-invocation 0 (the native scalar semantics); the host reads the
-grid back after the workgroup to size the mesh dispatch, and the
-same record crosses to the mesh workgroups by GPU address only —
-no host pointer is published to either stage. Set-count and
-launch are shim memory carriage, not new ISA ops. Patch IO addressing
-is channel-linear (`base*4 + component + io_offset`, the offset in
-channel units), which carries compact variables — the TCS
-tessellation levels are a compact `float[4]` patch output — and
-dynamic vertex/io indices as address arithmetic over the arrays. The
-TES/TCS/GS/MESH/TASK param blocks reuse the CS/VS 484-word layout
-word-for-word under per-stage constants (`PARAM_<stage>_*` in
-`lgpu_isa.py`); the one tail exception is TES, whose block appends
-the patch tessellation levels at words 484–489 (outer 4, inner 2,
-f32 — the levels TG consumed for this patch).
+TES lanes are tessellation domain points.
+The points arrive in batches of 32.
+TCS lanes are the patch invocations.
+One warp serves one patch.
+The lane count is `vertices_out`.
 
-The **param block** is a driver-built, read-only memory object
-(uniforms, descriptor handles, push constants); its layout is a
-software contract (SW doc), not ISA. The block is an array of
-32-bit words (re-packed from 64-bit qwords at Landing 1,
-2026-12-12: every value in it is a 32-bit GPU address or a 32-bit
-id, so the word indices are numerically the old qword indices and
-the block halves in bytes). For FS, the block's layout is pinned as one map:
+The `lgpu.laneid` value is therefore `gl_InvocationID`.
+A `bar.wg` arrival is trivially complete.
+Every invocation is a lane of the one warp.
+Shared memory is the SLM buffer of the patch.
+
+GS lanes are the input primitives of one draw-stage call.
+The count is at most 4.
+One call serves one GS invocation.
+The `gl_InvocationID` value is uniform for the call.
+It rides in the invocation word of the a3 state record.
+
+The `gl_PrimitiveID` value is the per-lane `lgpu.primid` CSR.
+The tessellator is TG.
+TG is the dedicated scalar fixed-function generator for each slice.
+TES lanes consume the streamed domain points from TG.
+
+TES, TCS, and GS outputs are ordinary stores.
+The stores go to the output record or array.
+No export instruction exists for those outputs.
+GS emit and end-primitive use shim memory carriage.
+The carriage sits on the a3 state record.
+
+Emit copies the current-vertex record into the emit log.
+The emit log is per-lane.
+Its shape is `[4 streams][primitive_boundary][slots][4]`.
+Native clamp semantics apply to emit.
+
+A stream past the stream count of the shader is a no-op.
+Emit past `max_output_vertices` for one stream has a sink case.
+The emit lands in the sink slot.
+The counters do not advance in that case.
+End-primitive with no current vertices records nothing.
+
+The shim applies one implicit action at shader end.
+It applies the final end-primitive for each stream.
+It then scatters the log into native vertex regions.
+The regions are per-stream regions.
+
+Mesh lanes are the workgroup invocations, as in CS.
+The subgroup form is the ISA 8-lane subgroup.
+Per-vertex outputs are ordinary stores to the a2 array.
+Per-primitive outputs are also ordinary stores to that array.
+The array addressing is channel-linear.
+
+Primitive indices are ordinary per-primitive slots.
+Cull-primitive values are also ordinary per-primitive slots.
+Set-count stores land in the a3 state record.
+The stores are predicated to local invocation 0.
+That form is the native scalar semantics.
+
+Task-payload accesses are ordinary memory accesses.
+They target the payload record in the a3 record.
+The offset form is +12+offset, with grid words first.
+The shim zero-initializes the array.
+It converts the array into the native io layout.
+
+The conversion occurs after the workgroup.
+Counts clamp to the declared maxima.
+
+Task lanes are the workgroup invocations, as in CS and mesh.
+Task-payload accesses are ordinary memory accesses.
+They target the payload record in the a3 record.
+The offset form is +12+offset.
+The launch stores the mesh grid in record words 0..2.
+
+The stores are predicated to local invocation 0.
+That form is the native scalar semantics.
+The host reads the grid back after the workgroup.
+The host sizes the mesh dispatch from the grid.
+The same record crosses to the mesh workgroups.
+
+It crosses by GPU address only.
+No host pointer goes to either stage.
+Set-count and launch are shim memory carriage.
+They are not new ISA ops.
+
+Patch IO addressing is channel-linear.
+The form is `base*4 + component + io_offset`.
+The offset unit is the channel unit.
+The form carries compact variables.
+The TCS tessellation levels are one compact variable.
+
+The levels form a `float[4]` patch output.
+The form also carries dynamic vertex and io indices.
+Those indices are address arithmetic over the arrays.
+Five param blocks reuse the CS and VS layout.
+The stages are `TES/TCS/GS/MESH/TASK`.
+
+The layout has 484 words.
+Reuse is word-for-word under per-stage constants.
+The constant family is `PARAM_<stage>_*`.
+TES is the one tail exception.
+Its block appends the patch tessellation levels.
+
+The levels sit at words 484–489.
+The outer levels have 4 values.
+The inner levels have 2 values.
+The values are f32.
+TG consumed those levels for this patch.
+
+The param block is a driver-built read-only memory object.
+It holds uniforms, descriptor handles, and push constants.
+Its layout is a software contract.
+The layout is not ISA.
+The block is an array of 32-bit words.
+
+Every value is a 32-bit GPU address or a 32-bit id.
+The FS block layout is one pinned map.
 
 | Words | Contents |
 |---|---|
-| 0..3 | Resident descriptor tables: image table base VA, image table size (bytes), sampler table base VA, sampler table size (bytes) |
-| 4..35 | Tex-slot handles, one word per slot. A slot is one deduplicated descriptor reference (constant-buffer index, byte offset, image-vs-sampler kind) traced by the compiler; its word carries the slot's handle (an opaque 32-bit table offset). A tex instruction names an image slot and a sampler slot and reads both handles from their words. At most 32 slots per program (the compiler declines beyond that), so this area ends at word 35 by construction |
-| 36..51 | Constant-buffer base VAs, one per constant buffer (16; push constants ride UBO 0), read by FS `load_ubo` |
-| 52..67 | SSBO base VAs, one per SSBO binding (16), read by FS `load_ssbo` / `store_ssbo` (pinned M5, E-M5-2; previously reserved) |
-| 68.. | Position slot's z/w plane coefficients at PARAM_FS_POS_W = 68 (six f32, byte offset 272) |
-| 106..137 | Dynamic-slot count words, one per tex slot (2026-12-24 amendment): the launch-resolved element count of a dynamically-indexed descriptor-array slot whose count the shader does not declare; the compiler's index guard loads it. CS/VS carry the same area at words 132..163 |
+| 0..3 | Resident descriptor tables. The words hold the image table base VA and size in bytes. They also hold the sampler table base VA and size in bytes. |
+| 4..35 | Tex-slot handles, one word for each slot. A slot is one deduplicated descriptor reference. The reference has a constant-buffer index and a byte offset. It also has an image or sampler kind. The compiler traces each slot. The word carries the handle of the slot. The handle is an opaque 32-bit table offset. A tex instruction names an image slot and a sampler slot. It reads both handles from their words. A program has at most 32 slots. The compiler declines a program past that count. The area therefore ends at word 35. |
+| 36..51 | Constant-buffer base VAs, one for each constant buffer. The count is 16. Push constants ride UBO 0. FS `load_ubo` reads the bases. |
+| 52..67 | SSBO base VAs, one for each SSBO binding. The count is 16. FS `load_ssbo` and `store_ssbo` use the bases. |
+| 68.. | Position slot z and w plane coefficients. The base constant is `PARAM_FS_POS_W = 68`. The coefficients are six f32 values. The byte offset is 272. |
+| 106..137 | Dynamic-slot count words, one for each tex slot. Each word is the launch-resolved element count. The slot is a dynamically-indexed descriptor-array slot. The shader does not declare the count for that slot. The index guard of the compiler loads the count. CS and VS carry the same area at words 132..163. |
 
-The allocation rule that keeps the areas disjoint is the slot
-cap: handles can never reach word 36 because a program holds at
-most 32 of them, and the constant-buffer area is exactly the 16
-words that follow. The position coefficients sit at word 68,
-past both, so gl_FragCoord.z/.w evaluate from the same
-coefficient convention as interp while .x/.y come from the pix
-CSRs plus 0.5 (pinned S5, E-S5-1). (The CS param block is a
-separate layout on the same pointer: SSBO bases at words
-0..31, constant-buffer bases at 32..47, and — by the
-2026-12-07 amendment to this section — the FS-identical
-handle area appended after the buffer area: descriptor
-table bases/sizes at words 48..51 and tex-slot handles at
-52..83, so the CS block is 84 words. The compiler reads
-handles through the stage-dependent base (word 4 in FS,
-word 52 in CS); the CS launch marshaller publishes the
-tables and handles with the same builder the FS marshaller
-uses.) IDs beyond the entry registers
-are read from CSRs (§4) at any point — the `%tid`-style model, not
-AMD's launch-register packing, because CSR reads keep entry state
-minimal and let rarely-used IDs cost nothing.
+The slot cap keeps the areas disjoint.
+Handles never reach word 36.
+A program holds at most 32 handles.
+The constant-buffer area is the next 16 words.
+The position coefficients sit at word 68, past both areas.
 
-**Compiler obligations** (part of the ABI): emit `setrecon` before
-every potentially divergent branch, with the branch's IPDOM computed
-from structured control flow (NIR guarantees structure); pass
-explicit member masks to every collective, derived from the
-currently-live lane set — never assume the full warp; lower
-derivatives to quad-segment `shfl.f.bfly` + `fsub` while the quad's
-lanes are still live (before any `kill` that could deaden a needed
-source lane — §5.1 deferred-kill makes this legal); never emit LR/SC.
+The `gl_FragCoord.z` and `gl_FragCoord.w` values use those coefficients.
+The coefficient convention matches interp.
+The x and y values come from the pix CSRs plus 0.5.
 
-**Subgroup interface to source languages:** subgroup = warp = 32
-lanes; subgroup operations in GLSL/SPIR-V map to §5.2 collectives
-with member mask = the compiler-tracked live set.
+The CS param block is a separate layout.
+It sits on the same pointer.
+SSBO bases sit at words 0..31.
+Constant-buffer bases sit at words 32..47.
+Descriptor table bases and sizes sit at words 48..51.
+
+Tex-slot handles sit at words 52..83.
+The CS block therefore has 84 words.
+The compiler reads handles through a stage-dependent base.
+The base is word 4 in FS.
+The base is word 52 in CS.
+
+The CS launch marshaller publishes tables and handles.
+It uses the same builder as the FS marshaller.
+IDs beyond the entry registers come from CSRs (§4).
+A shader can read those IDs at any point.
+
+**Compiler obligations** are part of the ABI.
+
+- The compiler must emit `setrecon` before a branch. That duty covers every potentially divergent branch. It computes the IPDOM from structured control flow. NIR guarantees the structure.
+- The compiler must pass explicit member masks to collectives. It derives each mask from the currently-live lane set. It must never assume the full warp.
+- The compiler must lower derivatives to quad-segment forms. The form is `shfl.f.bfly` plus `fsub`. The quad lanes must still be live at the lowering. The lowering precedes any `kill` with a needed source lane. Deferred-kill semantics (§5.1) make that order legal.
+- The compiler must never emit LR/SC.
+
+**Subgroup interface.** The subgroup is the warp.
+The subgroup has 32 lanes.
+Subgroup operations in GLSL and SPIR-V map to §5.2 collectives.
+The member mask is the compiler-tracked live set.
 
 ## 10. Worked examples
 
-**Divergent if/else** (per-lane condition in `a0`'s low bit; the
-hardware stack does the serialization — the compiler only marks R):
+**Divergent if/else.** The per-lane condition sits in `a0`.
+The condition bit is the low bit.
+The hardware stack does the serialization.
+The compiler only marks R.
 
 ```
         setrecon R            # reconvergence point for the branch below
@@ -752,8 +926,8 @@ ELSE:   # else-path (complementary subset)
 R:      # second arrival: mask restored, warp converged
 ```
 
-**Workgroup exchange through SLM with a barrier** (CS; SLM aperture
-base in `t1` from the VA map, §6):
+**Workgroup exchange through SLM with a barrier.** The stage is CS.
+The SLM aperture base sits in `t1` from the VA map (§6).
 
 ```
         slli    t0, tid_x, 2          # tid via CSR read, elided
@@ -763,7 +937,7 @@ base in `t1` from the VA map, §6):
         lw      a2, 16(t2)            # read neighbour's slot, ordered by bar.wg
 ```
 
-**Fragment epilogue** (sample → shade → write):
+**Fragment epilogue.** The sequence is sample, shade, and write.
 
 ```
         tex.sample  x10, a1, a2   # a1/a2 = image/sampler handles
@@ -779,14 +953,14 @@ base in `t1` from the VA map, §6):
 
 ## 11. Decision index
 
-The decisions behind this spec stand in the ADR set
-(`docs/adr/`). This section is an index only. Current behavior
-stands in sections 1 to 10. Provenance, ruling dates, and
-supersession stand in the ADR entries.
+The decisions behind this spec stand in the ADR set.
+This section is an index only.
+Current behavior stands in sections 1 to 10.
+Provenance and supersession stand in the ADR entries.
 
 | ADR | Decision | Home in this spec |
 |---|---|---|
-| ADR-0001 | RV64 base ISA (superseded by ADR-0015) | section 2 |
+| ADR-0001 | RV64 base ISA, not current | section 2 |
 | ADR-0002 | AMOs only, no LR/SC | sections 2, 5.5 |
 | ADR-0003 | Scoreboard interlock, no wait counters | section 1.6 |
 | ADR-0004 | No VS export instruction | section 5.4 |
@@ -802,5 +976,4 @@ supersession stand in the ADR entries.
 | ADR-0014 | Setrecon reach tiers and the FS param-block map | sections 5.1, 8, 9 |
 | ADR-0015 | RV32 base pivot and 32-bit address space | sections 2, 3, 6, 9 |
 
-Open items: none stand in this section. Open work stands in
-`docs/queue.md`.
+No open item stands in this section.
